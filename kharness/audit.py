@@ -1,4 +1,14 @@
-"""Append-only audit log: one hash-chained JSON line per answer and per change.
+"""Append-only audit log: one hash-chained JSON line per answer and per change, with an anchored tail.
+
+The chain: every entry carries the hash of the one before it, so editing, inserting, reordering or deleting an entry
+in the middle of the log breaks the chain at that point.
+
+The anchor: the chain alone cannot show that the newest entries were cut off (a truncated log is still a valid
+chain). So every append also rewrites, atomically, a separate anchor file (``audit.jsonl.anchor``) holding the
+entry count and the hash of the newest entry. ``verify()`` fails when the log does not reach the anchored head:
+deleting or truncating the newest entries is detected. Out of scope: an attacker who can rewrite both the log and
+the anchor consistently (or forge new entries, since the chain uses no secret key) is not detected; keep a copy of
+the anchor, or ship the log, somewhere that attacker cannot write.
 
 Crash recovery: a crash while appending can leave a torn (partial) final line. On open, a torn final line is moved
 to a quarantine file next to the log and an ``audit_recovered`` entry recording its size and hash is appended to the
@@ -40,12 +50,76 @@ def _parse(line: bytes) -> dict | None:
 class AuditLog:
     def __init__(self, path: Path):
         self.path = Path(path)
+        self.anchor_path = self.path.with_name(self.path.name + ".anchor")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self.recovery: dict[str, Any] | None = None
+        # set when the log on disk does not reach the anchored head (truncated or rewritten while stopped): the anchor
+        # is then frozen, never rewritten, so verify() keeps failing until an operator restores or re-anchors the log
+        self.tail_error: str | None = None
+        self.anchor_created: dict[str, Any] | None = None  # set when a missing anchor was (re)created on open
+        self._count = 0
         self._last = self._recover_and_tail()
+        self._check_anchor_on_open()
         if self.recovery:
             self.append("audit_recovered", dict(self.recovery))
+
+    @classmethod
+    def open_readonly(cls, path: Path) -> AuditLog:
+        """A handle for verify() and tail() that writes nothing: no recovery, no anchor update."""
+        self = cls.__new__(cls)
+        self.path = Path(path)
+        self.anchor_path = self.path.with_name(self.path.name + ".anchor")
+        self._lock = threading.Lock()
+        self.recovery = None
+        self.tail_error = None
+        self.anchor_created = None
+        self._count = 0
+        self._last = ZERO
+        return self
+
+    # ---------- the anchor ----------
+    def read_anchor(self) -> dict[str, Any] | None:
+        """The anchor ({"entries": n, "head": hash}), or None when there is none."""
+        try:
+            data = json.loads(self.anchor_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            return {"entries": -1, "head": "", "unreadable": True}
+        entries, head = (data.get("entries"), data.get("head")) if isinstance(data, dict) else (None, None)
+        if isinstance(entries, bool) or not isinstance(entries, int) or not isinstance(head, str):
+            return {"entries": -1, "head": "", "unreadable": True}
+        return {"entries": entries, "head": head}
+
+    def _write_anchor(self) -> None:
+        if self.tail_error is None:
+            atomic_write_text(self.anchor_path, json.dumps({"entries": self._count, "head": self._last}))
+
+    def _chain_hashes(self) -> list[str]:
+        out = []
+        if self.path.exists():
+            for raw in self.path.read_bytes().split(b"\n"):
+                e = _parse(raw) if raw.strip() else None
+                if e is not None:
+                    out.append(e["hash"])
+        return out
+
+    def _check_anchor_on_open(self) -> None:
+        anchor = self.read_anchor()
+        if anchor is None:
+            if self._count:
+                # a log written before anchoring existed, or an anchor someone deleted: anchor it now, audibly
+                self.anchor_created = {"entries": self._count, "head": self._last}
+                self._write_anchor()
+                self.append("audit_anchor_created", {"entries": self._count, "head": self._last})
+            return
+        problem = _anchor_problem(anchor, self._chain_hashes())
+        if problem:
+            self.tail_error = problem
+            log.error("audit log does not reach its anchored head; the anchor is frozen", extra={"problem": problem})
+        elif anchor["entries"] != self._count:
+            self._write_anchor()  # the log is ahead (a crash between the line and the anchor write): catch up
 
     def _recover_and_tail(self) -> str:
         if not self.path.exists():
@@ -81,10 +155,13 @@ class AuditLog:
             with self.path.open("ab") as fh:  # complete the last line so the next append starts cleanly
                 fh.write(b"\n")
         last = ZERO
+        count = 0
         for line in data.split(b"\n"):
             e = _parse(line) if line.strip() else None
             if e is not None:
                 last = e["hash"]
+                count += 1
+        self._count = count
         return last
 
     def append(self, kind: str, record: dict) -> dict:
@@ -96,14 +173,24 @@ class AuditLog:
                 fh.flush()
                 os.fsync(fh.fileno())
             self._last = entry["hash"]
+            self._count += 1
+            self._write_anchor()
             return entry
 
     def verify(self) -> tuple[bool, int, str]:
-        """Return (intact, entries, message). Any edit, insertion, deletion or reordering breaks the chain."""
+        """Return (intact, entries, message).
+
+        Fails when an entry was edited, inserted, removed or reordered (the chain breaks), and when the log does not
+        reach the anchored head (the newest entries were deleted or the log was truncated).
+        """
+        anchor = self.read_anchor()
         if not self.path.exists():
+            if anchor and anchor["entries"] != 0:
+                return False, 0, f"the log is missing but the anchor records {anchor['entries']} entries"
             return True, 0, "empty"
         prev = ZERO
         n = 0
+        hashes: list[str] = []
         with self.path.open("rb") as fh:
             for line in fh:
                 if not line.strip():
@@ -118,10 +205,21 @@ class AuditLog:
                 if _entry_hash(e) != h:
                     return False, n, f"entry {n} was altered"
                 prev = h
+                hashes.append(h)
+        if anchor is None:
+            if n:
+                return False, n, "the anchor file is missing, so truncation of the newest entries cannot be ruled out"
+        else:
+            problem = _anchor_problem(anchor, hashes)
+            if problem:
+                return False, n, problem
         msg = "intact"
         if self.recovery:
             msg += f"; a torn final line was quarantined to {self.recovery['quarantined_to']} on start"
         return True, n, msg
+
+    def status(self) -> dict[str, Any]:
+        return {"anchor": self.read_anchor(), "tail_error": self.tail_error, "anchor_created": self.anchor_created}
 
     def tail(self, n: int = 50, user_id: str | None = None) -> list[dict]:
         if not self.path.exists():
@@ -134,3 +232,22 @@ class AuditLog:
         if user_id:
             entries = [e for e in entries if isinstance(e.get("record"), dict) and e["record"].get("user") == user_id]
         return entries[-n:]
+
+
+def _anchor_problem(anchor: dict[str, Any], hashes: list[str]) -> str | None:
+    """Why the chain (its entry hashes, oldest first) does not reach the anchored head, or None when it does."""
+    if anchor.get("unreadable"):
+        return "the anchor file is unreadable"
+    want, head = anchor["entries"], anchor["head"]
+    if want < 0:
+        return "the anchor records a negative entry count"
+    if want == 0:
+        return None if head == ZERO else "the anchor records 0 entries but a non-empty head"
+    if len(hashes) < want:
+        return (
+            f"the log ends at entry {len(hashes)} but the anchor records {want} entries: "
+            "the newest entries were deleted or the log was truncated"
+        )
+    if hashes[want - 1] != head:
+        return f"entry {want} does not match the anchored head: the log was rewritten from there"
+    return None

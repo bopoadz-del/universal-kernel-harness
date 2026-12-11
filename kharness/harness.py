@@ -14,17 +14,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
+from pydantic import ValidationError
 
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
 from .catalogue import Catalogue, CatalogueEntry, FileAccess, PermissionsManifest
-from .config import HarnessConfig, read_config, resolve_dirs, resolve_token_hash
-from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry
-from .kernels import Kernel, KernelError, KernelStore
+from .config import ConfigError, HarnessConfig, read_config, resolve_dirs, resolve_token_hash
+from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
+from .history import ConversationStore
+from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .router import ModelProfile, ModelRouter
 from .state import read_state, write_state
-from .types import Message, PolicyError, check_data_class
+from .types import PolicyError, check_data_class
 
 log = logging.getLogger("kharness")
 
@@ -43,6 +45,9 @@ class Limits:
     max_question_chars: int = 4000
     rate_limit_per_minute: int = 30
     max_upload_bytes: int = 50 * 1024 * 1024
+    max_history_turns: int = 5
+    max_conversations_per_user: int = 50
+    conversation_ttl_seconds: float = 86_400.0
 
 
 @dataclass
@@ -52,6 +57,7 @@ class Settings:
     data_dir: Path
     users: dict[str, User] = field(default_factory=dict)
     state_dir: Path | None = None  # None: <data_dir>/state (gitignored); load_config defaults outside the tree
+    allow_missing_permissions: bool = False  # True: boot without permissions.json (then only admins read files)
 
 
 def hash_token(token: str) -> str:
@@ -75,7 +81,19 @@ class Harness:
         self._lock = threading.Lock()
         self.audit = AuditLog(self.state_dir / "audit.jsonl")
         manifest_path = d / "permissions.json"
-        rules = PermissionsManifest.from_file(manifest_path).rules if manifest_path.exists() else {}
+        if manifest_path.exists():
+            rules = PermissionsManifest.from_file(manifest_path).rules
+        elif settings.allow_missing_permissions:
+            log.warning(
+                "no permissions manifest; every shipped file is readable by admins only",
+                extra={"expected": str(manifest_path)},
+            )
+            rules = {}
+        else:
+            raise ConfigError(
+                f"permissions manifest {manifest_path} does not exist; add it, or set "
+                '"allow_missing_permissions": true in the config to boot with every file readable by admins only'
+            )
         overlay = read_state(self.state_dir / "permissions.json", "permissions", _overlay) or {}
         self.manifest = PermissionsManifest(rules, overlay)
         self.catalogue = Catalogue(self.files_dir, self.manifest, {"uploads": self.uploads_dir})
@@ -83,7 +101,10 @@ class Harness:
         self.kernels = KernelStore(self.registry)
         self.kernels.on_flagged.append(self._kernels_flagged)
         self.drafts: dict[str, tuple[str, Formula]] = {}
-        self.conversations: dict[str, list[Message]] = {}
+        lim = self.limits
+        self.conversations = ConversationStore(
+            lim.max_history_turns, lim.max_conversations_per_user, lim.conversation_ttl_seconds
+        )
         self._load_formulas()
         self._load_kernels()
         # seeds or formulas may have changed since kernels were approved: re-run every worked example on boot
@@ -94,10 +115,15 @@ class Harness:
     # ---------- loading and persistence ----------
     def _load_formulas(self) -> None:
         items = read_state(self.state_dir / "formulas.json", "formulas", _formula_items)
-        if items is None:
-            seed = self.data_dir / "formulas.json"
-            items = _formula_items(json.loads(seed.read_text())) if seed.exists() else []
-        self.registry.load(items)
+        if items is not None:
+            self.registry.load(items)
+            return
+        seed = self.data_dir / "formulas.json"
+        if seed.exists():
+            try:
+                self.registry.load(_seed_formulas(seed))
+            except FormulaError as exc:
+                raise SeedError(f"seed formulas {seed}: {exc}") from None
 
     def _load_kernels(self) -> None:
         items = read_state(self.state_dir / "kernels.json", "kernels", _kernel_items)
@@ -107,10 +133,12 @@ class Harness:
         for layer in ("domain", "enterprise"):
             folder = self.data_dir / "kernels" / layer
             for p in sorted(folder.glob("*.json")) if folder.exists() else []:
-                data = json.loads(p.read_text())
-                data["layer"] = layer
-                k = self.kernels.propose(Kernel.from_dict({**data, "status": "draft", "approval_hash": ""}))
-                self.kernels.approve(layer, k.name, None, "deployment")
+                k = _seed_kernel(p, layer)
+                try:
+                    k = self.kernels.propose(k)
+                    self.kernels.approve(layer, k.name, None, "deployment")
+                except KernelError as exc:
+                    raise SeedError(f"seed kernel {p}: {exc}") from None
 
     def save_state(self) -> None:
         with self._lock:
@@ -166,17 +194,16 @@ class Harness:
         return None
 
     def session(self, user: User) -> Session:
-        return Session(self, user.id, user.groups)
+        return Session(self, user.id, user.groups, user.admin)
 
     def ask(self, user: User, question: str, conversation_id: str) -> TurnResult:
         if not question.strip():
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        history = self.conversations.setdefault(f"{user.id}:{conversation_id}", [])
-        result = self.session(user).ask(question, history[-10:])
-        history.append(Message("user", question))
-        history.append(Message("assistant", result.answer))
+        history = self.conversations.history(user.id, conversation_id)
+        result = self.session(user).ask(question, history)
+        self.conversations.record(user.id, conversation_id, question, result.answer)
         return result
 
     # ---------- uploads ----------
@@ -245,6 +272,81 @@ class Harness:
         self.save_state()
         self.audit.append("formula_reviewed", {"user": admin.id, "formula": f.qualified, "status": f.status})
         return f
+
+
+class SeedError(ConfigError):
+    """A shipped seed file (formulas.json, kernels/*/*.json) is malformed; the message names the file and field."""
+
+
+def _read_seed_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise SeedError(f"seed file {path} is not UTF-8 text: {exc}") from None
+    except ValueError as exc:
+        raise SeedError(f"seed file {path} is not valid JSON: {exc}") from None
+
+
+def _pydantic_reasons(exc: ValidationError) -> str:
+    return "; ".join(f"field {'.'.join(str(x) for x in e['loc']) or '(top level)'}: {e['msg']}" for e in exc.errors())
+
+
+_SEED_KERNEL_META = {"layer", "author", "owner", "version", "status", "approval_hash", "flag_note", "uses"}
+
+
+def _seed_kernel(path: Path, layer: str) -> Kernel:
+    """Validate one seed kernel file; any problem is a SeedError naming the file and the field."""
+    data = _read_seed_json(path)
+    if not isinstance(data, dict):
+        raise SeedError(f"seed kernel {path}: expected a JSON object, got {type(data).__name__}")
+    body = {k: v for k, v in data.items() if k not in _SEED_KERNEL_META}
+    try:
+        spec = KernelSpec.model_validate(body)
+    except ValidationError as exc:
+        raise SeedError(f"seed kernel {path}: {_pydantic_reasons(exc)}") from None
+    author = data.get("author", "deployment")
+    if not isinstance(author, str) or not author:
+        raise SeedError(f"seed kernel {path}: field author: must be a non-empty string")
+    return Kernel(
+        name=spec.name,
+        purpose=spec.purpose,
+        when_to_use=spec.when_to_use,
+        steps=list(spec.steps),
+        examples=[KernelExample(e.formula, dict(e.inputs), e.expected, e.tolerance) for e in spec.examples],
+        layer=layer,
+        author=author,
+    )
+
+
+_SEED_FORMULA_META = {"namespace", "author", "version", "status", "review_note"}
+
+
+def _seed_formulas(path: Path) -> list[dict]:
+    """Validate the seed formulas file; any problem is a SeedError naming the file, the entry and the field."""
+    data = _read_seed_json(path)
+    if not isinstance(data, list):
+        raise SeedError(f"seed formulas {path}: expected a JSON list of formulas, got {type(data).__name__}")
+    out = []
+    for i, d in enumerate(data):
+        where = f"seed formulas {path}: entry {i + 1}"
+        if not isinstance(d, dict):
+            raise SeedError(f"{where}: expected a JSON object")
+        namespace = d.get("namespace", ENTERPRISE)
+        if namespace != ENTERPRISE and not (isinstance(namespace, str) and namespace.startswith("user.")):
+            raise SeedError(f"{where}: field namespace: must be 'enterprise' or 'user.<id>'")
+        try:
+            spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in _SEED_FORMULA_META})
+        except ValidationError as exc:
+            raise SeedError(f"{where} ({d.get('name', '?')}): {_pydantic_reasons(exc)}") from None
+        author = d.get("author", "deployment")
+        if not isinstance(author, str) or not author:
+            raise SeedError(f"{where}: field author: must be a non-empty string")
+        try:
+            validate_expression(spec.expression)
+        except FormulaError as exc:
+            raise SeedError(f"{where} ({spec.name}): field expression: {exc}") from None
+        out.append(spec.build(namespace, author).to_dict())
+    return out
 
 
 def _formula_items(items: object) -> list[dict]:
@@ -316,14 +418,26 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
         for u in cfg.users
     }
     settings = Settings(
-        enterprise_name=cfg.enterprise_name, scope=cfg.scope, data_dir=data_dir, users=users, state_dir=state_dir
+        enterprise_name=cfg.enterprise_name,
+        scope=cfg.scope,
+        data_dir=data_dir,
+        users=users,
+        state_dir=state_dir,
+        allow_missing_permissions=cfg.allow_missing_permissions,
     )
     b, lim = cfg.budgets, cfg.limits
     h = Harness(
         settings,
         build_router(cfg, client),
         Budgets(b.max_rounds, b.max_tokens, b.max_seconds, b.worker_rounds, b.max_workers),
-        Limits(lim.max_question_chars, lim.rate_limit_per_minute, lim.max_upload_bytes),
+        Limits(
+            lim.max_question_chars,
+            lim.rate_limit_per_minute,
+            lim.max_upload_bytes,
+            lim.max_history_turns,
+            lim.max_conversations_per_user,
+            lim.conversation_ttl_seconds,
+        ),
     )
     log.info(
         "harness booted",

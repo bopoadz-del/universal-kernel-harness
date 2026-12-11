@@ -6,16 +6,24 @@ import argparse
 import json
 import os
 import secrets
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .audit import AuditLog
 from .config import ConfigError, orchestrator_ready, read_config, resolve_dirs, resolve_token_hash
 from .exitchecks import find_figures, same_quantity
+from .formulas import FormulaError
 from .harness import Harness, User, hash_token, load_config
+from .kernels import KernelError
 from .logs import configure_logging
 from .router import ModelRouter
+from .state import StateError, downgrade_state_dir, upgrade_state_dir
 from .types import PolicyError, ProviderError
+
+# what a bad config, seed, question set or state file raises: reported as one line, never as a traceback
+USER_ERRORS = (ConfigError, ValueError, OSError, FormulaError, KernelError, StateError, PolicyError)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -46,10 +54,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     e.add_argument("--model", help="score this one model profile (it serves both roles)")
     e.add_argument("--min-score", type=float, default=1.0, help="pass mark, 0 to 1 (default 1.0)")
     e.add_argument("--report", help="write the full scored report as JSON to this file")
-    v = sub.add_parser("verify-audit", help="check the audit log chain")
+    v = sub.add_parser("verify-audit", help="check the audit log chain and its anchored tail (read-only)")
     v.add_argument("--config", default="harness.json")
+    m = sub.add_parser("migrate-state", help="upgrade the state files to this release's schema, or --down to v1")
+    m.add_argument("--config", default="harness.json")
+    m.add_argument("--down", action="store_true", help="rewrite the state as schema version 1 (kharness 0.1.x)")
+    m.add_argument("--from-backup", action="store_true", help="with --down: restore the .v1.bak copies instead")
     args = p.parse_args(argv)
+    try:
+        run(args)
+    except USER_ERRORS as exc:
+        message = "; ".join(line.strip() for line in str(exc).splitlines() if line.strip()) or type(exc).__name__
+        print(f"kharness {args.cmd}: error: {message}", file=sys.stderr)
+        raise SystemExit(2) from None
 
+
+def run(args: argparse.Namespace) -> None:
     if args.cmd == "token":
         t = secrets.token_urlsafe(24)
         print(f"token (give to the user):        {t}")
@@ -57,10 +77,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     elif args.cmd == "check-config":
         raise SystemExit(check_config(Path(args.config), args.require_provider))
     elif args.cmd == "verify-audit":
-        h = load_config(Path(args.config))
-        ok, n, msg = h.audit.verify()
+        cfg = read_config(Path(args.config))
+        _, state_dir = resolve_dirs(cfg, Path(args.config))
+        ok, n, msg = AuditLog.open_readonly(state_dir / "audit.jsonl").verify()
         print(f"{'OK' if ok else 'BROKEN'}: {n} entries, {msg}")
         raise SystemExit(0 if ok else 1)
+    elif args.cmd == "migrate-state":
+        if args.from_backup and not args.down:
+            raise ConfigError("--from-backup only goes with --down")
+        cfg = read_config(Path(args.config))
+        _, state_dir = resolve_dirs(cfg, Path(args.config))
+        lines = downgrade_state_dir(state_dir, args.from_backup) if args.down else upgrade_state_dir(state_dir)
+        for line in lines:
+            print(f"{state_dir}/{line}")
     elif args.cmd == "smoke":
         raise SystemExit(smoke(Path(args.config), args.user, args.question, args.allow_no_sources))
     elif args.cmd == "eval":
@@ -147,18 +176,37 @@ def smoke(config: Path, user_id: str | None, question: str, allow_no_sources: bo
 
 def load_question_set(path: Path) -> list[dict[str, Any]]:
     """A question set: {"questions": [{"id", "question", "expect": {"figures", "contains", "declined", "cites"}}]}."""
-    data = json.loads(Path(path).read_text())
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"question set {path} does not exist") from None
+    except ValueError as exc:
+        raise ValueError(f"question set {path} is not valid JSON: {exc}") from None
     items = data.get("questions") if isinstance(data, dict) else None
     if not isinstance(items, list) or not items:
         raise ValueError(f'{path}: expected {{"questions": [...]}} with at least one question')
     allowed_expect = {"figures", "contains", "declined", "cites"}
+    seen: set[str] = set()
     for i, q in enumerate(items):
+        where = f"{path}: question {i + 1}"
         if not isinstance(q, dict) or not isinstance(q.get("question"), str) or not q["question"].strip():
-            raise ValueError(f"{path}: question {i + 1} needs a non-empty 'question'")
+            raise ValueError(f"{where} needs a non-empty 'question'")
+        if set(q) - {"id", "question", "expect"}:
+            raise ValueError(f"{where}: unknown keys {sorted(set(q) - {'id', 'question', 'expect'})}")
         expect = q.get("expect", {})
         if not isinstance(expect, dict) or set(expect) - allowed_expect:
-            raise ValueError(f"{path}: question {i + 1}: 'expect' may only hold {sorted(allowed_expect)}")
-        q.setdefault("id", f"q{i + 1}")
+            raise ValueError(f"{where}: 'expect' must be an object holding only {sorted(allowed_expect)}")
+        for key in ("figures", "contains"):
+            value = expect.get(key, [])
+            if not isinstance(value, list) or not all(isinstance(x, (str, int, float)) for x in value):
+                raise ValueError(f"{where}: expect.{key} must be a list of strings or numbers")
+        for key in ("declined", "cites"):
+            if key in expect and not isinstance(expect[key], bool):
+                raise ValueError(f"{where}: expect.{key} must be true or false")
+        qid = q.setdefault("id", f"q{i + 1}")
+        if not isinstance(qid, str) or not qid or qid in seen:
+            raise ValueError(f"{where}: 'id' must be a unique non-empty string")
+        seen.add(qid)
     return items
 
 

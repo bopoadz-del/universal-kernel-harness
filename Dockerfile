@@ -1,32 +1,46 @@
 # syntax=docker/dockerfile:1
-# Reproducible build (see README, "Reproducible image"): the base image is pinned by digest, every Python
-# dependency is installed from hash-locked files, no bytecode is compiled into the image, no user database is
-# written, and BuildKit clamps every file time to SOURCE_DATE_EPOCH:
-#   docker buildx build --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+# Reproducible two-stage build (see README, "Reproducible image"). The base image is pinned by digest, every pip
+# install uses hash-locked files with --require-hashes (the package's own wheel is hashed in the builder), no bytecode
+# is compiled into the image, and BuildKit clamps every file time to SOURCE_DATE_EPOCH:
+#   docker buildx build --provenance=false --sbom=false --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
 #     --output type=docker,name=kharness,rewrite-timestamp=true .
+# The builder stage holds setuptools and builds the wheel; the runtime stage gets only the runtime lock and that
+# wheel, and pip itself is removed from it, so no build tool is left in the image that runs.
 ARG PYTHON_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
-FROM ${PYTHON_IMAGE}
+
+FROM ${PYTHON_IMAGE} AS builder
 ARG SOURCE_DATE_EPOCH=0
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
+WORKDIR /build
+COPY requirements-build.lock ./
+RUN pip install --no-compile --no-deps --require-hashes -r requirements-build.lock
+COPY pyproject.toml README.md LICENSE ./
+COPY kharness ./kharness
+RUN pip wheel --no-deps --no-build-isolation --wheel-dir /build/dist . \
+    && wheel="$(ls /build/dist/kharness-*.whl)" \
+    && echo "kharness @ file://$wheel --hash=sha256:$(sha256sum "$wheel" | cut -d' ' -f1)" > /build/wheel.lock
+COPY requirements.lock ./
+# the runtime install, into its own prefix: only the runtime lock and the wheel built above, both hash-checked
+RUN pip install --no-compile --no-deps --require-hashes --prefix=/install -r requirements.lock -r /build/wheel.lock
+
+FROM ${PYTHON_IMAGE}
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     KHARNESS_CONFIG=/app/deploy/harness.json \
     KHARNESS_STATE_DIR=/var/lib/kharness \
     PORT=8080
+# no build or packaging tool is needed to run the service: remove pip (and setuptools/wheel if the base has them)
+RUN python -m pip uninstall --yes --no-input pip setuptools wheel && rm -rf /usr/local/bin/pip* /tmp/*
+COPY --from=builder /install /usr/local
 WORKDIR /app
-COPY requirements.lock requirements-build.lock ./
-RUN pip install --no-compile --no-deps --require-hashes -r requirements.lock -r requirements-build.lock
-COPY pyproject.toml README.md LICENSE ./
-COPY kharness ./kharness
-RUN pip install --no-compile --no-deps --no-build-isolation . \
-    && rm -rf build kharness.egg-info /tmp/* \
-    && mkdir -p /var/lib/kharness \
-    && chown 10001:10001 /var/lib/kharness
 COPY deploy ./deploy
 COPY example ./example
-# a numeric user: no /etc/passwd change, so no build-date field in the image
+RUN mkdir -p /var/lib/kharness && chown 10001:10001 /var/lib/kharness
+# a numeric, non-root user: no /etc/passwd change, so no build-date field in the image
 USER 10001:10001
 EXPOSE 8080
 # liveness only: the process serves. Readiness (a usable model provider) is /api/ready.

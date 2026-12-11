@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Stand-in for docker: records calls; `push` adds the tag to the fake ECR in $STUB_STATE."""
+"""Stand-in for docker: records calls and keeps local images and ECR pushes in $STUB_STATE.
 
+Local images: state["local"] maps a name to its image id. `load` adds the archive's image under the name in
+state["archive"]; `buildx build` adds the --output name; `push` adds the tag to the fake ECR with a digest
+derived from the image id (state["images"][repo][tag]).
+"""
+
+import hashlib
 import json
 import os
 import sys
@@ -8,15 +14,51 @@ import sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps({"docker": args}) + "\n")
+with open(os.environ["STUB_STATE"], encoding="utf-8") as f:
+    st = json.load(f)
+local = st.setdefault("local", {})
+GOOD_CONFIG = {"User": "10001:10001", "Healthcheck": {"Test": ["CMD", "python", "-c", "urlopen('http://127.0.0.1:8080/api/health')"]}}
+
+
+def save():
+    with open(os.environ["STUB_STATE"], "w", encoding="utf-8") as f:
+        json.dump(st, f)
+
+
 if args[:1] == ["version"]:
     print(os.environ.get("STUB_DOCKER_VERSION", "27.3.1"))
+elif args[:2] == ["buildx", "version"]:
+    print("github.com/docker/buildx v0.19.0")
+elif args[:2] == ["buildx", "build"]:
+    output = args[args.index("--output") + 1]
+    name = dict(p.split("=", 1) for p in output.split(",") if "=" in p)["name"]
+    local[name] = "sha256:" + hashlib.sha256(b"built-here").hexdigest()
+    save()
+elif args[:1] == ["load"]:
+    arc = st["archive"]
+    local[arc["name"]] = arc["id"]
+    save()
+    print(f"Loaded image: {arc['name']}")
+elif args[:2] == ["image", "inspect"]:
+    ref = args[-1]
+    if ref not in local:
+        print(f"Error: No such image: {ref}", file=sys.stderr)
+        sys.exit(1)
+    fmt = args[args.index("--format") + 1]
+    print(local[ref] if fmt == "{{.Id}}" else json.dumps(st.get("image_config", GOOD_CONFIG)))
 elif args[:1] == ["login"]:
     sys.stdin.read()
     print("Login Succeeded")
+elif args[:1] == ["tag"]:
+    local[args[2]] = local[args[1]]
+    save()
 elif args[:1] == ["push"]:
-    repo, tag = args[1].rsplit("/", 1)[1].split(":")
-    with open(os.environ["STUB_STATE"], encoding="utf-8") as f:
-        st = json.load(f)
-    st["images"].setdefault(repo, []).append(tag)
-    with open(os.environ["STUB_STATE"], "w", encoding="utf-8") as f:
-        json.dump(st, f)
+    repo_path, tag = args[1].rsplit(":", 1)
+    repo = repo_path.split("/", 1)[1]
+    digest = "sha256:" + hashlib.sha256(local[args[1]].encode()).hexdigest()
+    st["images"].setdefault(repo, {})[tag] = digest
+    save()
+    print(f"{tag}: digest: {digest} size: 1234")
+else:
+    print(f"stub docker does not handle {args}", file=sys.stderr)
+    sys.exit(2)

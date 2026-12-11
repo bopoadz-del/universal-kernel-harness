@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in for curl: records the URL; fails (exit 22) when $STUB_CURL_FAIL is set."""
+"""Stand-in for curl: records the arguments; fails (exit 22) when $STUB_CURL_FAIL is set."""
 
 import json
 import os

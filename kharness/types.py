@@ -70,12 +70,22 @@ def check_data_class(value: str) -> str:
 class ProviderError(Exception):
     """A provider failure in the standard form every adapter raises."""
 
-    def __init__(self, kind: str, message: str, status: int | None = None, retry_after: float | None = None):
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        status: int | None = None,
+        retry_after: float | None = None,
+        failures: list[dict[str, Any]] | None = None,
+    ):
         super().__init__(f"{kind}: {message}")
         # "rate_limit" | "timeout" | "server" | "auth" | "bad_request" | "network" | "bad_response"
         self.kind = kind
+        self.message = message
         self.status = status
         self.retry_after = retry_after
+        # when every model failed: one record per failed attempt (provider, model, kind, status, reason), no secrets
+        self.failures = failures or []
 
     @property
     def retryable(self) -> bool:

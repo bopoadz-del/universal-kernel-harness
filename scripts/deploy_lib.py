@@ -5,26 +5,35 @@ quoting is never an issue and secret values are only ever read from the environm
 to private files, never put on a command line.
 
 Subcommands:
-  get PATH                 read JSON on stdin, print the value at a dotted PATH ("" when absent)
-  find-service NAME        read `apprunner list-services` JSON on stdin, print the ARN or ""
-  image-tags               read `ecr describe-images` JSON on stdin, print one tag per line
-  desired                  print the desired App Runner service config (from environment vars)
-  current                  read `apprunner describe-service` JSON on stdin, print it in the same shape
-  diff A B                 print a unified diff of two JSON files; exit 0 always
-  service-input OP WANT OUT  write --cli-input-json for create-service/update-service (OP) from WANT to OUT
-  secret-input NAME FILE   write --cli-input-json for `ssm put-parameter` of env var NAME to FILE (0600)
+  get PATH                  read JSON on stdin, print the value at a dotted PATH ("" when absent)
+  output KEY                read `cloudformation describe-stacks` JSON on stdin, print stack output KEY ("" if absent)
+  param KEY                 read `describe-stacks` JSON on stdin, print stack parameter KEY ("" if absent)
+  image-digest              read `ecr describe-images` JSON on stdin, print the first image's digest ("" if none)
+  default-subnets           read `ec2 describe-subnets` JSON on stdin, print one default subnet per availability
+                            zone (sorted by zone, at most two) comma-separated; exit 1 if there are fewer than two
+  params OUT                write the stack parameters (--parameters file://OUT) from the environment
+  reuse-params OUT          read `describe-stacks` JSON on stdin; write parameters that keep every current value
+                            except ImageUri, which becomes $IMAGE_REF (used by rollback)
+  changes                   read `cloudformation describe-change-set` JSON on stdin, print one line per change,
+                            marking Replace/Remove as DESTRUCTIVE; exit 3 if a stateful resource would be
+                            replaced or removed
+  change-set-empty          read `describe-change-set` JSON on stdin; exit 0 if it failed only because nothing changes
+  secret-input NAME FILE    write --cli-input-json for `ssm put-parameter` of env var NAME to FILE (0600)
 """
 
 from __future__ import annotations
 
-import difflib
 import json
 import os
 import sys
-from pathlib import Path
 from typing import Any
 
 SECRET_NAMES = ("KHARNESS_ADMIN_TOKEN_SHA256", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY")
+# stack parameter that says whether the optional provider key secret is injected
+KEY_FLAGS = {"ANTHROPIC_API_KEY": "AnthropicKey", "OPENAI_API_KEY": "OpenAIKey", "GEMINI_API_KEY": "GeminiKey"}
+# resources whose replacement or removal loses data: the state file system and the log history
+STATEFUL_TYPES = frozenset({"AWS::EFS::FileSystem", "AWS::Logs::LogGroup"})
+NO_CHANGES = ("didn't contain changes", "No updates are to be performed")
 
 
 def _env(name: str) -> str:
@@ -48,88 +57,71 @@ def _dig(doc: Any, path: str) -> Any:
     return doc
 
 
-def desired() -> dict[str, Any]:
-    service, region, account = _env("SERVICE"), _env("REGION"), _env("ACCOUNT")
-    secrets = {
-        name: f"arn:aws:ssm:{region}:{account}:parameter/{service}/{name}"
-        for name in SECRET_NAMES
-        if os.environ.get(name)
-    }
-    return {
-        "ServiceName": service,
-        "Image": _env("IMAGE"),
-        "Port": "8080",
-        "AccessRoleArn": _env("ACCESS_ROLE_ARN"),
-        "InstanceRoleArn": _env("INSTANCE_ROLE_ARN"),
+def _stack(described: dict[str, Any]) -> dict[str, Any]:
+    stacks = described.get("Stacks") or []
+    return stacks[0] if stacks else {}
+
+
+def stack_value(described: dict[str, Any], section: str, key: str) -> str:
+    kind = "Output" if section == "Outputs" else "Parameter"
+    for item in _stack(described).get(section) or []:
+        if item.get(f"{kind}Key") == key:
+            return str(item.get(f"{kind}Value", ""))
+    return ""
+
+
+def default_subnets(described: dict[str, Any]) -> list[str]:
+    by_zone: dict[str, str] = {}
+    for s in described.get("Subnets") or []:
+        if s.get("DefaultForAz") and s.get("AvailabilityZone") and s.get("SubnetId"):
+            by_zone.setdefault(s["AvailabilityZone"], s["SubnetId"])
+    return [by_zone[z] for z in sorted(by_zone)][:2]
+
+
+def params() -> list[dict[str, str]]:
+    values = {
+        "ImageUri": _env("IMAGE_REF"),
+        "VpcId": _env("VPC_ID"),
+        "SubnetIds": _env("SUBNET_IDS"),
+        "CertificateArn": os.environ.get("CERTIFICATE_ARN", ""),
+        "DomainName": os.environ.get("DOMAIN_NAME", ""),
+        "HealthCheckPath": _env("HEALTH_PATH"),
+        "ConfigPath": _env("CONFIG_IN_IMAGE"),
         "Cpu": _env("CPU"),
         "Memory": _env("MEMORY"),
-        "RuntimeEnvironmentVariables": {"KHARNESS_CONFIG": _env("CONFIG_IN_IMAGE")},
-        "RuntimeEnvironmentSecrets": secrets,
-        "HealthCheck": {
-            "Protocol": "HTTP",
-            "Path": "/api/health",
-            "Interval": 10,
-            "Timeout": 5,
-            "HealthyThreshold": 1,
-            "UnhealthyThreshold": 5,
-        },
-        "AutoDeploymentsEnabled": False,
     }
+    for name, flag in KEY_FLAGS.items():
+        values[flag] = "true" if os.environ.get(name) else "false"
+    return [{"ParameterKey": k, "ParameterValue": v} for k, v in values.items()]
 
 
-def current(described: dict[str, Any]) -> dict[str, Any]:
-    svc = described.get("Service") or {}
-    src = svc.get("SourceConfiguration") or {}
-    repo = src.get("ImageRepository") or {}
-    img = repo.get("ImageConfiguration") or {}
-    inst = svc.get("InstanceConfiguration") or {}
-    return {
-        "ServiceName": svc.get("ServiceName"),
-        "Image": repo.get("ImageIdentifier"),
-        "Port": img.get("Port"),
-        "AccessRoleArn": (src.get("AuthenticationConfiguration") or {}).get("AccessRoleArn"),
-        "InstanceRoleArn": inst.get("InstanceRoleArn"),
-        "Cpu": inst.get("Cpu"),
-        "Memory": inst.get("Memory"),
-        "RuntimeEnvironmentVariables": img.get("RuntimeEnvironmentVariables") or {},
-        "RuntimeEnvironmentSecrets": img.get("RuntimeEnvironmentSecrets") or {},
-        "HealthCheck": svc.get("HealthCheckConfiguration") or {},
-        "AutoDeploymentsEnabled": src.get("AutoDeploymentsEnabled"),
-    }
+def reuse_params(described: dict[str, Any]) -> list[dict[str, Any]]:
+    keys = [p["ParameterKey"] for p in _stack(described).get("Parameters") or [] if p.get("ParameterKey")]
+    if "ImageUri" not in keys:
+        raise SystemExit("deploy_lib: the stack has no ImageUri parameter")
+    out: list[dict[str, Any]] = [{"ParameterKey": k, "UsePreviousValue": True} for k in keys if k != "ImageUri"]
+    out.append({"ParameterKey": "ImageUri", "ParameterValue": _env("IMAGE_REF")})
+    return out
 
 
-def service_input(op: str, want: dict[str, Any]) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "SourceConfiguration": {
-            "AuthenticationConfiguration": {"AccessRoleArn": want["AccessRoleArn"]},
-            "AutoDeploymentsEnabled": want["AutoDeploymentsEnabled"],
-            "ImageRepository": {
-                "ImageIdentifier": want["Image"],
-                "ImageRepositoryType": "ECR",
-                "ImageConfiguration": {
-                    "Port": want["Port"],
-                    "RuntimeEnvironmentVariables": want["RuntimeEnvironmentVariables"],
-                    "RuntimeEnvironmentSecrets": want["RuntimeEnvironmentSecrets"],
-                },
-            },
-        },
-        "InstanceConfiguration": {
-            "Cpu": want["Cpu"],
-            "Memory": want["Memory"],
-            "InstanceRoleArn": want["InstanceRoleArn"],
-        },
-        "HealthCheckConfiguration": want["HealthCheck"],
-    }
-    if op == "create":
-        body["ServiceName"] = want["ServiceName"]
-    elif op == "update":
-        body["ServiceArn"] = _env("ARN")
-    else:
-        raise SystemExit(f"deploy_lib: unknown service operation {op!r}")
-    return body
+def changes(described: dict[str, Any]) -> tuple[list[str], bool]:
+    lines, stateful = [], False
+    for change in described.get("Changes") or []:
+        rc = change.get("ResourceChange") or {}
+        action, replacement = rc.get("Action", "?"), rc.get("Replacement")
+        rtype, logical = rc.get("ResourceType", "?"), rc.get("LogicalResourceId", "?")
+        replaced = action == "Modify" and replacement in ("True", "Conditional")
+        destructive = action == "Remove" or replaced
+        verb = action
+        if replaced:
+            verb = "Replace" if replacement == "True" else "Replace (conditional)"
+        mark = "DESTRUCTIVE " if destructive else ""
+        lines.append(f"  {mark}{verb:<22} {logical} ({rtype})")
+        stateful = stateful or (destructive and rtype in STATEFUL_TYPES)
+    return lines or ["  (no changes)"], stateful
 
 
-def write_private(path: str, doc: dict[str, Any]) -> None:
+def write_private(path: str, doc: Any) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(doc, f)
@@ -144,25 +136,28 @@ def main(argv: list[str]) -> int:
     if cmd == "get":
         value = _dig(json.load(sys.stdin), args[0])
         print("" if value is None else value if isinstance(value, str) else json.dumps(value))
-    elif cmd == "find-service":
-        services = json.load(sys.stdin).get("ServiceSummaryList") or []
-        print(next((s.get("ServiceArn", "") for s in services if s.get("ServiceName") == args[0]), ""))
-    elif cmd == "image-tags":
-        for detail in json.load(sys.stdin).get("imageDetails") or []:
-            for tag in detail.get("imageTags") or []:
-                print(tag)
-    elif cmd == "desired":
-        print(json.dumps(desired(), indent=2, sort_keys=True))
-    elif cmd == "current":
-        print(json.dumps(current(json.load(sys.stdin)), indent=2, sort_keys=True))
-    elif cmd == "diff":
-        a = Path(args[0]).read_text(encoding="utf-8").splitlines()
-        b = Path(args[1]).read_text(encoding="utf-8").splitlines()
-        lines = list(difflib.unified_diff(a, b, "current", "desired", lineterm=""))
-        print("\n".join(lines) if lines else "(no changes)")
-    elif cmd == "service-input":
-        want = json.loads(Path(args[1]).read_text(encoding="utf-8"))
-        write_private(args[2], service_input(args[0], want))
+    elif cmd == "output":
+        print(stack_value(json.load(sys.stdin), "Outputs", args[0]))
+    elif cmd == "param":
+        print(stack_value(json.load(sys.stdin), "Parameters", args[0]))
+    elif cmd == "image-digest":
+        details = json.load(sys.stdin).get("imageDetails") or []
+        print(details[0].get("imageDigest", "") if details else "")
+    elif cmd == "default-subnets":
+        subnets = default_subnets(json.load(sys.stdin))
+        print(",".join(subnets))
+        return 0 if len(subnets) == 2 else 1
+    elif cmd == "params":
+        write_private(args[0], params())
+    elif cmd == "reuse-params":
+        write_private(args[0], reuse_params(json.load(sys.stdin)))
+    elif cmd == "changes":
+        lines, stateful = changes(json.load(sys.stdin))
+        print("\n".join(lines))
+        return 3 if stateful else 0
+    elif cmd == "change-set-empty":
+        reason = str(json.load(sys.stdin).get("StatusReason") or "")
+        return 0 if any(s in reason for s in NO_CHANGES) else 1
     elif cmd == "secret-input":
         name, path = args
         if name not in SECRET_NAMES:
@@ -170,7 +165,7 @@ def main(argv: list[str]) -> int:
         write_private(
             path,
             {
-                "Name": f"/{_env('SERVICE')}/{name}",
+                "Name": f"/{_env('STACK')}/{name}",
                 "Type": "SecureString",
                 "Value": _env(name),
                 "Overwrite": True,

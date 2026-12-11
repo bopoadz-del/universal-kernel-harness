@@ -2,7 +2,12 @@
 """Stand-in for the aws CLI used by tests/test_deploy_script.py.
 
 Keeps a fake account in the JSON file $STUB_STATE and appends every call (argv, plus the mode and
-content of any --cli-input-json file) to $STUB_LOG, one JSON object per line.
+content of any --cli-input-json / --parameters file) to $STUB_LOG, one JSON object per line.
+
+Fake CloudFormation: a change set compares the submitted parameters with the stack's; a changed ImageUri
+modifies the task definition (replaced) and the service; anything listed in state["extra_changes"] is
+added to every change set. Executing applies the parameters; state["fail_execute"] makes the stack end in
+UPDATE_ROLLBACK_COMPLETE (or ROLLBACK_COMPLETE on create) instead.
 """
 
 import json
@@ -13,6 +18,16 @@ import sys
 STATE = os.environ["STUB_STATE"]
 LOG = os.environ["STUB_LOG"]
 args = sys.argv[1:]
+ACCOUNT = "123456789012"
+REGION = os.environ.get("AWS_REGION", "eu-central-1")
+RESOURCES = [
+    ("LogGroup", "AWS::Logs::LogGroup"),
+    ("Cluster", "AWS::ECS::Cluster"),
+    ("FileSystem", "AWS::EFS::FileSystem"),
+    ("LoadBalancer", "AWS::ElasticLoadBalancingV2::LoadBalancer"),
+    ("TaskDefinition", "AWS::ECS::TaskDefinition"),
+    ("Service", "AWS::ECS::Service"),
+]
 
 
 def load():
@@ -34,12 +49,20 @@ def fail(msg, code=254):
     sys.exit(code)
 
 
+def read_file_arg(name):
+    path = opt(name).removeprefix("file://")
+    entry[f"{name.strip('-')}_mode"] = oct(stat.S_IMODE(os.stat(path).st_mode))
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 entry = {"argv": args}
 if "--cli-input-json" in args:
-    path = opt("--cli-input-json").removeprefix("file://")
-    entry["input_mode"] = oct(stat.S_IMODE(os.stat(path).st_mode))
-    with open(path, encoding="utf-8") as f:
-        entry["input"] = json.load(f)
+    entry["input"] = json.loads(read_file_arg("--cli-input-json"))
+if "--parameters" in args:
+    entry["parameters"] = json.loads(read_file_arg("--parameters"))
+if "--template-body" in args:
+    entry["template_chars"] = len(read_file_arg("--template-body"))
 with open(LOG, "a", encoding="utf-8") as f:
     f.write(json.dumps(entry) + "\n")
 
@@ -50,10 +73,30 @@ if args == ["--version"]:
 st = load()
 svc_name, op = args[0], args[1]
 out = None
-region = os.environ.get("AWS_REGION", "eu-central-1")
+
+
+def outputs(params):
+    dns = "kh-alb-1.eu-central-1.elb.amazonaws.com"
+    url = f"https://{params['DomainName']}" if params.get("CertificateArn") else f"http://{dns}"
+    return [
+        {"OutputKey": "Url", "OutputValue": url},
+        {"OutputKey": "LoadBalancerDns", "OutputValue": dns},
+        {"OutputKey": "ClusterName", "OutputValue": "kernel-harness"},
+        {"OutputKey": "ServiceName", "OutputValue": "kernel-harness"},
+    ]
+
 
 if svc_name == "sts" and op == "get-caller-identity":
-    out = {"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/ci"}
+    out = {"Account": ACCOUNT, "Arn": f"arn:aws:iam::{ACCOUNT}:user/ci"}
+elif svc_name == "ec2":
+    if op == "describe-vpcs":
+        out = {"Vpcs": [{"VpcId": "vpc-0abc", "IsDefault": True}] if st.get("default_vpc", True) else []}
+    elif op == "describe-subnets":
+        out = {"Subnets": st.get("subnets", [
+            {"SubnetId": "subnet-0bbb", "AvailabilityZone": "eu-central-1b", "DefaultForAz": True},
+            {"SubnetId": "subnet-0aaa", "AvailabilityZone": "eu-central-1a", "DefaultForAz": True},
+            {"SubnetId": "subnet-0ccc", "AvailabilityZone": "eu-central-1c", "DefaultForAz": True},
+        ])}
 elif svc_name == "ecr":
     if op == "describe-repositories":
         if opt("--repository-names") not in st["repos"]:
@@ -66,26 +109,14 @@ elif svc_name == "ecr":
         repo = opt("--repository-name")
         if repo not in st["repos"]:
             fail("RepositoryNotFoundException")
-        out = {"imageDetails": [{"imageTags": [t]} for t in st["images"].get(repo, [])]}
+        tag = opt("--image-ids").removeprefix("imageTag=")
+        images = st["images"].get(repo, {})
+        if tag not in images:
+            fail("ImageNotFoundException")
+        out = {"imageDetails": [{"imageTags": [tag], "imageDigest": images[tag]}]}
     elif op == "get-login-password":
         print("stub-password")
         sys.exit(0)
-elif svc_name == "iam":
-    role = opt("--role-name")
-    if op == "get-role":
-        if role not in st["roles"]:
-            fail("NoSuchEntity")
-        out = {"Role": {"RoleName": role, "Arn": f"arn:aws:iam::123456789012:role/{role}"}}
-    elif op == "create-role":
-        doc = opt("--assume-role-policy-document").removeprefix("file://")
-        with open(doc, encoding="utf-8") as f:
-            json.load(f)
-        st["roles"].append(role)
-        out = {"Role": {"RoleName": role}}
-    elif op in ("attach-role-policy", "put-role-policy"):
-        if role not in st["roles"]:
-            fail("NoSuchEntity")
-        out = {}
 elif svc_name == "ssm":
     if op == "put-parameter":
         if "--cli-input-json" in args:
@@ -99,47 +130,109 @@ elif svc_name == "ssm":
         if name not in st["params"]:
             fail("ParameterNotFound")
         out = {"Parameter": {"Name": name, "Value": st["params"][name]["Value"]}}
-elif svc_name == "apprunner":
-    svc = st.get("service")
-    if op == "list-services":
-        out = {"ServiceSummaryList": [{"ServiceName": svc["ServiceName"], "ServiceArn": svc["ServiceArn"]}] if svc else []}
-    elif op == "describe-service":
-        if not svc or opt("--service-arn") != svc["ServiceArn"]:
-            fail("ResourceNotFoundException")
-        if svc["Status"] == "OPERATION_IN_PROGRESS":
-            svc["busy"] -= 1
-            if svc["busy"] <= 0:
-                svc["Status"] = st.get("final_status", "RUNNING")
-        out = {"Service": {k: v for k, v in svc.items() if k != "busy"}}
-    elif op in ("create-service", "update-service"):
-        body = entry["input"]
-        if op == "update-service":
-            if not svc or body["ServiceArn"] != svc["ServiceArn"]:
-                fail("ResourceNotFoundException")
-            if svc["Status"] != "RUNNING":
-                fail("InvalidStateException")
+elif svc_name == "ecs" and op == "wait" and args[2] == "services-stable":
+    if st.get("ecs_unstable"):
+        print("Waiter ServicesStable failed: Max attempts exceeded", file=sys.stderr)
+        sys.exit(255)
+    sys.exit(0)
+elif svc_name == "cloudformation":
+    stack = st.get("stack")
+    name = opt("--stack-name")
+    sets = st.setdefault("change_sets", {})
+    if op == "describe-stacks":
+        if not stack or stack["StackStatus"] == "DELETE_COMPLETE":
+            fail(f"ValidationError: Stack with id {name} does not exist")
+        if stack["StackStatus"].endswith("_IN_PROGRESS") and stack["StackStatus"] != "REVIEW_IN_PROGRESS":
+            stack["busy"] = stack.get("busy", 1) - 1
+            if stack["busy"] <= 0:
+                stack["StackStatus"] = "UPDATE_COMPLETE"
+        params = stack.get("Parameters", {})
+        out = {"Stacks": [{
+            "StackName": name,
+            "StackStatus": stack["StackStatus"],
+            "Parameters": [{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()],
+            "Outputs": outputs(params) if params else [],
+        }]}
+    elif op == "list-change-sets":
+        out = {"Summaries": [{"ChangeSetName": n} for n in sets]}
+    elif op == "create-change-set":
+        cs_type = opt("--change-set-type")
+        if cs_type == "CREATE":
+            if stack and stack["StackStatus"] != "REVIEW_IN_PROGRESS":
+                fail("ValidationError: Stack already exists")
+            if not stack:
+                stack = st["stack"] = {"StackStatus": "REVIEW_IN_PROGRESS", "Parameters": {}}
+        elif not stack or stack["StackStatus"] in ("REVIEW_IN_PROGRESS", "ROLLBACK_COMPLETE"):
+            fail("ValidationError: stack cannot be updated")
+        old = stack.get("Parameters", {})
+        new = {}
+        for p in entry["parameters"]:
+            if p.get("UsePreviousValue"):
+                if p["ParameterKey"] not in old:
+                    fail("ValidationError: no previous value")
+                new[p["ParameterKey"]] = old[p["ParameterKey"]]
+            else:
+                new[p["ParameterKey"]] = p["ParameterValue"]
+        if not new.get("ImageUri", "").startswith(f"{ACCOUNT}.dkr.ecr."):
+            fail("ValidationError: ImageUri does not match the AllowedPattern")
+        if cs_type == "CREATE":
+            changes = [{"ResourceChange": {"Action": "Add", "LogicalResourceId": l, "ResourceType": t}} for l, t in RESOURCES]
         else:
-            if svc:
-                fail("ServiceAlreadyExists")
-            svc = {
-                "ServiceName": body["ServiceName"],
-                "ServiceArn": f"arn:aws:apprunner:{region}:123456789012:service/{body['ServiceName']}/abc",
-                "ServiceUrl": "abc.awsapprunner.com",
-            }
-        svc.update(
-            SourceConfiguration=body["SourceConfiguration"],
-            InstanceConfiguration=body["InstanceConfiguration"],
-            HealthCheckConfiguration=body["HealthCheckConfiguration"],
-            Status="OPERATION_IN_PROGRESS",
-            busy=2,
-        )
-        st["service"] = svc
-        out = {"Service": {"ServiceArn": svc["ServiceArn"]}}
-    elif op == "delete-service":
-        st["service"] = None
+            changes = []
+            if new.get("ImageUri") != old.get("ImageUri"):
+                changes.append({"ResourceChange": {"Action": "Modify", "Replacement": "True",
+                                                   "LogicalResourceId": "TaskDefinition", "ResourceType": "AWS::ECS::TaskDefinition"}})
+                changes.append({"ResourceChange": {"Action": "Modify", "Replacement": "False",
+                                                   "LogicalResourceId": "Service", "ResourceType": "AWS::ECS::Service"}})
+            if new.get("HealthCheckPath") != old.get("HealthCheckPath"):
+                changes.append({"ResourceChange": {"Action": "Modify", "Replacement": "False",
+                                                   "LogicalResourceId": "TargetGroup",
+                                                   "ResourceType": "AWS::ElasticLoadBalancingV2::TargetGroup"}})
+            changes += st.get("extra_changes", [])
+        cs = opt("--change-set-name")
+        sets[cs] = {"type": cs_type, "params": new, "changes": changes}
+        out = {"Id": f"arn:aws:cloudformation:{REGION}:{ACCOUNT}:changeSet/{cs}/1"}
+    elif op == "wait" and args[2] == "change-set-create-complete":
+        if sets.get(opt("--change-set-name"), {}).get("changes"):
+            sys.exit(0)
+        print("Waiter ChangeSetCreateComplete failed: Waiter encountered a terminal failure state", file=sys.stderr)
+        sys.exit(255)
+    elif op == "describe-change-set":
+        cs = sets.get(opt("--change-set-name"))
+        if cs is None:
+            fail("ChangeSetNotFound")
+        if cs["changes"]:
+            out = {"Status": "CREATE_COMPLETE", "Changes": cs["changes"]}
+        else:
+            out = {"Status": "FAILED", "Changes": [],
+                   "StatusReason": "The submitted information didn't contain changes. Submit different information to create a change set."}
+    elif op == "delete-change-set":
+        if sets.pop(opt("--change-set-name"), None) is None:
+            fail("ChangeSetNotFound")
+        out = {}
+    elif op == "execute-change-set":
+        cs = sets.pop(opt("--change-set-name"))
+        sets.clear()  # executing a change set deletes the stack's other change sets
+        if st.get("fail_execute"):
+            stack["StackStatus"] = "ROLLBACK_COMPLETE" if cs["type"] == "CREATE" else "UPDATE_ROLLBACK_COMPLETE"
+        else:
+            stack["Parameters"] = cs["params"]
+            stack["StackStatus"] = "CREATE_COMPLETE" if cs["type"] == "CREATE" else "UPDATE_COMPLETE"
+        out = {}
+    elif op == "wait" and args[2] in ("stack-create-complete", "stack-update-complete", "stack-delete-complete"):
+        want = {"stack-create-complete": "CREATE_COMPLETE", "stack-update-complete": "UPDATE_COMPLETE",
+                "stack-delete-complete": None}[args[2]]
+        status = stack["StackStatus"] if stack else None
+        if (want is None and stack is None) or status == want:
+            sys.exit(0)
+        print(f"Waiter failed: terminal state {status}", file=sys.stderr)
+        sys.exit(255)
+    elif op == "delete-stack":
+        st["stack"] = None
+        st["change_sets"] = {}
         out = {}
 
 if out is None:
-    fail(f"stub does not handle {svc_name} {op}", 2)
+    fail(f"stub does not handle {' '.join(args[:3])}", 2)
 save(st)
 print(json.dumps(out))

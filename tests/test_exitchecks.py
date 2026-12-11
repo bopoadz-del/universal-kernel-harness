@@ -135,6 +135,31 @@ def test_line_start_number_is_a_figure_unless_it_is_a_list_marker(ctx):
     assert check(ctx, "Plan:\n5. skip to five").removed  # a list must start at 1
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Totals:\n1 riyal per unit, unsourced.",  # no "." or ")" after the number: a figure, not a marker
+        "Totals:\n1 2 3 are the counts.",
+        "Codes:\n100. was the total",  # three digits is a figure, not list numbering
+        "Steps:\n1.5 percent growth",  # a decimal is a figure
+        "Steps:\n1.Revenue rose",  # no space after the "."
+        "Steps:\n1: revenue rose",  # only "." and ")" mark a list item
+        "Steps:\n1- revenue rose",
+    ],
+)
+def test_list_marker_exemption_is_narrow(ctx, answer):
+    """Only 1-2 digit numbers followed by "." or ")" and a space, counting 1, 2, 3 from 1, are exempt."""
+    removed = [r["figure"] for r in check(ctx, answer).removed]
+    assert removed and removed[0] in answer.split("\n")[1], answer
+    assert answer.split("\n")[1].startswith(removed[0]), (answer, removed)
+
+
+def test_list_numbering_stops_at_99(ctx):
+    items = "".join(f"{n}. item\n" for n in range(1, 101))
+    removed = [r["figure"] for r in check(ctx, "List:\n" + items).removed]
+    assert removed == ["100"]
+
+
 def test_invalid_date_is_not_exempt(ctx):
     out = check(ctx, "Closed on 2026-13-45.")
     assert out.removed
@@ -159,3 +184,67 @@ def test_formula_tag_and_percent(ctx):
         assert out.removed == [], figure
     out = check(ctx, f"Margin was 25% [[calc:{rec.id}]].", call_ids=set())  # not this session's call
     assert out.removed == [{"figure": "25%", "reason": "source not verified"}]
+
+
+@pytest.fixture
+def small_cells(deployment):
+    """A file whose cells hold small numbers (2.1, 3, 4.5), as a sheet stated in billions or millions would."""
+    (deployment / "files" / "finance" / "scaled.csv").write_text("item,amount\nsales,2.1\nunits,3\nfleet,4.5\n")
+    c = Catalogue(deployment / "files", PermissionsManifest.from_file(deployment / "permissions.json"))
+    c.ingest_all()
+    sb = Sandbox(c, "sara", {"finance"})
+    rows = sb.read_rows(c.file_id_for("finance/scaled.csv"))["rows"]
+    reg = FormulaRegistry()
+    reg.load(FORMULAS)
+    return c, sb, reg, {r["item"]["value"]: r["amount"]["pointer"] for r in rows}
+
+
+@pytest.mark.parametrize(
+    ("figure", "item"),
+    [("2.1 billion", "sales"), ("2.1bn", "sales"), ("3 million", "units"), ("3M", "units"), ("4.5bn", "fleet")],
+)
+def test_scaled_figure_does_not_verify_against_its_bare_digits(small_cells, figure, item):
+    c, sb, reg, ptrs = small_cells
+    out = check_answer(f"It was {figure} [[src:{ptrs[item]}]].", "", sb.evidence, reg, set(), c, "sara", {"finance"})
+    assert out.removed and "does not match" in out.removed[0]["reason"], (figure, out)
+
+
+def test_scaled_figure_verifies_at_full_magnitude(deployment):
+    (deployment / "files" / "finance" / "big.csv").write_text("item,amount\nsales,2100000000\nunits,3000000\n")
+    c = Catalogue(deployment / "files", PermissionsManifest.from_file(deployment / "permissions.json"))
+    c.ingest_all()
+    sb = Sandbox(c, "sara", {"finance"})
+    rows = {r["item"]["value"]: r["amount"]["pointer"] for r in sb.read_rows(c.file_id_for("finance/big.csv"))["rows"]}
+    reg = FormulaRegistry()
+    for figure, item in (("2.1 billion", "sales"), ("2.1bn", "sales"), ("3 million", "units"), ("3M", "units")):
+        out = check_answer(
+            f"It was {figure} [[src:{rows[item]}]].", "", sb.evidence, reg, set(), c, "sara", {"finance"}
+        )
+        assert out.removed == [], (figure, out)
+    out = check_answer(
+        f"It was 2.2 billion [[src:{rows['sales']}]].", "", sb.evidence, reg, set(), c, "sara", {"finance"}
+    )
+    assert out.removed
+
+
+def test_spaced_single_letter_is_a_unit_not_a_scale(small_cells):
+    c, sb, reg, ptrs = small_cells
+    out = check_answer(
+        f"The bay is 3 m [[src:{ptrs['units']}]] wide.", "", sb.evidence, reg, set(), c, "sara", {"finance"}
+    )
+    assert out.removed == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Totals\n7 units shipped",  # a bare number at a line start
+        "Totals\n12. units shipped",  # numbered like a marker, but no list starts at 1
+        "Steps:\n1. Read\n2. Call\n9. units shipped",  # breaks the 1, 2, 3 sequence
+        "Steps:\n1. Read\n2.5 units shipped",  # a decimal is never a marker
+        "Steps:\n1. Read\n2) Call\n2) 40 units",  # a repeated marker number, then a figure
+    ],
+)
+def test_line_start_numbers_outside_a_list_sequence_are_verified(ctx, answer):
+    out = check(ctx, answer)
+    assert out.removed and all(r["reason"] == "no source" for r in out.removed), out

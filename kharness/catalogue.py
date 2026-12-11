@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import fnmatch
 import hashlib
 import io
 import json
@@ -12,7 +13,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from .types import check_data_class
+from .types import DATA_CLASSES, check_data_class
 
 SUPPORTED = {".csv", ".tsv", ".xlsx", ".xlsm", ".txt", ".md", ".pdf", ".json"}
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}")
@@ -80,6 +81,10 @@ def _validate_rules(rules: Any, where: str) -> dict[str, dict]:
     if not isinstance(rules, dict):
         raise ValueError(f"{where}: permissions must be an object of {{path or glob: {{owner, readers, data_class}}}}")
     for pattern, rule in rules.items():
+        try:
+            _Pattern.parse(pattern)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from None
         if not isinstance(rule, dict):
             raise ValueError(f"{where}: rule for {pattern!r} must be an object")
         extra = set(rule) - {"owner", "readers", "data_class"}
@@ -92,18 +97,96 @@ def _validate_rules(rules: Any, where: str) -> dict[str, dict]:
     return rules
 
 
+UPLOADS = "uploads"
+ADMIN_PRINCIPAL = "role:admin"  # held by admin users; the only reader of a file no rule covers
+_GLOB_CHARS = set("*?[")
+
+
+def _is_glob(segment: str) -> bool:
+    return bool(_GLOB_CHARS & set(segment))
+
+
+@dataclass(frozen=True)
+class _Pattern:
+    """A permissions key, anchored at the data root, that covers every file below the folder it names.
+
+    - ``hr/``, ``hr/*``, ``hr/**`` and the bare folder name ``hr``: every file under ``hr/``, at any depth.
+    - ``*`` and ``**``: every file.
+    - ``finance/*.csv``: files named ``*.csv`` anywhere under ``finance/``.
+    - ``hr/salaries.csv`` (no wildcard): that file exactly (and, if it names a folder, every file under it).
+    Folder segments may hold wildcards (``*/reports/*``); ``**`` in a folder part matches any number of folders.
+    """
+
+    raw: str
+    dirs: tuple[str, ...]
+    name: str  # file-name pattern ("*" for a folder rule)
+    literal: bool  # no wildcard anywhere and no trailing slash: an exact path
+
+    @staticmethod
+    def parse(raw: str) -> _Pattern:
+        text = raw.strip().replace("\\", "/")
+        if not text or text.startswith("/") or any(seg in ("", ".", "..") for seg in text.rstrip("/").split("/")):
+            raise ValueError(f"{raw!r} is not a relative path, folder or glob")
+        folder = text.endswith("/")
+        parts = text.rstrip("/").split("/")
+        if folder:
+            return _Pattern(raw, tuple(parts), "*", False)
+        if parts[-1] == "**":
+            return _Pattern(raw, tuple(parts[:-1]), "*", False)
+        literal = not any(_is_glob(p) for p in parts)
+        return _Pattern(raw, tuple(parts[:-1]), parts[-1], literal)
+
+    def _dirs_match(self, dirs: tuple[str, ...]) -> bool:
+        """True when the pattern's folder part matches a leading run of `dirs` (descendants are covered)."""
+
+        def go(pi: int, di: int) -> bool:
+            if pi == len(self.dirs):
+                return True
+            seg = self.dirs[pi]
+            if seg == "**":
+                return any(go(pi + 1, k) for k in range(di, len(dirs) + 1))
+            return di < len(dirs) and fnmatch.fnmatchcase(dirs[di], seg) and go(pi + 1, di + 1)
+
+        return go(0, 0)
+
+    def specificity(self, rel: str) -> tuple[int, int, int, int] | None:
+        """None when the pattern does not cover `rel`; else a rank where a higher tuple is more specific."""
+        parts = tuple(rel.split("/"))
+        if self.literal:
+            full = "/".join((*self.dirs, self.name))
+            if rel == full:
+                return (2, len(parts), len(parts), len(full))
+            if rel.startswith(full + "/"):  # the literal names a folder: a folder rule for it
+                n = len(full.split("/"))
+                return (1, n, n, 0)
+            return None
+        if not self._dirs_match(parts[:-1]) or not fnmatch.fnmatchcase(parts[-1], self.name):
+            return None
+        depth = sum(1 for d in self.dirs if d != "**")
+        literal_dirs = sum(1 for d in self.dirs if not _is_glob(d))
+        literal_chars = sum(1 for ch in self.name if ch not in _GLOB_CHARS)
+        return (1, depth, literal_dirs, literal_chars)
+
+
 class PermissionsManifest:
     """The company's existing permissions, exported once per ingest as JSON.
 
-    Shape: {relative path or glob: {owner, readers, data_class}}.
+    Shape: {relative path, folder or glob: {owner, readers, data_class}}. Every key is anchored at the data root and
+    covers the files below the folder it names, at any depth (see ``_Pattern``). For a file, the most specific
+    matching rule wins: an exact path beats any folder or glob; a rule anchored in a deeper folder beats a shallower
+    one; at the same folder, a file-name glob (``hr/*.csv``) beats the plain folder rule (``hr/``). Two different
+    rules of exactly equal rank are both applied: only readers in both may read and the stricter data class holds.
+    A file no rule covers is readable by admins only (deny by default).
 
     `rules` are the shipped (read-only) rules; `overlay` holds rules set at run time (uploads), which the harness
-    saves in its state dir. Overlay rules win over shipped ones for the same path.
+    saves in its state dir. Files under ``uploads/`` are governed by the overlay only, never by shipped globs, and
+    an overlay rule wins over a shipped one for the same path.
     """
 
     def __init__(self, rules: dict[str, dict], overlay: dict[str, dict] | None = None):
         self.rules = _validate_rules(rules, "permissions")
         self.overlay = _validate_rules(overlay or {}, "permissions overlay")
+        self._shipped = [(_Pattern.parse(k), v) for k, v in self.rules.items()]
 
     @staticmethod
     def from_file(path: Path) -> PermissionsManifest:
@@ -114,19 +197,40 @@ class PermissionsManifest:
         return PermissionsManifest(_validate_rules(data, str(path)))
 
     def access_for(self, rel_path: str) -> FileAccess | None:
-        if rel_path in self.overlay:
-            return FileAccess(**self.overlay[rel_path])
-        if rel_path in self.rules:
-            return FileAccess(**self.rules[rel_path])
-        best: tuple[str, dict] | None = None
-        for pattern, rule in self.rules.items():
-            if Path(rel_path).match(pattern) and (best is None or len(pattern) > len(best[0])):
-                best = (pattern, rule)
-        return FileAccess(**best[1]) if best else None
+        """The access rule for a file, or None when no rule covers it (then only admins may read it)."""
+        rel = rel_path.replace("\\", "/")
+        if rel in self.overlay:
+            return FileAccess(**self.overlay[rel])
+        if rel == UPLOADS or rel.startswith(UPLOADS + "/"):
+            return None
+        best: tuple[int, int, int, int] | None = None
+        winners: list[dict] = []
+        for pattern, rule in self._shipped:
+            rank = pattern.specificity(rel)
+            if rank is None:
+                continue
+            if best is None or rank > best:
+                best, winners = rank, [rule]
+            elif rank == best:
+                winners.append(rule)
+        if not winners:
+            return None
+        if len(winners) == 1:
+            return FileAccess(**winners[0])
+        return _strictest([FileAccess(**w) for w in winners])
 
     def set(self, rel_path: str, access: FileAccess) -> None:
         """Record a run-time rule (an upload). It goes to the overlay; shipped rules are never rewritten."""
         self.overlay[rel_path] = asdict(access)
+
+
+def _strictest(rules: list[FileAccess]) -> FileAccess:
+    """Equal-rank rules combined: readers in all of them, the strictest data class, the first rule's owner."""
+    readers = set(rules[0].readers)
+    for r in rules[1:]:
+        readers &= set(r.readers)
+    data_class = max((r.data_class for r in rules), key=DATA_CLASSES.index)
+    return FileAccess(owner=rules[0].owner, readers=sorted(readers), data_class=data_class)
 
 
 def _fmt(v: Any) -> Any:
@@ -224,6 +328,7 @@ class Catalogue:
         self.entries: dict[str, CatalogueEntry] = {}
         self.parsed: dict[str, ParsedFile] = {}
         self.failures: dict[str, str] = {}
+        self.unmatched: set[str] = set()  # files no permissions rule covers: admins only
 
     @staticmethod
     def file_id_for(rel: str) -> str:
@@ -252,8 +357,11 @@ class Catalogue:
             return None
         access = self.manifest.access_for(rel)
         if access is None:
-            self.failures[rel] = "no permissions entry; file not published to anyone"
-            return None
+            # deny by default: no rule covers the file, so only admins may read it, at the strictest data class
+            access = FileAccess(owner=ADMIN_PRINCIPAL, readers=[ADMIN_PRINCIPAL], data_class=DATA_CLASSES[-1])
+            self.unmatched.add(rel)
+        else:
+            self.unmatched.discard(rel)
         version = hashlib.sha256(path.read_bytes()).hexdigest()
         fid = self.file_id_for(rel)
         if fid in self.entries and self.entries[fid].version == version:
@@ -285,15 +393,17 @@ class Catalogue:
         e = self.entries[fid]
         e.owner, e.readers, e.data_class = access.owner, list(access.readers), access.data_class
 
-    def can_read(self, file_id: str, user_id: str, groups: set[str]) -> bool:
+    def can_read(self, file_id: str, user_id: str, groups: set[str], admin: bool = False) -> bool:
         e = self.entries.get(file_id)
         if not e:
             return False
         principals = {user_id, "*"} | {f"group:{g}" for g in groups}
+        if admin:
+            principals.add(ADMIN_PRINCIPAL)
         return e.owner == user_id or bool(principals & set(e.readers))
 
-    def permitted(self, user_id: str, groups: set[str]) -> set[str]:
-        return {fid for fid in self.entries if self.can_read(fid, user_id, groups)}
+    def permitted(self, user_id: str, groups: set[str], admin: bool = False) -> set[str]:
+        return {fid for fid in self.entries if self.can_read(fid, user_id, groups, admin)}
 
     def query(self, text: str, permitted: set[str], limit: int = 8) -> list[dict]:
         terms = [t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 1]

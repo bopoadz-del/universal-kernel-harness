@@ -12,9 +12,14 @@ def test_ingest_permissions_and_failures(deployment):
     (deployment / "files" / "orphan.txt").write_text("no permissions")
     c = Catalogue(deployment / "files", m)
     c.ingest_all()
-    assert len(c.entries) == 2
+    assert len(c.entries) == 3
     assert "unsupported" in c.failures["finance/image.png"]
-    assert "no permissions" in c.failures["orphan.txt"]
+    # deny by default: a file no rule covers is catalogued for admins only, at the strictest data class
+    assert c.unmatched == {"orphan.txt"}
+    orphan = c.entries[c.file_id_for("orphan.txt")]
+    assert orphan.data_class == "restricted"
+    assert not c.can_read(orphan.file_id, "sara", {"finance", "hr"})
+    assert c.can_read(orphan.file_id, "omar", set(), admin=True)
     sales = next(e for e in c.entries.values() if e.path.endswith("sales.csv"))
     assert sales.date_range is None or sales.date_range
     assert sales.sheets[0]["columns"] == ["region", "month", "revenue_sar", "cost_sar"]

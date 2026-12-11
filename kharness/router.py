@@ -5,12 +5,28 @@ Which model serves which role, under the enterprise's allowlist and data residen
 
 from __future__ import annotations
 
+import logging
+import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from .adapters.base import ModelAdapter
 from .types import Message, ModelResponse, PolicyError, ProviderError, ToolSpec
+
+log = logging.getLogger("kharness.router")
+REASON_CHARS = 200
+_BEARER = re.compile(r"(?i)(bearer\s+|api[_-]?key[\"'=:\s]+|x-goog-api-key[\"'=:\s]+)[A-Za-z0-9._\-]{8,}")
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    """Remove every known secret value and anything shaped like a bearer token or API key from `text`."""
+    for value in secrets:
+        if value and len(value) >= 4:
+            text = text.replace(value, "[redacted]")
+    return _BEARER.sub(lambda m: m.group(1) + "[redacted]", text)
 
 
 @dataclass
@@ -80,8 +96,9 @@ class ModelRouter:
         data_classes: set[str],
         max_tokens: int | None = None,
     ) -> tuple[ModelResponse, ModelProfile]:
-        errors: list[str] = []
-        for profile in self.candidates(role, data_classes):
+        failures: list[dict[str, Any]] = []
+        candidates = self.candidates(role, data_classes)
+        for n, profile in enumerate(candidates):
             adapter = self.adapters[profile.provider]
             for attempt in range(self.max_retries + 1):
                 try:
@@ -97,8 +114,37 @@ class ModelRouter:
                     ) / 1_000_000
                     return resp, profile
                 except ProviderError as exc:
-                    errors.append(f"{profile.name}: {exc}")
-                    if not exc.retryable or attempt == self.max_retries:
+                    retry = exc.retryable and attempt < self.max_retries
+                    record = {
+                        "provider": profile.provider,
+                        "model": profile.name,
+                        "kind": exc.kind,
+                        "status": exc.status,
+                        "reason": redact(exc.message, self._secrets(adapter))[:REASON_CHARS],
+                    }
+                    failures.append(record)
+                    if retry:
+                        then = "retry"
+                    elif n + 1 < len(candidates):
+                        then = f"fall back to {candidates[n + 1].name}"
+                    else:
+                        then = "give up"
+                    log.warning(
+                        "provider call failed",
+                        extra={**record, "role": role, "attempt": attempt + 1, "next": then},
+                    )
+                    if not retry:
                         break
                     self._sleep(exc.retry_after if exc.retry_after is not None else min(2**attempt, 30))
-        raise ProviderError("server", "all approved models failed: " + " | ".join(errors))
+        summary = "; ".join(
+            f"{f['model']} ({f['provider']}): {f['kind']}" + (f" {f['status']}" if f["status"] else "")
+            for f in failures
+        )
+        log.error("every approved model failed", extra={"role": role, "failures": failures})
+        raise ProviderError("server", "all approved models failed: " + summary, failures=failures)
+
+    @staticmethod
+    def _secrets(adapter: ModelAdapter) -> list[str]:
+        """The adapter's own API key value (when set), so an error that echoes it never reaches a log or a reply."""
+        env = getattr(getattr(adapter, "config", None), "api_key_env", None)
+        return [os.environ.get(env, "")] if env else []

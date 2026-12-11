@@ -1,4 +1,4 @@
-"""scripts/deploy_aws.sh against stubbed aws, docker and curl (tests/stubs) on PATH."""
+"""scripts/deploy_aws.sh (ECS Fargate via CloudFormation) against stubbed aws, docker and curl (tests/stubs)."""
 
 from __future__ import annotations
 
@@ -15,9 +15,17 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "deploy_aws.sh"
+LIB = ROOT / "scripts" / "deploy_lib.py"
 STUBS = ROOT / "tests" / "stubs"
 TOKEN_HASH = hashlib.sha256(b"deploy-test").hexdigest()
 SECRET_KEY = "sk-test-not-a-real-key-9f8e7d"
+REPO = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/kernel-harness"
+ARCHIVE_ID = "sha256:" + "a" * 64
+
+
+def digest(n: int) -> str:
+    return "sha256:" + f"{n:x}" * 64
+
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
@@ -38,7 +46,17 @@ class Env:
         self.state = tmp / "state.json"
         self.log = tmp / "calls.jsonl"
         self.log.touch()
-        self.set_state({"repos": [], "images": {}, "roles": [], "params": {}, "service": None})
+        self.archive = tmp / "image.tar"
+        self.archive.write_bytes(b"not really a tar")
+        self.set_state(
+            {
+                "repos": [],
+                "images": {},
+                "params": {},
+                "stack": None,
+                "archive": {"name": "kharness:repro1", "id": ARCHIVE_ID},
+            }
+        )
 
     def set_state(self, st: dict[str, Any]) -> None:
         self.state.write_text(json.dumps(st))
@@ -46,11 +64,30 @@ class Env:
     def get_state(self) -> dict[str, Any]:
         return json.loads(self.state.read_text())
 
+    def update_state(self, **kw: Any) -> None:
+        st = self.get_state()
+        st.update(kw)
+        self.set_state(st)
+
     def calls(self) -> list[dict[str, Any]]:
         return [json.loads(line) for line in self.log.read_text().splitlines() if line]
 
     def aws_ops(self) -> list[str]:
-        return [" ".join(c["argv"][:2]) for c in self.calls() if "argv" in c and c["argv"] != ["--version"]]
+        return [
+            " ".join(c["argv"][: 3 if c["argv"][1] == "wait" else 2])
+            for c in self.calls()
+            if "argv" in c and c["argv"] != ["--version"]
+        ]
+
+    def docker_ops(self) -> list[str]:
+        return [
+            c["docker"][0] if c["docker"][0] != "buildx" else "buildx " + c["docker"][1]
+            for c in self.calls()
+            if "docker" in c
+        ]
+
+    def curls(self) -> list[list[str]]:
+        return [c["curl"] for c in self.calls() if "curl" in c]
 
     def run(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         base = {
@@ -62,8 +99,8 @@ class Env:
             "KHARNESS_ADMIN_TOKEN_SHA256": TOKEN_HASH,
             "ANTHROPIC_API_KEY": SECRET_KEY,
             "IMAGE_TAG": "abc123",
+            "KHARNESS_IMAGE_ARCHIVE": str(self.archive),
             "KHARNESS_POLL_SECONDS": "0",
-            "KHARNESS_IAM_SETTLE_SECONDS": "0",
             "KHARNESS_STATE_DIR": str(self.tmp / "kstate"),
         }
         base.update(env)
@@ -72,76 +109,98 @@ class Env:
             ["bash", str(SCRIPT), *args], env=base, capture_output=True, text=True, timeout=120, check=False
         )
 
+    def stack_params(self) -> dict[str, str]:
+        return self.get_state()["stack"]["Parameters"]
+
 
 @pytest.fixture
 def env(tmp_path: Path) -> Env:
     return Env(tmp_path)
 
 
-def deployed_state(tags: list[str], current: str) -> dict[str, Any]:
-    image = f"123456789012.dkr.ecr.eu-central-1.amazonaws.com/kernel-harness:{current}"
-    return {
-        "repos": ["kernel-harness"],
-        "images": {"kernel-harness": tags},
-        "roles": ["kernel-harness-ecr-access", "kernel-harness-instance"],
-        "params": {},
-        "service": {
-            "ServiceName": "kernel-harness",
-            "ServiceArn": "arn:aws:apprunner:eu-central-1:123456789012:service/kernel-harness/abc",
-            "ServiceUrl": "abc.awsapprunner.com",
-            "Status": "RUNNING",
-            "busy": 0,
-            "SourceConfiguration": {
-                "AutoDeploymentsEnabled": False,
-                "AuthenticationConfiguration": {
-                    "AccessRoleArn": "arn:aws:iam::123456789012:role/kernel-harness-ecr-access"
-                },
-                "ImageRepository": {
-                    "ImageIdentifier": image,
-                    "ImageRepositoryType": "ECR",
-                    "ImageConfiguration": {
-                        "Port": "8080",
-                        "RuntimeEnvironmentVariables": {"KHARNESS_CONFIG": "/app/deploy/harness.json"},
-                        "RuntimeEnvironmentSecrets": {},
-                    },
-                },
-            },
-            "InstanceConfiguration": {
-                "Cpu": "1 vCPU",
-                "Memory": "2 GB",
-                "InstanceRoleArn": "arn:aws:iam::123456789012:role/kernel-harness-instance",
-            },
-            "HealthCheckConfiguration": {"Protocol": "HTTP", "Path": "/api/health"},
-        },
+def deployed(env: Env, tags: dict[str, str], current: str, **params: str) -> None:
+    """A stack that already runs REPO@tags[current]."""
+    base = {
+        "ImageUri": f"{REPO}@{tags[current]}",
+        "VpcId": "vpc-0abc",
+        "SubnetIds": "subnet-0aaa,subnet-0bbb",
+        "CertificateArn": "",
+        "DomainName": "",
+        "HealthCheckPath": "/api/ready",
+        "ConfigPath": "/app/deploy/harness.json",
+        "Cpu": "1024",
+        "Memory": "2048",
+        "AnthropicKey": "true",
+        "OpenAIKey": "false",
+        "GeminiKey": "false",
     }
+    base.update(params)
+    env.update_state(
+        repos=["kernel-harness"],
+        images={"kernel-harness": tags},
+        stack={"StackStatus": "UPDATE_COMPLETE", "Parameters": base},
+    )
 
 
-def test_create_from_nothing(env: Env) -> None:
-    r = env.run("apply")
+# ---------------------------------------------------------------- apply
+
+
+def test_create_from_nothing_deploys_the_archive_by_digest(env: Env) -> None:
+    r = env.run("apply", KHARNESS_EXPECT_IMAGE_ID=ARCHIVE_ID)
     assert r.returncode == 0, r.stderr
     st = env.get_state()
     assert st["repos"] == ["kernel-harness"]
-    assert st["images"]["kernel-harness"] == ["abc123"]
-    assert sorted(st["roles"]) == ["kernel-harness-ecr-access", "kernel-harness-instance"]
-    svc = st["service"]
-    assert svc["Status"] == "RUNNING"
-    img = svc["SourceConfiguration"]["ImageRepository"]
-    assert img["ImageIdentifier"].endswith("/kernel-harness:abc123")
-    secrets = img["ImageConfiguration"]["RuntimeEnvironmentSecrets"]
-    assert set(secrets) == {"KHARNESS_ADMIN_TOKEN_SHA256", "ANTHROPIC_API_KEY"}
-    assert all(
-        v.startswith("arn:aws:ssm:eu-central-1:123456789012:parameter/kernel-harness/") for v in secrets.values()
-    )
+    pushed = st["images"]["kernel-harness"]["abc123"]
+    p = env.stack_params()
+    assert st["stack"]["StackStatus"] == "CREATE_COMPLETE"
+    assert p["ImageUri"] == f"{REPO}@{pushed}"  # by digest, never by tag
+    assert p["VpcId"] == "vpc-0abc"
+    assert p["SubnetIds"] == "subnet-0aaa,subnet-0bbb"  # one default subnet per zone, two zones
+    assert p["HealthCheckPath"] == "/api/ready"
+    assert (p["AnthropicKey"], p["OpenAIKey"], p["GeminiKey"]) == ("true", "false", "false")
+    assert p["CertificateArn"] == ""
     assert st["params"]["/kernel-harness/ANTHROPIC_API_KEY"] == {"Type": "SecureString", "Value": SECRET_KEY}
-    builds = [c["docker"] for c in env.calls() if "docker" in c and c["docker"][0] == "build"]
-    assert len(builds) == 1
-    assert "--provenance=false" in builds[0]
-    assert any(a.startswith("SOURCE_DATE_EPOCH=") for a in builds[0])
-    # the post-deploy gate checks readiness, not just liveness
-    urls = [c["curl"][-1] for c in env.calls() if "curl" in c]
-    assert urls == ["https://abc.awsapprunner.com/api/ready"]
-    assert "create-service" in " ".join(env.aws_ops())
-    assert "no previous" not in r.stdout
+    assert st["params"]["/kernel-harness/deploy/current-image"]["Value"] == p["ImageUri"]
+    assert "/kernel-harness/deploy/previous-image" not in st["params"]
+    # the archive was loaded, checked, tagged and pushed; nothing was built here
+    assert env.docker_ops() == ["version", "load", "image", "image", "login", "tag", "push"]
+    ops = env.aws_ops()
+    assert ops.index("cloudformation create-change-set") < ops.index("cloudformation execute-change-set")
+    assert "cloudformation wait stack-create-complete" in ops
+    assert "ecs wait services-stable" in ops
+    creates = [c for c in env.calls() if c.get("argv", [])[:2] == ["cloudformation", "create-change-set"]]
+    assert creates[0]["argv"][creates[0]["argv"].index("--change-set-type") + 1] == "CREATE"
+    assert creates[0]["template_chars"] > 1000
+    assert "CAPABILITY_IAM" in creates[0]["argv"]
+    # the readiness gate hits the load balancer's /api/ready
+    assert [c[-1] for c in env.curls()] == ["http://kh-alb-1.eu-central-1.elb.amazonaws.com/api/ready"]
+    assert "DESTRUCTIVE" not in r.stdout
+
+
+def test_apply_refuses_an_archive_that_is_not_the_verified_image(env: Env) -> None:
+    r = env.run("apply", KHARNESS_EXPECT_IMAGE_ID="sha256:" + "b" * 64)
+    assert r.returncode == 1
+    assert "not the verified image" in r.stderr
+    assert "push" not in env.docker_ops()
+    assert env.get_state()["stack"] is None
+
+
+def test_apply_refuses_an_image_that_fails_the_image_checks(env: Env) -> None:
+    env.update_state(image_config={"User": "0", "Healthcheck": None})
+    r = env.run("apply")
+    assert r.returncode == 1
+    assert "failed the image checks" in r.stderr
+    assert "push" not in env.docker_ops()
+
+
+def test_apply_without_archive_builds_reproducibly(env: Env) -> None:
+    r = env.run("apply", KHARNESS_IMAGE_ARCHIVE="<unset>")
+    assert r.returncode == 0, r.stderr
+    (build,) = [c["docker"] for c in env.calls() if c.get("docker", [])[:2] == ["buildx", "build"]]
+    assert "--provenance=false" in build and "--sbom=false" in build
+    assert any(a.startswith("SOURCE_DATE_EPOCH=") for a in build)
+    assert any("rewrite-timestamp=true" in a for a in build)
+    assert env.stack_params()["ImageUri"].startswith(f"{REPO}@sha256:")
 
 
 def test_secrets_never_on_command_line_and_files_are_private(env: Env) -> None:
@@ -159,110 +218,112 @@ def test_secrets_never_on_command_line_and_files_are_private(env: Env) -> None:
         "/kernel-harness/ANTHROPIC_API_KEY",
         "/kernel-harness/OPENAI_API_KEY",
     }
-    assert all(p["input_mode"] == "0o600" for p in puts)
+    assert all(p["cli-input-json_mode"] == "0o600" for p in puts)
+    params = [c for c in calls if "parameters" in c]
+    assert params and all(c["parameters_mode"] == "0o600" for c in params)
+    assert all(SECRET_KEY not in json.dumps(c["parameters"]) for c in params)
+    assert env.stack_params()["OpenAIKey"] == "true"
     assert SECRET_KEY not in r.stdout + r.stderr
 
 
 def test_update_records_previous_image_and_reuses_existing_tag(env: Env) -> None:
-    env.set_state(deployed_state(["old1", "abc123"], current="old1"))
+    deployed(env, {"old1": digest(1), "abc123": digest(2)}, current="old1")
     r = env.run("apply")
     assert r.returncode == 0, r.stderr
     st = env.get_state()
-    assert st["service"]["SourceConfiguration"]["ImageRepository"]["ImageIdentifier"].endswith(":abc123")
-    assert st["params"]["/kernel-harness/deploy/previous-image"]["Value"].endswith(":old1")
-    # tag already in ECR: no build, no push
-    assert not [c for c in env.calls() if "docker" in c and c["docker"][0] in ("build", "push")]
-    assert "update-service" in " ".join(env.aws_ops())
-    assert "create-service" not in " ".join(env.aws_ops())
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(2)}"
+    assert st["params"]["/kernel-harness/deploy/previous-image"]["Value"] == f"{REPO}@{digest(1)}"
+    assert st["params"]["/kernel-harness/deploy/current-image"]["Value"] == f"{REPO}@{digest(2)}"
+    # tag already in ECR (immutable): nothing loaded or pushed
+    assert not {"load", "push", "buildx build"} & set(env.docker_ops())
+    assert "Replace" in r.stdout and "TaskDefinition" in r.stdout
+    assert "cloudformation wait stack-update-complete" in env.aws_ops()
 
 
 def test_apply_twice_is_idempotent(env: Env) -> None:
     assert env.run("apply").returncode == 0
+    before = env.get_state()["images"]
     r = env.run("apply")
     assert r.returncode == 0, r.stderr
     st = env.get_state()
-    assert st["images"]["kernel-harness"] == ["abc123"]  # pushed once
-    assert sorted(st["roles"]) == ["kernel-harness-ecr-access", "kernel-harness-instance"]
+    assert st["images"] == before  # pushed once
+    assert "nothing to change in the stack" in r.stdout
+    assert "cloudformation execute-change-set" not in env.aws_ops()[len(env.aws_ops()) // 2 :]
     assert "/kernel-harness/deploy/previous-image" not in st["params"]  # same image: nothing to roll back to
+    assert st["change_sets"] == {}
 
 
-def test_waits_for_operation_in_progress_before_update(env: Env) -> None:
-    st = deployed_state(["old1"], current="old1")
-    st["service"].update(Status="OPERATION_IN_PROGRESS", busy=3)
+def test_resumes_after_an_interrupted_run(env: Env) -> None:
+    deployed(env, {"old1": digest(1)}, current="old1")
+    st = env.get_state()
+    st["stack"].update(StackStatus="UPDATE_IN_PROGRESS", busy=3)
+    st["change_sets"] = {"kharness-apply-1-1": {"type": "UPDATE", "params": {}, "changes": [{}]}}
     env.set_state(st)
     r = env.run("apply")
-    assert r.returncode == 0, r.stderr  # the stub refuses update-service unless RUNNING
+    assert r.returncode == 0, r.stderr
+    assert "deleted leftover change set kharness-apply-1-1" in r.stdout
+    assert env.stack_params()["ImageUri"].startswith(f"{REPO}@sha256:")
 
 
-def test_create_failed_service_is_recreated(env: Env) -> None:
-    st = deployed_state(["old1"], current="old1")
-    st["service"]["Status"] = "CREATE_FAILED"
-    env.set_state(st)
+def test_failed_create_is_deleted_and_recreated(env: Env) -> None:
+    env.update_state(stack={"StackStatus": "ROLLBACK_COMPLETE", "Parameters": {}})
     r = env.run("apply")
     assert r.returncode == 0, r.stderr
     ops = env.aws_ops()
-    assert ops.index("apprunner delete-service") < ops.index("apprunner create-service")
-    assert env.get_state()["service"]["Status"] == "RUNNING"
+    assert ops.index("cloudformation delete-stack") < ops.index("cloudformation create-change-set")
+    assert env.get_state()["stack"]["StackStatus"] == "CREATE_COMPLETE"
 
 
-def test_plan_prints_diff_and_changes_nothing(env: Env) -> None:
-    env.set_state(deployed_state(["old1"], current="old1"))
-    before = env.get_state()
-    r = env.run("plan")
-    assert r.returncode == 0, r.stderr
-    assert "--- current" in r.stdout and "+++ desired" in r.stdout
-    assert '-  "Image": "123456789012.dkr.ecr.eu-central-1.amazonaws.com/kernel-harness:old1"' in r.stdout
-    assert '+  "Image": "123456789012.dkr.ecr.eu-central-1.amazonaws.com/kernel-harness:abc123"' in r.stdout
-    assert "apply will build and push" in r.stdout
-    assert "SecureString /kernel-harness/ANTHROPIC_API_KEY (value not shown)" in r.stdout
-    assert SECRET_KEY not in r.stdout
-    assert env.get_state() == before
-    mutating = ("create", "update", "put", "delete", "attach")
-    assert not [op for op in env.aws_ops() if op.split()[1].startswith(mutating)]
-    assert not [c for c in env.calls() if "docker" in c or "curl" in c]
-
-
-def test_plan_for_new_service(env: Env) -> None:
-    r = env.run("plan")
-    assert r.returncode == 0, r.stderr
-    assert "does not exist; apply will create it" in r.stdout
-    assert "(to be created)" in r.stdout
-    assert env.get_state()["service"] is None
-
-
-def test_rollback_to_previous_image(env: Env) -> None:
-    env.set_state(deployed_state(["old1", "abc123"], current="old1"))
-    assert env.run("apply").returncode == 0
-    r = env.run("rollback")
-    assert r.returncode == 0, r.stderr
+def test_update_rollback_failed_stops_with_instructions(env: Env) -> None:
+    deployed(env, {"old1": digest(1)}, current="old1")
     st = env.get_state()
-    assert st["service"]["SourceConfiguration"]["ImageRepository"]["ImageIdentifier"].endswith(":old1")
-    # rolling back records the image it replaced, so a second rollback undoes the first
-    assert st["params"]["/kernel-harness/deploy/previous-image"]["Value"].endswith(":abc123")
-    assert not [c for c in env.calls() if "docker" in c and c["docker"][0] in ("build", "push")]
+    st["stack"]["StackStatus"] = "UPDATE_ROLLBACK_FAILED"
+    env.set_state(st)
+    r = env.run("apply")
+    assert r.returncode == 1
+    assert "continue-update-rollback" in r.stderr
 
 
-def test_rollback_to_named_tag(env: Env) -> None:
-    env.set_state(deployed_state(["v1", "v2", "v3"], current="v3"))
-    r = env.run("rollback", "v1")
+def test_destructive_change_to_state_is_refused(env: Env) -> None:
+    deployed(env, {"old1": digest(1)}, current="old1")
+    env.update_state(
+        extra_changes=[
+            {
+                "ResourceChange": {
+                    "Action": "Modify",
+                    "Replacement": "True",
+                    "LogicalResourceId": "FileSystem",
+                    "ResourceType": "AWS::EFS::FileSystem",
+                }
+            }
+        ]
+    )
+    r = env.run("apply")
+    assert r.returncode == 1
+    assert "DESTRUCTIVE Replace" in r.stdout and "FileSystem" in r.stdout
+    assert "KHARNESS_ALLOW_DESTRUCTIVE=1" in r.stderr
+    assert "cloudformation execute-change-set" not in env.aws_ops()
+    assert env.get_state()["change_sets"] == {}  # the refused change set was deleted
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+    r = env.run("apply", KHARNESS_ALLOW_DESTRUCTIVE="1")
     assert r.returncode == 0, r.stderr
-    img = env.get_state()["service"]["SourceConfiguration"]["ImageRepository"]["ImageIdentifier"]
-    assert img.endswith(":v1")
 
 
-def test_rollback_refuses_tag_not_in_ecr(env: Env) -> None:
-    env.set_state(deployed_state(["v1"], current="v1"))
-    r = env.run("rollback", "nope")
-    assert r.returncode == 2
-    assert "not in ECR" in r.stderr
-    assert "apprunner update-service" not in env.aws_ops()
+def test_failed_stack_update_fails_the_deploy(env: Env) -> None:
+    deployed(env, {"old1": digest(1)}, current="old1")
+    env.update_state(fail_execute=True)
+    r = env.run("apply")
+    assert r.returncode == 1
+    assert "did not reach" in r.stderr and "UPDATE_ROLLBACK_COMPLETE" in r.stderr
+    assert "/kernel-harness/deploy/current-image" not in env.get_state()["params"]
 
 
-def test_rollback_without_record_needs_a_tag(env: Env) -> None:
-    env.set_state(deployed_state(["v1"], current="v1"))
-    r = env.run("rollback")
-    assert r.returncode == 2
-    assert "pass a tag" in r.stderr
+def test_unstable_service_fails_the_deploy(env: Env) -> None:
+    env.update_state(ecs_unstable=True)
+    r = env.run("apply")
+    assert r.returncode == 1
+    assert "did not become stable" in r.stderr
+    assert env.curls() == []
 
 
 def test_failed_readiness_gate_fails_the_deploy(env: Env) -> None:
@@ -270,13 +331,163 @@ def test_failed_readiness_gate_fails_the_deploy(env: Env) -> None:
     assert r.returncode == 1
     assert "/api/ready failed" in r.stderr
     assert "rollback" in r.stderr
+    assert len(env.curls()) == 2
 
 
-def test_allow_no_provider_gates_on_health(env: Env) -> None:
+def test_allow_no_provider_checks_liveness(env: Env) -> None:
     r = env.run("apply", ANTHROPIC_API_KEY="<unset>", KHARNESS_ALLOW_NO_PROVIDER="1")
     assert r.returncode == 0, r.stderr
-    urls = [c["curl"][-1] for c in env.calls() if "curl" in c]
-    assert urls == ["https://abc.awsapprunner.com/api/health"]
+    assert env.stack_params()["HealthCheckPath"] == "/api/health"
+    assert env.stack_params()["AnthropicKey"] == "false"
+    assert [c[-1] for c in env.curls()] == ["http://kh-alb-1.eu-central-1.elb.amazonaws.com/api/health"]
+
+
+def test_https_with_certificate_and_domain(env: Env) -> None:
+    arn = "arn:aws:acm:eu-central-1:123456789012:certificate/0f0e-11"
+    r = env.run("apply", KHARNESS_CERTIFICATE_ARN=arn, KHARNESS_DOMAIN_NAME="harness.example.com")
+    assert r.returncode == 0, r.stderr
+    assert env.stack_params()["CertificateArn"] == arn
+    (gate,) = env.curls()
+    assert gate[-1] == "https://harness.example.com/api/ready"
+    # checks the certificate for the domain while connecting to the load balancer (works before DNS exists)
+    assert gate[gate.index("--connect-to") + 1] == "harness.example.com:443:kh-alb-1.eu-central-1.elb.amazonaws.com:443"
+
+
+def test_explicit_network_skips_discovery(env: Env) -> None:
+    r = env.run("apply", KHARNESS_VPC_ID="vpc-0fff", KHARNESS_SUBNET_IDS="subnet-01,subnet-02")
+    assert r.returncode == 0, r.stderr
+    assert env.stack_params()["SubnetIds"] == "subnet-01,subnet-02"
+    assert not [op for op in env.aws_ops() if op.startswith("ec2")]
+
+
+def test_default_vpc_needs_two_zones(env: Env) -> None:
+    env.update_state(subnets=[{"SubnetId": "subnet-0aaa", "AvailabilityZone": "eu-central-1a", "DefaultForAz": True}])
+    r = env.run("apply")
+    assert r.returncode == 2
+    assert "fewer than two availability zones" in r.stderr
+
+
+# ---------------------------------------------------------------- plan
+
+
+def test_plan_prints_changes_and_changes_nothing(env: Env) -> None:
+    deployed(env, {"old1": digest(1), "abc123": digest(2)}, current="old1")
+    env.update_state(
+        extra_changes=[
+            {"ResourceChange": {"Action": "Remove", "LogicalResourceId": "Old", "ResourceType": "AWS::SNS::Topic"}}
+        ]
+    )
+    before = env.get_state()
+    r = env.run("plan")
+    assert r.returncode == 0, r.stderr
+    assert "stack kernel-harness exists; changes on apply:" in r.stdout
+    assert "DESTRUCTIVE Replace" in r.stdout and "TaskDefinition (AWS::ECS::TaskDefinition)" in r.stdout
+    assert "DESTRUCTIVE Remove" in r.stdout and "Old (AWS::SNS::Topic)" in r.stdout
+    assert "Modify" in r.stdout and "Service (AWS::ECS::Service)" in r.stdout
+    assert f"apply deploys {REPO}@{digest(2)}" in r.stdout
+    assert "SecureString /kernel-harness/ANTHROPIC_API_KEY (value not shown)" in r.stdout
+    assert SECRET_KEY not in r.stdout
+    after = env.get_state()
+    assert after["stack"] == before["stack"] and after["params"] == before["params"]
+    assert after["change_sets"] == {}  # created, printed, deleted
+    ops = env.aws_ops()
+    assert "cloudformation delete-change-set" in ops
+    assert not [op for op in ops if op.split()[1] in ("execute-change-set", "put-parameter", "create-repository")]
+    assert not [c for c in env.calls() if "docker" in c or "curl" in c]
+
+
+def test_plan_for_new_stack_cleans_up_the_review_stack(env: Env) -> None:
+    r = env.run("plan")
+    assert r.returncode == 0, r.stderr
+    assert "does not exist; apply will create it" in r.stdout
+    assert "Add" in r.stdout and "FileSystem (AWS::EFS::FileSystem)" in r.stdout
+    assert "apply will push" in r.stdout
+    assert env.get_state()["stack"] is None
+    assert env.get_state()["repos"] == []
+
+
+def test_plan_flags_state_replacement(env: Env) -> None:
+    deployed(env, {"old1": digest(1)}, current="old1")
+    env.update_state(
+        extra_changes=[
+            {
+                "ResourceChange": {
+                    "Action": "Modify",
+                    "Replacement": "Conditional",
+                    "LogicalResourceId": "FileSystem",
+                    "ResourceType": "AWS::EFS::FileSystem",
+                }
+            }
+        ]
+    )
+    r = env.run("plan")
+    assert r.returncode == 0, r.stderr
+    assert "DESTRUCTIVE Replace (conditional)" in r.stdout
+    assert "it will refuse unless KHARNESS_ALLOW_DESTRUCTIVE=1" in r.stdout
+
+
+def test_plan_with_no_changes(env: Env) -> None:
+    deployed(env, {"abc123": digest(2)}, current="abc123")
+    r = env.run("plan")
+    assert r.returncode == 0, r.stderr
+    assert "change set: no changes" in r.stdout
+
+
+# ---------------------------------------------------------------- rollback
+
+
+def test_rollback_to_previous_image(env: Env) -> None:
+    deployed(env, {"old1": digest(1), "abc123": digest(2)}, current="old1")
+    assert env.run("apply").returncode == 0
+    r = env.run("rollback")
+    assert r.returncode == 0, r.stderr
+    st = env.get_state()
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+    # rolling back records the image it replaced, so a second rollback undoes the first
+    assert st["params"]["/kernel-harness/deploy/previous-image"]["Value"] == f"{REPO}@{digest(2)}"
+    assert not {"load", "push", "buildx build"} & set(env.docker_ops())
+    # every other parameter keeps its value
+    rb = [c for c in env.calls() if "parameters" in c][-1]["parameters"]
+    assert {p["ParameterKey"] for p in rb if p.get("UsePreviousValue")} >= {"VpcId", "SubnetIds", "AnthropicKey"}
+    assert env.curls()[-1][-1].endswith("/api/ready")
+
+
+def test_rollback_to_named_tag(env: Env) -> None:
+    deployed(env, {"v1": digest(1), "v2": digest(2), "v3": digest(3)}, current="v3")
+    r = env.run("rollback", "v1")
+    assert r.returncode == 0, r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+
+
+def test_rollback_needs_no_secrets(env: Env) -> None:
+    deployed(env, {"v1": digest(1), "v2": digest(2)}, current="v2")
+    r = env.run("rollback", "v1", KHARNESS_ADMIN_TOKEN_SHA256="<unset>", ANTHROPIC_API_KEY="<unset>")
+    assert r.returncode == 0, r.stderr
+    assert not [c for c in env.calls() if c.get("argv", [])[:2] == ["ssm", "put-parameter"] and "input" in c]
+
+
+def test_rollback_refuses_tag_not_in_ecr(env: Env) -> None:
+    deployed(env, {"v1": digest(1)}, current="v1")
+    r = env.run("rollback", "nope")
+    assert r.returncode == 2
+    assert "not in ECR" in r.stderr
+    assert "cloudformation create-change-set" not in env.aws_ops()
+
+
+def test_rollback_without_record_needs_a_tag(env: Env) -> None:
+    deployed(env, {"v1": digest(1)}, current="v1")
+    r = env.run("rollback")
+    assert r.returncode == 2
+    assert "pass a tag" in r.stderr
+
+
+def test_rollback_without_stack(env: Env) -> None:
+    r = env.run("rollback", "v1")
+    assert r.returncode == 2
+    assert "nothing to roll back" in r.stderr
+
+
+# ---------------------------------------------------------------- validation
 
 
 @pytest.mark.parametrize(
@@ -289,7 +500,10 @@ def test_allow_no_provider_gates_on_health(env: Env) -> None:
         ({"STUB_AWS_VERSION": "aws-cli/1.29.0 Python/3.11"}, "aws 1.29.0 is too old"),
         ({"STUB_DOCKER_VERSION": "19.03.1"}, "docker 19.03.1 is too old"),
         ({"IMAGE_TAG": "bad tag!"}, "not a valid image tag"),
-        ({"KHARNESS_SERVICE": "x"}, "not a valid App Runner service name"),
+        ({"KHARNESS_STACK": "x"}, "not a valid stack name"),
+        ({"KHARNESS_CERTIFICATE_ARN": "arn:aws:acm:eu-central-1:123456789012:certificate/ab"}, "KHARNESS_DOMAIN_NAME"),
+        ({"KHARNESS_DOMAIN_NAME": "harness.example.com"}, "ACM certificate ARN"),
+        ({"KHARNESS_CPU": "3"}, "KHARNESS_CPU must be"),
     ],
 )
 def test_validation_failures_stop_before_aws(env: Env, overrides: dict[str, str], message: str) -> None:
@@ -311,10 +525,19 @@ def test_invalid_config_fails_validation(env: Env, tmp_path: Path) -> None:
 
 
 def test_validate_mode_touches_nothing(env: Env) -> None:
-    r = env.run("validate")
+    r = env.run("validate", PATH=f"{env.bin}:{Path(sys.executable).parent}:/usr/bin:/bin")
     assert r.returncode == 0, r.stderr
     assert "validation passed" in r.stdout
+    assert ("cfn-lint: " in r.stdout and "is clean" in r.stdout) or "cfn-lint not installed" in r.stdout
     assert env.aws_ops() == []
+
+
+def test_validate_reports_template_lint_failures(env: Env) -> None:
+    (env.bin / "cfn-lint").write_text("#!/bin/sh\necho 'E3012 bad property' >&2\nexit 2\n")
+    (env.bin / "cfn-lint").chmod(0o755)
+    r = env.run("validate")
+    assert r.returncode == 2
+    assert "cfn-lint found problems" in r.stderr
 
 
 def test_unknown_mode(env: Env) -> None:
@@ -331,21 +554,130 @@ def test_temp_dir_removed(env: Env) -> None:
     assert list(tmpdir.iterdir()) == []
 
 
-def test_deploy_lib_get_handles_missing_paths() -> None:
-    lib = ROOT / "scripts" / "deploy_lib.py"
+def test_no_app_runner_left() -> None:
+    for path in (
+        SCRIPT,
+        LIB,
+        ROOT / ".github" / "workflows" / "ci.yml",
+        ROOT / ".github" / "workflows" / "deploy-aws.yml",
+    ):
+        assert "apprunner" not in path.read_text().lower().replace(" ", ""), path
+
+
+# ---------------------------------------------------------------- template
+
+
+def test_template_shape() -> None:
+    text = (ROOT / "deploy" / "cloudformation.yaml").read_text()
+    for needle in (
+        "DesiredCount: 1",
+        "MaximumPercent: 100",
+        "MinimumHealthyPercent: 0",
+        "ContainerPath: /var/lib/kharness",
+        "Value: /var/lib/kharness",
+        "Default: /api/ready",
+        "HealthCheckPath: !Ref HealthCheckPath",
+        "LogDriver: awslogs",
+        "TransitEncryption: ENABLED",
+        "Encrypted: true",
+        "DeletionPolicy: Retain",
+        "StatusCode: HTTP_301",
+        "Condition: HasCertificate",
+        "Type: List<AWS::EC2::Subnet::Id>",
+        "ExecutionRoleArn: !GetAtt ExecutionRole.Arn",
+        "parameter/${AWS::StackName}/*",
+    ):
+        assert needle in text, needle
+    # no account id is written into the template: only the AllowedPattern for ECR hosts mentions 12 digits
+    import re
+
+    assert not re.search(r"(?<![\[{])\b\d{12}\b", text)
+
+
+@pytest.mark.skipif(shutil.which("cfn-lint") is None, reason="cfn-lint not installed")
+def test_template_passes_cfn_lint() -> None:
     r = subprocess.run(
-        [sys.executable, str(lib), "get", "Service.Missing.Deep"],
-        input='{"Service": {}}',
-        capture_output=True,
-        text=True,
-        check=True,
+        ["cfn-lint", str(ROOT / "deploy" / "cloudformation.yaml")], capture_output=True, text=True, check=False
     )
-    assert r.stdout == "\n"
-    r = subprocess.run(
-        [sys.executable, str(lib), "secret-input", "NOT_A_SECRET", os.devnull],
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+# ---------------------------------------------------------------- deploy_lib
+
+
+def lib(*args: str, stdin: str = "", **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(LIB), *args],
+        input=stdin,
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, **env},
     )
+
+
+def test_deploy_lib_get_and_unknown_secret() -> None:
+    assert lib("get", "Service.Missing.Deep", stdin='{"Service": {}}').stdout == "\n"
+    r = lib("secret-input", "NOT_A_SECRET", os.devnull)
     assert r.returncode != 0
     assert "not a known secret" in r.stderr
+
+
+def test_deploy_lib_changes_marks_destructive() -> None:
+    doc = {
+        "Changes": [
+            {"ResourceChange": {"Action": "Add", "LogicalResourceId": "A", "ResourceType": "AWS::X::Y"}},
+            {
+                "ResourceChange": {
+                    "Action": "Modify",
+                    "Replacement": "False",
+                    "LogicalResourceId": "B",
+                    "ResourceType": "T",
+                }
+            },
+            {
+                "ResourceChange": {
+                    "Action": "Modify",
+                    "Replacement": "True",
+                    "LogicalResourceId": "C",
+                    "ResourceType": "T",
+                }
+            },
+            {"ResourceChange": {"Action": "Remove", "LogicalResourceId": "D", "ResourceType": "T"}},
+        ]
+    }
+    r = lib("changes", stdin=json.dumps(doc))
+    assert r.returncode == 0
+    lines = r.stdout.splitlines()
+    assert [ln.strip().startswith("DESTRUCTIVE") for ln in lines] == [False, False, True, True]
+    doc["Changes"].append(
+        {"ResourceChange": {"Action": "Remove", "LogicalResourceId": "Logs", "ResourceType": "AWS::Logs::LogGroup"}}
+    )
+    assert lib("changes", stdin=json.dumps(doc)).returncode == 3
+
+
+def test_deploy_lib_default_subnets() -> None:
+    subnets = {
+        "Subnets": [
+            {"SubnetId": "subnet-2", "AvailabilityZone": "z-b", "DefaultForAz": True},
+            {"SubnetId": "subnet-x", "AvailabilityZone": "z-a", "DefaultForAz": False},
+            {"SubnetId": "subnet-1", "AvailabilityZone": "z-a", "DefaultForAz": True},
+        ]
+    }
+    r = lib("default-subnets", stdin=json.dumps(subnets))
+    assert (r.returncode, r.stdout.strip()) == (0, "subnet-1,subnet-2")
+    assert lib("default-subnets", stdin='{"Subnets": []}').returncode == 1
+
+
+def test_deploy_lib_reuse_params(tmp_path: Path) -> None:
+    stacks = {
+        "Stacks": [{"Parameters": [{"ParameterKey": "ImageUri", "ParameterValue": "old"}, {"ParameterKey": "VpcId"}]}]
+    }
+    out = tmp_path / "p.json"
+    r = lib("reuse-params", str(out), stdin=json.dumps(stacks), IMAGE_REF="new@sha256:1")
+    assert r.returncode == 0, r.stderr
+    assert json.loads(out.read_text()) == [
+        {"ParameterKey": "VpcId", "UsePreviousValue": True},
+        {"ParameterKey": "ImageUri", "ParameterValue": "new@sha256:1"},
+    ]
+    assert oct(out.stat().st_mode & 0o777) == "0o600"

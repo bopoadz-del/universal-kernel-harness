@@ -233,11 +233,12 @@ def validate_arguments(schema: dict, args: object, where: str = "arguments") -> 
 
 
 class Session:
-    def __init__(self, harness: Harness, user_id: str, groups: set[str]):
+    def __init__(self, harness: Harness, user_id: str, groups: set[str], admin: bool = False):
         self.h = harness
         self.user_id = user_id
         self.groups = groups
-        self.sandbox = Sandbox(harness.catalogue, user_id, groups)
+        self.admin = admin
+        self.sandbox = Sandbox(harness.catalogue, user_id, groups, admin)
         self.call_ids: set[str] = set()
         self.loaded_kernels: list[dict] = []
         self.trace: list[dict] = []
@@ -472,6 +473,7 @@ class Session:
             self.h.catalogue,
             self.user_id,
             self.groups,
+            admin=self.admin,
         )
         suggest = tool_rounds >= 2 and not any(k["layer"] == "user" for k in self.loaded_kernels)
         return self._finish(question, checked, declined=False, started=started, suggest=suggest)

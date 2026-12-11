@@ -2,7 +2,9 @@
 
 A "figure" is any quantity the answer states, however it is written:
 digits (1,200,000 / 1.2 / .5 / 5e6), signed (-5, U+2212 minus 5, (1,200) as an accounting negative),
-with a percent sign or word, with a scale suffix (1.2k, 3.4M, 2bn, 1.5 million),
+with a percent sign or word, with a scale suffix (1.2k, 3.4M, 2bn, 1.5 million; compared at full magnitude, so
+"2.1 billion" must match a source value of 2,100,000,000, never 2.1; a single-letter suffix counts only when glued,
+so "5 m" is five metres, not five million),
 glued to a currency (SAR1,200, US$5, $3),
 spelled in words (twelve thousand, a million, forty-two percent), or glued to letters (x5, AB12).
 Each figure must be followed, within a short gap that holds no other figure, by a [[src:POINTER]] or
@@ -49,7 +51,7 @@ DIGIT_FIGURE = re.compile(
     (?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)
     (?:[eE](?P<exp>[-+]?\d{1,3})(?!\w))?
     (?P<close>\))?
-    (?P<scale>\s?(?:%|per\s?cent\b|percent\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b|tn\b|[kKmMbB]\b))?
+    (?P<scale>\s?(?:%|per\s?cent\b|percent\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b|tn\b)|[kKmMbB]\b)?
     """,
     re.VERBOSE,
 )
@@ -81,7 +83,7 @@ class Figure:
     text: str
     base: float  # the number as written, sign included, before any scale
     decimals: int
-    scale: float | None = None  # k/M/bn/million...: base * scale is the other reading
+    scale: float | None = None  # k/M/bn/million...: the figure states base * scale, and only that
     percent: bool = False
     paren_negative: bool = False
 
@@ -96,13 +98,17 @@ class Figure:
         return s
 
     def candidates(self) -> list[tuple[float, float]]:
-        """(value, tolerance) readings of this figure."""
+        """(value, tolerance) readings of this figure.
+
+        A scaled figure ("2.1 billion", "4.5bn", "3M") is read at its full magnitude only: 2.1 billion is 2.1e9
+        (within the rounding of its last written digit), never 2.1.
+        """
         tol = 0.5 * 10 ** (-self.decimals) + 1e-9
         vals = [(self.base, tol)]
         if self.paren_negative:
             vals.append((-abs(self.base), tol))
         if self.scale:
-            vals += [(v * self.scale, t * self.scale) for v, t in list(vals)]
+            vals = [(v * self.scale, t * self.scale) for v, t in vals]
         return vals
 
 
@@ -258,6 +264,7 @@ def check_answer(
     catalogue: Catalogue,
     user_id: str,
     groups: set[str],
+    admin: bool = False,
 ) -> CheckedAnswer:
     known_ids = set(evidence.values) | set(evidence.files)
     question_figures = {f.key for f in find_figures(question)}
@@ -281,7 +288,7 @@ def check_answer(
                 return False, None, None
             fid = ref.split("@", 1)[0]
             # re-check readability at exit: a file the user can no longer read is not a source
-            if not catalogue.can_read(fid, user_id, groups):
+            if not catalogue.can_read(fid, user_id, groups, admin):
                 return False, None, None
             e = catalogue.entries[fid]
             return (

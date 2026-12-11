@@ -23,7 +23,8 @@ class ConfigError(ValueError):
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    # strict: no coercion, so `true` is not accepted where an integer is required, nor "5" for 5
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
 class ProviderSpec(_Strict):
@@ -86,6 +87,9 @@ class LimitsSpec(_Strict):
     max_question_chars: Annotated[int, Field(ge=1, le=200_000)] = 4000
     rate_limit_per_minute: Annotated[int, Field(ge=1, le=10_000)] = 30
     max_upload_bytes: Annotated[int, Field(ge=1, le=1024 * 1024 * 1024)] = 50 * 1024 * 1024
+    max_history_turns: Annotated[int, Field(ge=1, le=200)] = 5
+    max_conversations_per_user: Annotated[int, Field(ge=1, le=10_000)] = 50
+    conversation_ttl_seconds: Annotated[float, Field(gt=0, le=30 * 86_400)] = 86_400.0
 
 
 class HarnessConfig(_Strict):
@@ -98,6 +102,7 @@ class HarnessConfig(_Strict):
     models: list[ModelSpec] = Field(min_length=1)
     roles: dict[str, list[Name]]
     users: list[UserSpec] = Field(min_length=1)
+    allow_missing_permissions: bool = False
     budgets: BudgetSpec = Field(default_factory=BudgetSpec)
     limits: LimitsSpec = Field(default_factory=LimitsSpec)
 

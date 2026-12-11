@@ -59,7 +59,8 @@ form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)
 <script>
 const $=id=>document.getElementById(id);let token=sessionStorage.getItem('kh_token')||'';const answers=[];const conv='c'+Date.now();
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function api(path,opts={}){opts.headers=Object.assign({},opts.headers||{},{Authorization:'Bearer '+token});const r=await fetch(path,opts);if(r.status===401){showLogin();throw new Error('signed out')}const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||r.statusText);return d}
+async function api(path,opts={}){opts.headers=Object.assign({},opts.headers||{},{Authorization:'Bearer '+token});const r=await fetch(path,opts);if(r.status===401){showLogin();throw new Error('signed out')}const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(errText(d.detail)||r.statusText);return d}
+function errText(x){if(!x)return '';if(typeof x==='string')return x;if(x.message)return x.message+(x.failures||[]).map(f=>' | '+f.model+' ('+f.provider+'): '+f.kind+(f.status?' '+f.status:'')+(f.reason?' '+f.reason:'')).join('');return JSON.stringify(x)}
 function showLogin(){$('login').style.display='flex'}
 $('signin').onclick=async()=>{token=$('token').value.trim();try{await boot();sessionStorage.setItem('kh_token',token)}catch(e){$('loginErr').style.display='block';$('loginErr').textContent=e.message}};
 $('logout').onclick=()=>{sessionStorage.removeItem('kh_token');token='';showLogin()};

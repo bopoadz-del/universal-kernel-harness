@@ -155,7 +155,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
 
     @app.get("/api/files")
     def files(u: User = Depends(user)) -> list[dict]:
-        ids = harness.catalogue.permitted(u.id, u.groups)
+        ids = harness.catalogue.permitted(u.id, u.groups, u.admin)
         out = [asdict(harness.catalogue.entries[i]) for i in ids]
         for e in out:
             e.pop("readers", None)
@@ -286,7 +286,9 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
         except PolicyError as exc:
             raise HTTPException(409, str(exc)) from None
         except ProviderError as exc:
-            raise HTTPException(502, str(exc)) from None
+            raise HTTPException(
+                502, {"message": "every approved model failed; nothing was answered", "failures": exc.failures}
+            ) from None
         return asdict(r)
 
     @app.get("/api/audit")
@@ -303,8 +305,15 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             if k.status == "flagged"
         ]
         return {
-            "audit": {"intact": ok, "entries": n, "message": msg, "recovery": harness.audit.recovery},
+            "audit": {
+                "intact": ok,
+                "entries": n,
+                "message": msg,
+                "recovery": harness.audit.recovery,
+                **harness.audit.status(),
+            },
             "parse_failures": harness.catalogue.failures,
+            "files_without_permission_rule": sorted(harness.catalogue.unmatched),
             "pending_formula_reviews": pending,
             "flagged_kernels": flagged,
             "versions": harness.versions(),

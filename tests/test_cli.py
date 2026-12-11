@@ -120,8 +120,9 @@ def test_eval_fails_below_pass_mark_and_restricts_to_one_model(tmp_path, deploym
     out = capsys.readouterr().out
     assert e.value.code == 1 and "missing figure 1,200,000" in out and "for model local-main" in out
     assert main.seen[-1]["model"] == "open-model"
-    with pytest.raises(ValueError, match="no model profile"):
+    with pytest.raises(SystemExit) as e:
         cli.main(["eval", "--questions", str(qs), "--model", "ghost"])
+    assert e.value.code == 2 and "no model profile named 'ghost'" in capsys.readouterr().err
 
 
 def test_question_set_format_is_validated(tmp_path):
@@ -154,5 +155,98 @@ def test_serve_boots_the_app(monkeypatch, deployment):
 def test_console_entry_point_runs():
     r = subprocess.run([sys.executable, "-m", "kharness", "--help"], capture_output=True, text=True, check=False)
     assert r.returncode == 0
-    for cmd in ("serve", "token", "check-config", "smoke", "eval", "verify-audit"):
+    for cmd in ("serve", "token", "check-config", "smoke", "eval", "verify-audit", "migrate-state"):
         assert cmd in r.stdout
+
+
+GOOD_CFG = {
+    "enterprise_name": "Acme",
+    "scope": "finance",
+    "providers": [{"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
+    "allowed_providers": ["local"],
+    "models": [{"name": "l", "provider": "local", "model": "m"}],
+    "roles": {"orchestrator": ["l"], "worker": ["l"]},
+    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+}
+
+
+def run_cli(*args):
+    """Run the real entry point in a child process: what an operator sees on the terminal."""
+    return subprocess.run([sys.executable, "-m", "kharness", *args], capture_output=True, text=True, check=False)
+
+
+@pytest.mark.parametrize("cmd", [["smoke", "--question", "q"], ["verify-audit"], ["eval", "--questions", "q.json"]])
+@pytest.mark.parametrize(
+    "config",
+    [
+        "missing",  # no such file
+        "{not json",
+        '{"enterprise_name": "Acme"}',  # breaks the schema
+    ],
+)
+def test_bad_config_is_one_clean_line_not_a_traceback(tmp_path, cmd, config):
+    path = tmp_path / "h.json"
+    if config != "missing":
+        path.write_text(config)
+    (tmp_path / "q.json").write_text('{"questions": [{"question": "q"}]}')
+    r = subprocess.run(
+        [sys.executable, "-m", "kharness", *cmd, "--config", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+    )
+    assert r.returncode == 2, r.stderr
+    assert "Traceback" not in r.stderr and r.stderr.startswith(f"kharness {cmd[0]}: error:")
+    assert len(r.stderr.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("questions", "message"),
+    [
+        (None, "does not exist"),
+        ("{oops", "not valid JSON"),
+        ('{"questions": [{"question": "q", "expect": {"figures": 5}}]}', "expect.figures must be a list"),
+        ('{"questions": [{"question": "q", "expect": {"declined": "yes"}}]}', "expect.declined must be true or false"),
+        ('{"questions": [{"question": "q", "id": "a"}, {"question": "r", "id": "a"}]}', "unique"),
+        ('{"questions": [{"question": "q", "extra": 1}]}', "unknown keys"),
+        ("[1, 2]", "expected"),
+    ],
+)
+def test_bad_question_set_is_one_clean_line(tmp_path, deployment, questions, message):
+    cfg = dict(GOOD_CFG, data_dir=str(deployment))
+    (tmp_path / "h.json").write_text(json.dumps(cfg))
+    qs = tmp_path / "qs.json"
+    if questions is not None:
+        qs.write_text(questions)
+    r = run_cli("eval", "--config", str(tmp_path / "h.json"), "--questions", str(qs))
+    assert r.returncode == 2 and "Traceback" not in r.stderr
+    assert message in r.stderr and r.stderr.startswith("kharness eval: error:")
+    assert len(r.stderr.strip().splitlines()) == 1
+
+
+def test_bad_seed_kernel_through_the_cli_names_the_file(tmp_path, deployment):
+    (deployment / "kernels" / "enterprise" / "broken.json").write_text('{"name": "x", "purpose": "p"}')
+    cfg = dict(GOOD_CFG, data_dir=str(deployment))
+    (tmp_path / "h.json").write_text(json.dumps(cfg))
+    r = run_cli("smoke", "--config", str(tmp_path / "h.json"), "--question", "q")
+    assert r.returncode == 2 and "Traceback" not in r.stderr
+    assert "broken.json" in r.stderr and "when_to_use" in r.stderr
+
+
+def test_verify_audit_reports_a_truncated_log_without_writing(tmp_path, deployment, monkeypatch, capsys):
+    cfg = dict(GOOD_CFG, data_dir=str(deployment), state_dir=str(tmp_path / "st"))
+    monkeypatch.delenv("KHARNESS_STATE_DIR", raising=False)
+    (tmp_path / "h.json").write_text(json.dumps(cfg))
+    from kharness.audit import AuditLog
+
+    log = AuditLog(tmp_path / "st" / "audit.jsonl")
+    for i in range(3):
+        log.append("answer", {"i": i})
+    lines = log.path.read_text().splitlines()
+    log.path.write_text(lines[0] + "\n")
+    before = (log.path.read_bytes(), log.anchor_path.read_bytes())
+    with pytest.raises(SystemExit) as e:
+        cli.main(["verify-audit", "--config", str(tmp_path / "h.json")])
+    assert e.value.code == 1 and "BROKEN" in capsys.readouterr().out
+    assert (log.path.read_bytes(), log.anchor_path.read_bytes()) == before

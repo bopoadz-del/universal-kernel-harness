@@ -13,7 +13,19 @@ import re
 import sys
 from pathlib import Path
 
-ALLOWED = {"MIT", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0", "PSF-2.0", "ISC", "MPL-2.0", "Unlicense"}
+# permissive licences only; CNRI-Python (regex) and MIT-0 (cfn-lint) are OSI-approved permissive licences
+ALLOWED = {
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Apache-2.0",
+    "PSF-2.0",
+    "CNRI-Python",
+    "ISC",
+    "MPL-2.0",
+    "Unlicense",
+}
 CLASSIFIERS = {
     "MIT License": "MIT",
     "BSD License": "BSD-3-Clause",
@@ -22,7 +34,13 @@ CLASSIFIERS = {
     "Python Software Foundation License": "PSF-2.0",
     "ISC License (ISCL)": "ISC",
 }
-ALIASES = {"MIT LICENSE": "MIT", "BSD": "BSD-3-Clause", "APACHE 2.0": "Apache-2.0", "APACHE-2.0": "Apache-2.0"}
+ALIASES = {
+    "PSFL": "PSF-2.0",
+    "MIT LICENSE": "MIT",
+    "BSD": "BSD-3-Clause",
+    "APACHE 2.0": "Apache-2.0",
+    "APACHE-2.0": "Apache-2.0",
+}
 PIN = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s;\\]+)")
 
 

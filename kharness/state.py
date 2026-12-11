@@ -1,9 +1,13 @@
 """Saved state on disk: atomic writes, a schema version on every state file, migrations, and corrupt-file quarantine.
 
 Every state file is a JSON envelope ``{"schema_version": N, "kind": "...", "items": ...}``.
-Version 1 was the bare ``items`` value with no envelope; ``migrate`` upgrades it.
-A file from a newer version is still loaded (unknown fields are ignored by the loaders), so a rollback to an
-older release keeps working on state written by a newer one.
+Version 1 (releases up to 0.1.x) was the bare ``items`` value with no envelope; ``migrate`` upgrades it in memory and
+``read_state`` first copies the version-1 file to ``<name>.v1.bak``, so the upgrade can be undone.
+
+Going back: a 0.1.x release cannot read a version-2 file. ``downgrade_state_dir`` (``kharness migrate-state --down``)
+rewrites every state file as version 1 (bare items, only the fields version 1 knew), or restores the ``.v1.bak``
+copies, keeping the version-2 files as ``<name>.v2.bak``. A file from a newer schema than this release knows is
+still loaded (unknown fields are ignored, with a warning).
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from collections.abc import Callable
@@ -99,14 +104,146 @@ def quarantine(path: Path, reason: str) -> Path:
     return dest
 
 
+def backup_path(path: Path, version: int) -> Path:
+    return Path(path).with_name(f"{Path(path).name}.v{version}.bak")
+
+
 def read_state(path: Path, kind: str, parse: Callable[[Any], Any]) -> Any | None:
-    """Return ``parse(items)``, or None when the file is missing or corrupt (a corrupt file is quarantined)."""
+    """Return ``parse(items)``, or None when the file is missing or corrupt (a corrupt file is quarantined).
+
+    A file of an older schema version is copied to ``<name>.v<N>.bak`` before it is migrated.
+    """
     path = Path(path)
     if not path.exists():
         return None
     try:
-        doc = migrate(json.loads(path.read_text(encoding="utf-8")), kind)
-        return parse(doc["items"])
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        version = detect_version(raw)
+        doc = migrate(raw, kind)
+        items = parse(doc["items"])
+        if version < SCHEMA_VERSION:
+            shutil.copy2(path, backup_path(path, version))
+            log.warning(
+                "migrated a state file; the original is kept",
+                extra={
+                    "file": str(path),
+                    "from": version,
+                    "to": SCHEMA_VERSION,
+                    "backup": backup_path(path, version).name,
+                },
+            )
+        return items
     except (ValueError, TypeError, KeyError, AttributeError, StateError) as exc:
         quarantine(path, f"{type(exc).__name__}: {exc}")
         return None
+
+
+# ---------------------------------------------------------------- going back to schema version 1
+STATE_FILES = {"formulas.json": "formulas", "kernels.json": "kernels", "permissions.json": "permissions"}
+# the record fields schema version 1 (kharness 0.1.x) knew; a 0.1.x release fails on any other field
+V1_FORMULA: tuple[str, ...] = ("name", "namespace", "quantity", "unit", "inputs", "expression", "tests", "author")
+V1_FORMULA += ("version", "status", "review_note")
+V1_FORMULA_INPUT = ("name", "unit", "min", "max")
+V1_FORMULA_TEST = ("inputs", "expected", "tolerance")
+V1_KERNEL: tuple[str, ...] = ("name", "purpose", "when_to_use", "steps", "examples", "layer", "author", "owner")
+V1_KERNEL += ("version", "approval_hash", "status", "flag_note", "uses", "last_used", "created")
+V1_KERNEL_EXAMPLE = ("formula", "inputs", "expected", "tolerance")
+V1_ACCESS = ("owner", "readers", "data_class")
+
+
+def _keep(d: Any, keys: tuple[str, ...], what: str) -> dict:
+    if not isinstance(d, dict):
+        raise StateError(f"{what} must be an object")
+    return {k: d[k] for k in keys if k in d}
+
+
+def to_v1(kind: str, items: Any) -> Any:
+    """The version-1 form of a state file's items: the bare value, with only the fields version 1 knew."""
+    if kind == "formulas":
+        if not isinstance(items, list):
+            raise StateError("formulas must be a list")
+        out = []
+        for f in items:
+            r = _keep(f, V1_FORMULA, "formula")
+            r["inputs"] = [_keep(i, V1_FORMULA_INPUT, "formula input") for i in r.get("inputs", [])]
+            r["tests"] = [_keep(t, V1_FORMULA_TEST, "formula test") for t in r.get("tests", [])]
+            out.append(r)
+        return out
+    if kind == "kernels":
+        if not isinstance(items, list):
+            raise StateError("kernels must be a list")
+        out = []
+        for k in items:
+            r = _keep(k, V1_KERNEL, "kernel")
+            r["examples"] = [_keep(e, V1_KERNEL_EXAMPLE, "kernel example") for e in r.get("examples", [])]
+            out.append(r)
+        return out
+    if kind == "permissions":
+        if not isinstance(items, dict):
+            raise StateError("permissions must be an object")
+        return {path: _keep(rule, V1_ACCESS, f"permission rule {path}") for path, rule in items.items()}
+    raise StateError(f"unknown state kind {kind!r}")
+
+
+def downgrade_state_dir(state_dir: Path, from_backup: bool = False) -> list[str]:
+    """Rewrite every state file in `state_dir` as schema version 1. Returns one line per file, saying what was done.
+
+    Each current file is first kept as ``<name>.v2.bak``. With `from_backup`, the ``.v1.bak`` copy written when the
+    file was migrated is restored instead (changes made since the upgrade are then lost; they stay in the .v2.bak).
+    """
+    state_dir = Path(state_dir)
+    done = []
+    for name, kind in STATE_FILES.items():
+        path = state_dir / name
+        if not path.exists():
+            done.append(f"{name}: absent, nothing to do")
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise StateError(f"{path} is not valid JSON: {exc}") from None
+        version = detect_version(doc)
+        if version == 1 and not from_backup:
+            done.append(f"{name}: already version 1")
+            continue
+        if from_backup:
+            bak = backup_path(path, 1)
+            if not bak.exists():
+                raise StateError(f"{bak} does not exist: no version-1 copy to restore; run without --from-backup")
+            text = bak.read_text(encoding="utf-8")
+            to_v1(kind, json.loads(text))  # check the copy is a version-1 file before restoring it
+            how = f"restored from {bak.name}"
+        else:
+            if version > SCHEMA_VERSION:
+                raise StateError(f"{path} is schema version {version}; this release only knows up to {SCHEMA_VERSION}")
+            text = json.dumps(to_v1(kind, migrate(doc, kind)["items"]), indent=1)
+            how = f"rewritten as version 1 from version {version}"
+        if version != 1:
+            shutil.copy2(path, backup_path(path, version))
+            how += f" (version {version} kept as {backup_path(path, version).name})"
+        atomic_write_text(path, text)
+        done.append(f"{name}: {how}")
+    return done
+
+
+def upgrade_state_dir(state_dir: Path) -> list[str]:
+    """Rewrite every state file in `state_dir` at the current schema version (older files are backed up first)."""
+    state_dir = Path(state_dir)
+    done = []
+    for name, kind in STATE_FILES.items():
+        path = state_dir / name
+        if not path.exists():
+            done.append(f"{name}: absent, nothing to do")
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise StateError(f"{path} is not valid JSON: {exc}") from None
+        version = detect_version(doc)
+        if version >= SCHEMA_VERSION:
+            done.append(f"{name}: already version {version}")
+            continue
+        shutil.copy2(path, backup_path(path, version))
+        write_state(path, kind, migrate(doc, kind)["items"])
+        done.append(f"{name}: upgraded from version {version} (original kept as {backup_path(path, version).name})")
+    return done

@@ -5,13 +5,17 @@ Every value returned carries its pointer.
 
 from __future__ import annotations
 
-import re
+import time
 from dataclasses import dataclass, field
+
+import regex
 
 from .catalogue import Catalogue, ParsedFile
 
 MAX_ROWS = 200
 MAX_HITS = 100
+MAX_PATTERN_CHARS = 300  # a search pattern comes from the model: keep it short
+GREP_SECONDS = 2.0  # wall-clock budget for one grep call, across every file it searches
 
 
 class SandboxError(Exception):
@@ -31,11 +35,12 @@ class Evidence:
 
 
 class Sandbox:
-    def __init__(self, catalogue: Catalogue, user_id: str, groups: set[str]):
+    def __init__(self, catalogue: Catalogue, user_id: str, groups: set[str], admin: bool = False):
         self.catalogue = catalogue
         self.user_id = user_id
         self.groups = groups
-        self.permitted = catalogue.permitted(user_id, groups)
+        self.admin = admin
+        self.permitted = catalogue.permitted(user_id, groups, admin)
         self.evidence = Evidence()
         self.data_classes: set[str] = set()
 
@@ -58,18 +63,43 @@ class Sandbox:
             for fid in sorted(self.permitted, key=lambda f: self.catalogue.entries[f].path)
         ]
 
-    def grep(self, pattern: str, file_ids: list[str] | None = None, ignore_case: bool = True) -> list[dict]:
+    def grep(
+        self, pattern: str, file_ids: list[str] | None = None, ignore_case: bool = True, seconds: float = GREP_SECONDS
+    ) -> list[dict]:
+        """Search cell values and paragraphs with a model-supplied regular expression.
+
+        The pattern is length-capped and every match runs under a timeout drawn from one budget for the whole call
+        (the `regex` engine checks the timeout while it backtracks), so a catastrophic pattern ends in a clean
+        SandboxError instead of freezing the process.
+        """
+        if not isinstance(pattern, str) or not pattern:
+            raise SandboxError("pattern must be a non-empty string")
+        if len(pattern) > MAX_PATTERN_CHARS:
+            raise SandboxError(f"pattern is longer than {MAX_PATTERN_CHARS} characters")
         try:
-            rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-        except re.error as exc:
-            raise SandboxError(f"bad pattern: {exc}") from exc
-        out = []
+            rx = regex.compile(pattern, regex.IGNORECASE if ignore_case else 0)
+        except (regex.error, OverflowError, RecursionError, ValueError) as exc:
+            raise SandboxError(f"bad pattern: {exc}") from None
+        deadline = time.monotonic() + seconds
+
+        def search(text: str) -> bool:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise SandboxError(f"search took longer than {seconds:g}s; use a simpler pattern or fewer files")
+            try:
+                return rx.search(text, timeout=left) is not None
+            except TimeoutError:
+                raise SandboxError(
+                    f"search took longer than {seconds:g}s; use a simpler pattern or fewer files"
+                ) from None
+
+        out: list[dict] = []
         for fid in file_ids or sorted(self.permitted):
             pf = self._file(fid)
             for t in pf.tables:
                 for row in t.rows:
                     for col, c in zip(t.columns, row, strict=True):
-                        if c.value is not None and rx.search(str(c.value)):
+                        if c.value is not None and search(str(c.value)):
                             out.append(
                                 {
                                     "file_id": fid,
@@ -83,7 +113,7 @@ class Sandbox:
                             if len(out) >= MAX_HITS:
                                 return out
             for p in pf.paragraphs:
-                if rx.search(p.text):
+                if search(p.text):
                     out.append({"file_id": fid, "text": p.text[:500], "pointer": p.pointer, "confidence": p.confidence})
                     self.evidence.record(p.pointer, p.text, fid)
                     if len(out) >= MAX_HITS:

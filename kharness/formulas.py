@@ -177,16 +177,36 @@ _CMPOPS: dict[type, Callable[[Any, Any], Any]] = {
     ast.Eq: operator.eq,
     ast.NotEq: operator.ne,
 }
+MAX_ROUND_DIGITS = 18  # round(x, n) needs |n| <= this: a huge n makes Python build a 10**n integer and hang
+
+
+def _round(*args: Any) -> Any:
+    """round(x) or round(x, n) with n a whole number within +/- MAX_ROUND_DIGITS."""
+    if len(args) not in (1, 2):
+        raise ValueError(f"round() takes 1 or 2 arguments ({len(args)} given)")
+    if len(args) == 1:
+        return round(args[0])
+    x, n = args
+    if isinstance(n, float):
+        if not n.is_integer():
+            raise ValueError("round() digits must be a whole number")
+        n = int(n)
+    if abs(n) > MAX_ROUND_DIGITS:
+        raise ValueError(f"round() digits must be between -{MAX_ROUND_DIGITS} and {MAX_ROUND_DIGITS}")
+    return round(x, n)
+
+
 _FUNCS: dict[str, Callable[..., Any]] = {
     "min": min,
     "max": max,
     "abs": abs,
-    "round": round,
+    "round": _round,
     "sqrt": math.sqrt,
     "log": math.log,
     "exp": math.exp,
 }
 MAX_DEPTH = 16
+MAX_EXPRESSION_DEPTH = 100  # nesting depth of one expression's syntax tree
 TIME_LIMIT = 0.5  # seconds per top-level call
 
 
@@ -201,11 +221,44 @@ def _dotted(node: ast.AST) -> str | None:
     return None
 
 
+def _tree_depth(tree: ast.AST) -> int:
+    """Nesting depth of a syntax tree, measured without recursion."""
+    deepest = 0
+    stack = [(tree, 1)]
+    while stack:
+        node, depth = stack.pop()
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+    return deepest
+
+
+def _nesting(expr: str) -> int:
+    """A cheap bound on how deeply an expression nests, read from the text before it is parsed."""
+    deepest = depth = 0
+    for ch in expr:
+        if ch in "([":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif ch in ")]":
+            depth -= 1
+    return deepest
+
+
 def validate_expression(expr: str) -> ast.Expression:
+    if not isinstance(expr, str) or not expr.strip():
+        raise FormulaError("expression must be a non-empty string")
+    if len(expr) > 2000:
+        raise FormulaError("expression is longer than 2000 characters")
+    if _nesting(expr) > MAX_EXPRESSION_DEPTH:
+        raise FormulaError(f"expression nests deeper than {MAX_EXPRESSION_DEPTH} levels")
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError as exc:
         raise FormulaError(f"expression does not parse: {exc}") from exc
+    except (RecursionError, MemoryError, ValueError) as exc:
+        raise FormulaError(f"expression is too complex to parse: {type(exc).__name__}") from None
+    if _tree_depth(tree) > MAX_EXPRESSION_DEPTH:
+        raise FormulaError(f"expression nests deeper than {MAX_EXPRESSION_DEPTH} levels")
     allowed = (
         ast.Expression,
         ast.BinOp,
@@ -271,8 +324,8 @@ class FormulaRegistry:
     @staticmethod
     def _callees(f: Formula) -> set[str]:
         try:
-            tree = ast.parse(f.expression, mode="eval")
-        except SyntaxError:
+            tree = validate_expression(f.expression)
+        except FormulaError:
             return set()
         names = set()
         for node in ast.walk(tree):
@@ -427,7 +480,10 @@ class FormulaRegistry:
         return result
 
     def evaluate(self, f: Formula, values: dict[str, float]) -> float:
-        return self._run(f, values, 0, time.monotonic() + TIME_LIMIT)
+        try:
+            return self._run(f, values, 0, time.monotonic() + TIME_LIMIT)
+        except RecursionError:
+            raise FormulaError(f"{f.qualified}: formula nests too deeply to evaluate") from None
 
     def call(self, qualified: str, inputs: dict[str, Any], user_id: str) -> CallRecord:
         """Answer-time call. Inputs are {name: {"value": x, "unit": u}}; a wrong unit or range is refused."""
