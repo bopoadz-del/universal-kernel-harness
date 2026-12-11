@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Stand-in for curl: records the URL; fails (exit 22) when $STUB_CURL_FAIL is set."""
+
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps({"curl": args}) + "\n")
+if os.environ.get("STUB_CURL_FAIL"):
+    print("curl: (22) The requested URL returned error: 503", file=sys.stderr)
+    sys.exit(22)
+print(json.dumps({"ready": True}))

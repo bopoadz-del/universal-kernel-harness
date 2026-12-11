@@ -1,4 +1,5 @@
 """Kernel store: domain, enterprise and user kernels as plain data with versions and approval hashes."""
+
 from __future__ import annotations
 
 import hashlib
@@ -6,9 +7,13 @@ import json
 import math
 import re
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from typing import Annotated
 
-from .formulas import FormulaError, FormulaRegistry
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError
+
+from .formulas import Formula, FormulaError, FormulaRegistry, known_fields
 
 LAYERS = ("domain", "enterprise", "user")
 LAYER_RANK = {"user": 0, "enterprise": 1, "domain": 2}  # higher wins
@@ -21,6 +26,7 @@ class KernelError(Exception):
 @dataclass
 class KernelExample:
     """A worked example that code can re-run: a formula call with real inputs and the expected result."""
+
     formula: str
     inputs: dict
     expected: float
@@ -46,8 +52,15 @@ class Kernel:
     created: float = field(default_factory=time.time)
 
     def content_hash(self) -> str:
-        body = {"name": self.name, "purpose": self.purpose, "when_to_use": self.when_to_use, "steps": self.steps,
-                "examples": [asdict(e) for e in self.examples], "layer": self.layer, "version": self.version}
+        body = {
+            "name": self.name,
+            "purpose": self.purpose,
+            "when_to_use": self.when_to_use,
+            "steps": self.steps,
+            "examples": [asdict(e) for e in self.examples],
+            "layer": self.layer,
+            "version": self.version,
+        }
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
     @property
@@ -58,10 +71,52 @@ class Kernel:
         return asdict(self)
 
     @staticmethod
-    def from_dict(d: dict) -> "Kernel":
-        d = dict(d)
-        d["examples"] = [KernelExample(**e) for e in d["examples"]]
+    def from_dict(d: dict) -> Kernel:
+        """Load saved state tolerantly: unknown fields are ignored, missing required fields are an error."""
+        d = known_fields(Kernel, d, "kernel")
+        d["examples"] = [KernelExample(**known_fields(KernelExample, e, "kernel example")) for e in d["examples"]]
         return Kernel(**d)
+
+
+class _Spec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+Text = Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class KernelExampleSpec(_Spec):
+    formula: Annotated[str, Field(min_length=1, max_length=200)]
+    inputs: dict[str, StrictInt | StrictFloat | dict[str, StrictInt | StrictFloat | str]]
+    expected: StrictInt | StrictFloat
+    tolerance: Annotated[float, Field(ge=0, le=1e6)] = 1e-6
+
+
+class KernelSpec(_Spec):
+    name: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")]
+    purpose: Text
+    when_to_use: Text
+    steps: Annotated[list[Text], Field(min_length=1, max_length=50)]
+    examples: Annotated[list[KernelExampleSpec], Field(min_length=1, max_length=20)]
+
+
+def kernel_from_draft(data: object, layer: str, author: str, owner: str | None) -> Kernel:
+    """Validate an untrusted kernel draft; raise KernelError with a readable reason when it is malformed."""
+    try:
+        spec = KernelSpec.model_validate(data)
+    except ValidationError as exc:
+        reasons = "; ".join(f"{'.'.join(str(x) for x in e['loc']) or 'draft'}: {e['msg']}" for e in exc.errors())
+        raise KernelError(f"malformed kernel draft: {reasons}") from None
+    return Kernel(
+        name=spec.name,
+        purpose=spec.purpose,
+        when_to_use=spec.when_to_use,
+        steps=list(spec.steps),
+        examples=[KernelExample(e.formula, dict(e.inputs), e.expected, e.tolerance) for e in spec.examples],
+        layer=layer,
+        author=author,
+        owner=owner,
+    )
 
 
 def _words(text: str) -> set[str]:
@@ -72,14 +127,20 @@ class KernelStore:
     def __init__(self, registry: FormulaRegistry):
         self.registry = registry
         self._kernels: dict[tuple[str, str | None, str], Kernel] = {}
+        # called with the kernels a re-verify flagged, and the formula change that caused it
+        self.on_flagged: list[Callable[[list[Kernel], str], None]] = []
+        registry.listeners.append(self._formula_changed)
+
+    def _formula_changed(self, f: Formula, event: str) -> None:
+        """Any saved, reviewed or suspended formula re-verifies every approved kernel whose examples depend on it."""
+        self.reverify(self.registry.dependents(f.qualified), cause=f"{f.qualified} v{f.version} {event}")
 
     def _key(self, k: Kernel) -> tuple[str, str | None, str]:
         return (k.layer, k.owner if k.layer == "user" else None, k.name)
 
     def visible(self, user_id: str) -> list[Kernel]:
         """Kernels a user can see: domain + enterprise + their own. Filtered in code, before any model sees them."""
-        out = [k for k in self._kernels.values()
-               if k.approved and (k.layer != "user" or k.owner == user_id)]
+        out = [k for k in self._kernels.values() if k.approved and (k.layer != "user" or k.owner == user_id)]
         return sorted(out, key=lambda k: (-LAYER_RANK[k.layer], k.name))
 
     def index(self, user_id: str) -> list[dict]:
@@ -102,10 +163,14 @@ class KernelStore:
         for e in k.examples:
             try:
                 f = self.registry.get(e.formula)
-                got = self.registry.evaluate(f, {n: (v["value"] if isinstance(v, dict) else v) for n, v in e.inputs.items()})
+                if f.status != "active":
+                    raise FormulaError(f"{e.formula} is {f.status}")
+                got = self.registry.evaluate(
+                    f, {n: (v["value"] if isinstance(v, dict) else v) for n, v in e.inputs.items()}
+                )
                 if not math.isclose(got, e.expected, rel_tol=1e-9, abs_tol=e.tolerance):
                     failures.append(f"{e.formula} {e.inputs}: expected {e.expected}, got {got}")
-            except FormulaError as exc:
+            except (FormulaError, KeyError, TypeError) as exc:
                 failures.append(f"{e.formula}: {exc}")
         return failures
 
@@ -139,30 +204,51 @@ class KernelStore:
         k.status = "approved"
         return k
 
-    def reverify_all(self) -> list[Kernel]:
-        """Run on any model, domain or enterprise version change. Failing kernels are flagged to their owner."""
+    def reverify(self, formulas: set[str] | None = None, cause: str = "re-verify") -> list[Kernel]:
+        """Re-run the worked examples of approved kernels (only those using `formulas`, when given).
+
+        A kernel whose example no longer reproduces loses its approval (status "flagged", hidden from the model)
+        until its owner fixes and re-approves it.
+        """
         flagged = []
         for k in self._kernels.values():
             if k.status != "approved":
                 continue
+            if formulas is not None and not any(e.formula in formulas for e in k.examples):
+                continue
             failures = self.verify_examples(k)
             if failures:
                 k.status = "flagged"
-                k.flag_note = "; ".join(failures)
+                k.flag_note = f"{cause}: " + "; ".join(failures)
                 flagged.append(k)
+        if flagged:
+            for fn in list(self.on_flagged):
+                fn(flagged, cause)
         return flagged
+
+    def reverify_all(self, cause: str = "re-verify") -> list[Kernel]:
+        """Run on boot and on any model, domain or enterprise version change."""
+        return self.reverify(None, cause)
 
     def retirement_candidates(self, user_id: str, unused_days: float) -> list[Kernel]:
         cutoff = time.time() - unused_days * 86400
-        return [k for k in self._kernels.values() if k.layer == "user" and k.owner == user_id
-                and k.status == "approved" and max(k.last_used, k.created) < cutoff]
+        return [
+            k
+            for k in self._kernels.values()
+            if k.layer == "user"
+            and k.owner == user_id
+            and k.status == "approved"
+            and max(k.last_used, k.created) < cutoff
+        ]
 
     def merge_candidates(self, user_id: str, threshold: float = 0.6) -> list[tuple[str, str, float]]:
-        mine = [k for k in self._kernels.values() if k.layer == "user" and k.owner == user_id and k.status == "approved"]
+        mine = [
+            k for k in self._kernels.values() if k.layer == "user" and k.owner == user_id and k.status == "approved"
+        ]
         pairs = []
         for i, a in enumerate(mine):
             wa = _words(a.purpose + " " + " ".join(a.steps))
-            for b in mine[i + 1:]:
+            for b in mine[i + 1 :]:
                 wb = _words(b.purpose + " " + " ".join(b.steps))
                 if wa and wb:
                     sim = len(wa & wb) / len(wa | wb)
@@ -184,6 +270,8 @@ class KernelStore:
         return [k.to_dict() for k in self._kernels.values()]
 
     def restore(self, items: list[dict]) -> None:
+        if not isinstance(items, list):
+            raise KernelError("kernel list expected")
         for d in items:
             k = Kernel.from_dict(d)
             self._kernels[self._key(k)] = k

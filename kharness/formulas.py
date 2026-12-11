@@ -1,21 +1,38 @@
 """Formula registry: formulas are tested pure-arithmetic functions executed by code, never by the model."""
+
 from __future__ import annotations
 
 import ast
 import hashlib
 import json
+import logging
 import math
 import operator
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
-from typing import Any
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, fields
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError, model_validator
 
 ENTERPRISE = "enterprise"
+MAX_MAGNITUDE = 1e18  # every input, constant and intermediate result must stay within +/- this bound
+MAX_EXPONENT = 64
+log = logging.getLogger("kharness.formulas")
 
 
 class FormulaError(Exception):
     pass
+
+
+def known_fields(cls: type, d: dict, what: str) -> dict:
+    """Keep the fields a dataclass knows; log (never fail on) fields a newer release may have added."""
+    names = {f.name for f in fields(cls)}
+    extra = sorted(set(d) - names)
+    if extra:
+        log.warning("ignoring unknown fields in saved state", extra={"record_type": what, "fields": extra})
+    return {k: v for k, v in d.items() if k in names}
 
 
 @dataclass
@@ -55,11 +72,81 @@ class Formula:
         return asdict(self)
 
     @staticmethod
-    def from_dict(d: dict) -> "Formula":
-        d = dict(d)
-        d["inputs"] = [FormulaInput(**i) for i in d["inputs"]]
-        d["tests"] = [FormulaTest(**t) for t in d["tests"]]
+    def from_dict(d: dict) -> Formula:
+        """Load saved state tolerantly: unknown fields are ignored, missing required fields are an error."""
+        d = known_fields(Formula, d, "formula")
+        d["inputs"] = [FormulaInput(**known_fields(FormulaInput, i, "formula input")) for i in d["inputs"]]
+        d["tests"] = [FormulaTest(**known_fields(FormulaTest, t, "formula test")) for t in d["tests"]]
         return Formula(**d)
+
+
+Number = StrictInt | StrictFloat
+Identifier = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+
+
+class _Spec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class FormulaInputSpec(_Spec):
+    name: Identifier
+    unit: Annotated[str, Field(min_length=1, max_length=40)]
+    min: Number | None = None
+    max: Number | None = None
+
+    @model_validator(mode="after")
+    def _range(self) -> FormulaInputSpec:
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise ValueError(f"input {self.name}: min is above max")
+        return self
+
+
+class FormulaTestSpec(_Spec):
+    inputs: dict[str, Number]
+    expected: Number
+    tolerance: Annotated[float, Field(ge=0, le=1e6)] = 1e-9
+
+
+class FormulaSpec(_Spec):
+    """A formula as submitted by a model, an admin or a seed file. Validated before it reaches the registry."""
+
+    name: Identifier
+    quantity: Identifier
+    unit: Annotated[str, Field(min_length=1, max_length=40)]
+    inputs: Annotated[list[FormulaInputSpec], Field(max_length=32)]
+    expression: Annotated[str, Field(min_length=1, max_length=2000)]
+    tests: Annotated[list[FormulaTestSpec], Field(min_length=1, max_length=50)]
+
+    @model_validator(mode="after")
+    def _unique_inputs(self) -> FormulaSpec:
+        names = [i.name for i in self.inputs]
+        if len(set(names)) != len(names):
+            raise ValueError("input names must be unique")
+        return self
+
+    def build(self, namespace: str, author: str) -> Formula:
+        return Formula(
+            name=self.name,
+            namespace=namespace,
+            quantity=self.quantity,
+            unit=self.unit,
+            inputs=[FormulaInput(i.name, i.unit, i.min, i.max) for i in self.inputs],
+            expression=self.expression,
+            tests=[FormulaTest(dict(t.inputs), t.expected, t.tolerance) for t in self.tests],
+            author=author,
+        )
+
+
+def formula_from_draft(data: object, namespace: str, author: str) -> Formula:
+    """Validate an untrusted formula draft; raise FormulaError with a readable reason when it is malformed."""
+    try:
+        spec = FormulaSpec.model_validate(data)
+    except ValidationError as exc:
+        reasons = "; ".join(f"{'.'.join(str(x) for x in e['loc']) or 'draft'}: {e['msg']}" for e in exc.errors())
+        raise FormulaError(f"malformed formula draft: {reasons}") from None
+    f = spec.build(namespace, author)
+    validate_expression(f.expression)
+    return f
 
 
 @dataclass
@@ -72,12 +159,33 @@ class CallRecord:
     unit: str
 
 
-_BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
-           ast.Pow: operator.pow, ast.Mod: operator.mod, ast.FloorDiv: operator.floordiv}
-_UNOPS = {ast.USub: operator.neg, ast.UAdd: operator.pos}
-_CMPOPS = {ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
-           ast.Eq: operator.eq, ast.NotEq: operator.ne}
-_FUNCS = {"min": min, "max": max, "abs": abs, "round": round, "sqrt": math.sqrt, "log": math.log, "exp": math.exp}
+_BINOPS: dict[type, Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.Mod: operator.mod,
+    ast.FloorDiv: operator.floordiv,
+}
+_UNOPS: dict[type, Callable[[Any], Any]] = {ast.USub: operator.neg, ast.UAdd: operator.pos}
+_CMPOPS: dict[type, Callable[[Any, Any], Any]] = {
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+}
+_FUNCS: dict[str, Callable[..., Any]] = {
+    "min": min,
+    "max": max,
+    "abs": abs,
+    "round": round,
+    "sqrt": math.sqrt,
+    "log": math.log,
+    "exp": math.exp,
+}
 MAX_DEPTH = 16
 TIME_LIMIT = 0.5  # seconds per top-level call
 
@@ -98,12 +206,31 @@ def validate_expression(expr: str) -> ast.Expression:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError as exc:
         raise FormulaError(f"expression does not parse: {exc}") from exc
-    allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Name, ast.Load, ast.Call, ast.keyword,
-               ast.Attribute, ast.IfExp, ast.Compare, ast.BoolOp, ast.And, ast.Or, *_BINOPS, *_UNOPS, *_CMPOPS)
+    allowed = (
+        ast.Expression,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.Constant,
+        ast.Name,
+        ast.Load,
+        ast.Call,
+        ast.keyword,
+        ast.Attribute,
+        ast.IfExp,
+        ast.Compare,
+        ast.BoolOp,
+        ast.And,
+        ast.Or,
+        *_BINOPS,
+        *_UNOPS,
+        *_CMPOPS,
+    )
     for node in ast.walk(tree):
         if not isinstance(node, allowed):
             raise FormulaError(f"{type(node).__name__} is not allowed in a formula")
-        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)):
+        if isinstance(node, ast.Constant) and (
+            isinstance(node.value, bool) or not isinstance(node.value, (int, float))
+        ):
             raise FormulaError("only numeric constants are allowed")
         if isinstance(node, ast.Call):
             target = _dotted(node.func)
@@ -117,9 +244,43 @@ def validate_expression(expr: str) -> ast.Expression:
 
 
 class FormulaRegistry:
-    def __init__(self):
+    def __init__(self) -> None:
         self._formulas: dict[str, Formula] = {}
         self.calls: dict[str, CallRecord] = {}
+        # called with (formula, event) after a formula is saved, reviewed or suspended
+        self.listeners: list[Callable[[Formula, str], None]] = []
+
+    def _notify(self, f: Formula, event: str) -> None:
+        for fn in list(self.listeners):
+            fn(f, event)
+
+    def dependents(self, qualified: str) -> set[str]:
+        """The formula itself and every formula that calls it, directly or through other formulas."""
+        out = {qualified}
+        changed = True
+        while changed:
+            changed = False
+            for f in self._formulas.values():
+                if f.qualified in out:
+                    continue
+                if self._callees(f) & out:
+                    out.add(f.qualified)
+                    changed = True
+        return out
+
+    @staticmethod
+    def _callees(f: Formula) -> set[str]:
+        try:
+            tree = ast.parse(f.expression, mode="eval")
+        except SyntaxError:
+            return set()
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                target = _dotted(node.func)
+                if target and "." in target:
+                    names.add(target)
+        return names
 
     # ---- lookup ----
     def get(self, qualified: str) -> Formula:
@@ -138,17 +299,38 @@ class FormulaRegistry:
         return [f for f in self._formulas.values() if f.namespace == ENTERPRISE]
 
     def index(self, user_id: str) -> list[dict]:
-        return [{"name": f.qualified, "quantity": f.quantity, "unit": f.unit,
-                 "inputs": [{"name": i.name, "unit": i.unit} for i in f.inputs], "status": f.status}
-                for f in self.visible(user_id)]
+        return [
+            {
+                "name": f.qualified,
+                "quantity": f.quantity,
+                "unit": f.unit,
+                "inputs": [{"name": i.name, "unit": i.unit} for i in f.inputs],
+                "status": f.status,
+            }
+            for f in self.visible(user_id)
+        ]
 
     # ---- evaluation ----
     def _eval(self, node: ast.AST, env: dict[str, float], caller: Formula, depth: int, deadline: float) -> float:
+        value = self._eval_node(node, env, caller, depth, deadline)
+        if isinstance(value, bool):
+            value = int(value)
+        if not isinstance(value, (int, float)) or isinstance(value, complex):
+            raise FormulaError(f"{caller.qualified}: result is not a real number")
+        if isinstance(value, float) and math.isnan(value):
+            raise FormulaError(f"{caller.qualified}: result is not a number")
+        if abs(value) > MAX_MAGNITUDE:
+            raise FormulaError(f"{caller.qualified}: a value exceeds the allowed magnitude {MAX_MAGNITUDE:g}")
+        return value
+
+    def _eval_node(self, node: ast.AST, env: dict[str, float], caller: Formula, depth: int, deadline: float) -> float:
         if time.monotonic() > deadline:
             raise FormulaError("formula exceeded its time limit")
         if isinstance(node, ast.Expression):
             return self._eval(node.body, env, caller, depth, deadline)
         if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise FormulaError("only numeric constants are allowed")
             return node.value
         if isinstance(node, ast.Name):
             if node.id not in env:
@@ -157,17 +339,19 @@ class FormulaRegistry:
         if isinstance(node, ast.BinOp):
             left = self._eval(node.left, env, caller, depth, deadline)
             right = self._eval(node.right, env, caller, depth, deadline)
-            if isinstance(node.op, ast.Pow) and abs(right) > 64:
-                raise FormulaError("exponent too large")
+            if isinstance(node.op, ast.Pow) and abs(right) > MAX_EXPONENT:
+                raise FormulaError(f"{caller.qualified}: exponent too large (limit {MAX_EXPONENT})")
             try:
                 return _BINOPS[type(node.op)](left, right)
             except ZeroDivisionError as exc:
                 raise FormulaError(f"{caller.qualified}: division by zero") from exc
+            except OverflowError as exc:
+                raise FormulaError(f"{caller.qualified}: arithmetic overflow") from exc
         if isinstance(node, ast.UnaryOp):
             return _UNOPS[type(node.op)](self._eval(node.operand, env, caller, depth, deadline))
         if isinstance(node, ast.Compare):
             left = self._eval(node.left, env, caller, depth, deadline)
-            for op, comp in zip(node.ops, node.comparators):
+            for op, comp in zip(node.ops, node.comparators, strict=True):
                 right = self._eval(comp, env, caller, depth, deadline)
                 if not _CMPOPS[type(op)](left, right):
                     return 0
@@ -181,11 +365,22 @@ class FormulaRegistry:
             return self._eval(node.body if cond else node.orelse, env, caller, depth, deadline)
         if isinstance(node, ast.Call):
             target = _dotted(node.func)
+            if target is None:
+                raise FormulaError("calls must name a function or formula")
             if target in _FUNCS:
+                if node.keywords:
+                    raise FormulaError(f"{target}() takes positional arguments only")
                 args = [self._eval(a, env, caller, depth, deadline) for a in node.args]
-                return _FUNCS[target](*args)
+                try:
+                    return _FUNCS[target](*args)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise FormulaError(f"{caller.qualified}: {target}() failed: {exc}") from exc
             callee = self._resolve_callable(target, caller)
-            kwargs = {k.arg: self._eval(k.value, env, caller, depth, deadline) for k in node.keywords}
+            kwargs: dict[str, float] = {}
+            for k in node.keywords:
+                if k.arg is None:
+                    raise FormulaError("**kwargs is not allowed in a formula")
+                kwargs[k.arg] = self._eval(k.value, env, caller, depth, deadline)
             return self._run(callee, kwargs, depth + 1, deadline)
         raise FormulaError(f"unsupported expression {type(node).__name__}")
 
@@ -208,8 +403,12 @@ class FormulaRegistry:
         out = {}
         for i in f.inputs:
             v = values[i.name]
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or math.isnan(v):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise FormulaError(f"{f.qualified}: input {i.name} must be a number")
+            if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                raise FormulaError(f"{f.qualified}: input {i.name} must be a finite number")
+            if abs(v) > MAX_MAGNITUDE:
+                raise FormulaError(f"{f.qualified}: input {i.name} exceeds the allowed magnitude {MAX_MAGNITUDE:g}")
             if i.min is not None and v < i.min:
                 raise FormulaError(f"{f.qualified}: input {i.name}={v} is below its allowed minimum {i.min}")
             if i.max is not None and v > i.max:
@@ -237,6 +436,8 @@ class FormulaRegistry:
             raise FormulaError(f"{qualified} is not visible to this user")
         if f.status != "active":
             raise FormulaError(f"{qualified} is {f.status}")
+        if not isinstance(inputs, dict):
+            raise FormulaError(f"{qualified}: inputs must be an object of {{name: {{value, unit}}}}")
         units = {i.name: i.unit for i in f.inputs}
         values: dict[str, float] = {}
         for name, raw in inputs.items():
@@ -246,8 +447,14 @@ class FormulaRegistry:
                 raise FormulaError(f"{qualified}: input {name} has unit {raw['unit']!r}, expected {units[name]!r}")
             values[name] = raw["value"]
         output = self.evaluate(f, values)
-        rec = CallRecord(id="calc_" + uuid.uuid4().hex[:12], formula=f.qualified, version=f.version,
-                         inputs=inputs, output=output, unit=f.unit)
+        rec = CallRecord(
+            id="calc_" + uuid.uuid4().hex[:12],
+            formula=f.qualified,
+            version=f.version,
+            inputs=inputs,
+            output=output,
+            unit=f.unit,
+        )
         self.calls[rec.id] = rec
         return rec
 
@@ -256,6 +463,10 @@ class FormulaRegistry:
         if not f.tests:
             raise FormulaError(f"{f.qualified}: a formula with no test cases cannot be saved")
         for t in f.tests:
+            if not isinstance(t.inputs, dict):
+                raise FormulaError(f"{f.qualified}: test inputs must be an object")
+            if isinstance(t.expected, bool) or not isinstance(t.expected, (int, float)):
+                raise FormulaError(f"{f.qualified}: test expected value must be a number")
             got = self.evaluate(f, t.inputs)
             if not math.isclose(got, t.expected, rel_tol=1e-9, abs_tol=t.tolerance):
                 raise FormulaError(f"{f.qualified}: test {t.inputs} expected {t.expected}, got {got}")
@@ -281,6 +492,7 @@ class FormulaRegistry:
             raise
         if f.namespace == ENTERPRISE:
             self._recheck_users_against(f)
+        self._notify(f, "saved")
         return f
 
     def _signature(self, f: Formula) -> tuple:
@@ -310,6 +522,7 @@ class FormulaRegistry:
             raise FormulaError(f"{qualified} is not pending review")
         f.status = "active" if approved else "suspended"
         f.review_note += f"\nreviewed by {reviewer}: {'cleared' if approved else 'rejected'}"
+        self._notify(f, "reviewed")
         return f
 
     def _recheck_users_against(self, e: Formula) -> None:
@@ -324,17 +537,36 @@ class FormulaRegistry:
             if reason:
                 f.status = "suspended"
                 f.review_note = reason
+                self._notify(f, "suspended")
 
     # ---- persistence ----
     def dump(self) -> list[dict]:
         return [f.to_dict() for f in self._formulas.values()]
 
     def load(self, items: list[dict]) -> None:
-        enterprise = [Formula.from_dict(d) for d in items if d["namespace"] == ENTERPRISE]
-        users = [Formula.from_dict(d) for d in items if d["namespace"] != ENTERPRISE]
+        """Load saved or seed formulas. A saved formula that no longer passes its re-check is suspended, not fatal."""
+        if not isinstance(items, list):
+            raise FormulaError("formula list expected")
+        parsed = [Formula.from_dict(d) for d in items]
+        enterprise = [f for f in parsed if f.namespace == ENTERPRISE]
+        users = [f for f in parsed if f.namespace != ENTERPRISE]
         for f in enterprise + users:
             status, note, version = f.status, f.review_note, f.version
-            self.save(f)
+            if status != "active" and f.namespace != ENTERPRISE:
+                validate_expression(f.expression)  # suspended or pending: restored as is, never run unchecked
+                self._formulas[f.qualified] = f
+                continue
+            try:
+                self.save(f)
+            except FormulaError as exc:
+                if f.namespace == ENTERPRISE:
+                    raise
+                log.error(
+                    "saved formula failed its re-check; suspended", extra={"formula": f.qualified, "reason": str(exc)}
+                )
+                f.status, f.review_note = "suspended", f"failed re-check on load: {exc}"
+                self._formulas[f.qualified] = f
+                continue
             if status != "active":
                 f.status, f.review_note = status, note
             f.version = version

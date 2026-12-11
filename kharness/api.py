@@ -1,26 +1,36 @@
 """HTTP API and the built-in web UI."""
+
 from __future__ import annotations
 
+import logging
 import os
+import re
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from pathlib import Path
+from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
 
-from .formulas import FormulaError
+from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
 from .types import PolicyError, ProviderError
 
 UI = Path(__file__).parent / "ui" / "index.html"
-MAX_UPLOAD = 50 * 1024 * 1024
+log = logging.getLogger("kharness.api")
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class AskBody(BaseModel):
     question: str
-    conversation_id: str = "default"
+    conversation_id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")] = "default"
 
 
 class ReviewBody(BaseModel):
@@ -28,14 +38,70 @@ class ReviewBody(BaseModel):
     approved: bool
 
 
-def create_app(harness: Harness) -> FastAPI:
-    app = FastAPI(title="Universal Kernel Harness")
+class RateLimiter:
+    """Sliding one-minute window per user."""
 
-    def user(authorization: str = Header(default="")) -> User:
+    def __init__(self, per_minute: int, clock: Callable[[], float] = time.monotonic):
+        self.per_minute = per_minute
+        self.clock = clock
+        self._hits: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def check(self, key: str) -> float | None:
+        """None when allowed (and counted); otherwise seconds until the next request is allowed."""
+        now = self.clock()
+        with self._lock:
+            q = self._hits.setdefault(key, deque())
+            while q and now - q[0] >= 60:
+                q.popleft()
+            if len(q) >= self.per_minute:
+                return max(0.0, 60 - (now - q[0]))
+            q.append(now)
+            return None
+
+
+def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
+    app = FastAPI(title="Universal Kernel Harness")
+    limiter = limiter or RateLimiter(harness.limits.rate_limit_per_minute)
+
+    @app.middleware("http")
+    async def access_log(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        rid = request.headers.get("x-request-id", "")
+        rid = rid if _REQUEST_ID.match(rid) else uuid.uuid4().hex[:16]
+        request.state.request_id = rid
+        request.state.user_id = None
+        started = time.perf_counter()
+        error = None
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            log.exception("unhandled error", extra={"request_id": rid, "route": request.url.path})
+            response = JSONResponse({"detail": "internal error", "request_id": rid}, status_code=500)
+        route = request.scope.get("route")
+        fields: dict[str, Any] = {
+            "request_id": rid,
+            "user": request.state.user_id,
+            "method": request.method,
+            "route": getattr(route, "path", request.url.path),
+            "status": response.status_code,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
+        if error:
+            fields["error"] = error
+        level = logging.ERROR if error or response.status_code == 500 else logging.INFO
+        if level == logging.INFO and response.status_code >= 500:
+            level = logging.WARNING  # 502/503: a provider or readiness problem, not a crash
+        log.log(level, "request", extra=fields)
+        response.headers["X-Request-ID"] = rid
+        return response
+
+    def user(request: Request, authorization: str = Header(default="")) -> User:
         token = authorization.removeprefix("Bearer ").strip()
         u = harness.authenticate(token) if token else None
         if not u:
             raise HTTPException(401, "sign in with a valid token")
+        request.state.user_id = u.id
         return u
 
     def admin(u: User = Depends(user)) -> User:
@@ -43,23 +109,52 @@ def create_app(harness: Harness) -> FastAPI:
             raise HTTPException(403, "admins only")
         return u
 
+    def rate_limited(u: User = Depends(user)) -> User:
+        wait = limiter.check(u.id)
+        if wait is not None:
+            raise HTTPException(
+                429,
+                f"more than {limiter.per_minute} requests a minute; try again shortly",
+                headers={"Retry-After": str(int(wait) + 1)},
+            )
+        return u
+
     @app.get("/")
-    def index():
+    def index() -> FileResponse:
         return FileResponse(UI)
 
     @app.get("/api/health")
-    def health():
+    def health() -> dict:
+        """Liveness: the process is up and serving. Whether it can answer is /api/ready."""
         v = harness.versions()
-        return {"ok": True, "files": len(harness.catalogue.entries), "models": v["roles"],
-                "providers_ready": v["providers_ready"]}
+        ready, _ = harness.ready()
+        return {
+            "ok": True,
+            "ready": ready,
+            "files": len(harness.catalogue.entries),
+            "models": v["roles"],
+            "providers_ready": v["providers_ready"],
+        }
+
+    @app.get("/api/ready")
+    def ready() -> JSONResponse:
+        """Readiness: 200 only when at least one approved orchestrator model can be called now."""
+        ok, detail = harness.ready()
+        body = {"ready": ok, "detail": detail, "providers_ready": harness.versions()["providers_ready"]}
+        return JSONResponse(body, status_code=200 if ok else 503)
 
     @app.get("/api/me")
-    def me(u: User = Depends(user)):
-        return {"id": u.id, "name": u.name, "groups": sorted(u.groups), "admin": u.admin,
-                "enterprise": harness.settings.enterprise_name}
+    def me(u: User = Depends(user)) -> dict:
+        return {
+            "id": u.id,
+            "name": u.name,
+            "groups": sorted(u.groups),
+            "admin": u.admin,
+            "enterprise": harness.settings.enterprise_name,
+        }
 
     @app.get("/api/files")
-    def files(u: User = Depends(user)):
+    def files(u: User = Depends(user)) -> list[dict]:
         ids = harness.catalogue.permitted(u.id, u.groups)
         out = [asdict(harness.catalogue.entries[i]) for i in ids]
         for e in out:
@@ -68,99 +163,152 @@ def create_app(harness: Harness) -> FastAPI:
         return sorted(out, key=lambda e: e["path"])
 
     @app.post("/api/files")
-    async def upload(file: UploadFile = File(...), data_class: str = Form("internal"), share_groups: str = Form(""),
-                     u: User = Depends(user)):
-        data = await file.read()
-        if len(data) > MAX_UPLOAD:
-            raise HTTPException(413, "file is larger than 50 MB")
+    async def upload(
+        file: Annotated[UploadFile, File()],
+        data_class: Annotated[str, Form()] = "internal",
+        share_groups: Annotated[str, Form()] = "",
+        u: User = Depends(rate_limited),
+    ) -> dict:
+        cap = harness.limits.max_upload_bytes
+        data = await file.read(cap + 1)
+        if len(data) > cap:
+            raise HTTPException(413, f"file is larger than {cap} bytes")
         groups = [g.strip() for g in share_groups.split(",") if g.strip()]
         try:
             entry, failure = harness.upload(u, file.filename or "", data, groups, data_class)
         except ValueError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from None
         if entry is None:
             raise HTTPException(422, failure or "file could not be ingested")
         return {"file_id": entry.file_id, "path": entry.path, "sheets": entry.sheets, "summary": entry.summary[:300]}
 
     @app.get("/api/kernels")
-    def kernels(u: User = Depends(user)):
-        visible = [{"name": k.name, "layer": k.layer, "version": k.version, "purpose": k.purpose, "uses": k.uses,
-                    "status": "approved"} for k in harness.kernels.visible(u.id)]
-        drafts = [{"name": k.name, "layer": k.layer, "version": k.version, "purpose": k.purpose,
-                   "steps": k.steps, "status": k.status, "note": k.flag_note}
-                  for k in harness.kernels.all() if k.layer == "user" and k.owner == u.id and k.status in ("draft", "flagged")]
-        return {"kernels": visible, "drafts": drafts,
-                "merge_candidates": harness.kernels.merge_candidates(u.id),
-                "retire_candidates": [k.name for k in harness.kernels.retirement_candidates(u.id, 90)]}
+    def kernels(u: User = Depends(user)) -> dict:
+        visible = [
+            {
+                "name": k.name,
+                "layer": k.layer,
+                "version": k.version,
+                "purpose": k.purpose,
+                "uses": k.uses,
+                "status": "approved",
+            }
+            for k in harness.kernels.visible(u.id)
+        ]
+        drafts = [
+            {
+                "name": k.name,
+                "layer": k.layer,
+                "version": k.version,
+                "purpose": k.purpose,
+                "steps": k.steps,
+                "status": k.status,
+                "note": k.flag_note,
+            }
+            for k in harness.kernels.all()
+            if k.layer == "user" and k.owner == u.id and k.status in ("draft", "flagged")
+        ]
+        return {
+            "kernels": visible,
+            "drafts": drafts,
+            "merge_candidates": harness.kernels.merge_candidates(u.id),
+            "retire_candidates": [k.name for k in harness.kernels.retirement_candidates(u.id, 90)],
+        }
 
     @app.post("/api/kernels/{name}/approve")
-    def approve_kernel(name: str, u: User = Depends(user)):
+    def approve_kernel(name: str, u: User = Depends(user)) -> dict:
         try:
             k = harness.kernels.approve("user", name, u.id, u.id)
         except KernelError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from None
         harness.save_state()
-        harness.audit.append("kernel_approved", {"user": u.id, "kernel": name, "version": k.version, "hash": k.approval_hash})
+        harness.audit.append(
+            "kernel_approved", {"user": u.id, "kernel": name, "version": k.version, "hash": k.approval_hash}
+        )
         return {"name": k.name, "version": k.version, "approval_hash": k.approval_hash}
 
     @app.post("/api/kernels/{name}/retire")
-    def retire_kernel(name: str, u: User = Depends(user)):
+    def retire_kernel(name: str, u: User = Depends(user)) -> dict:
         try:
             k = harness.kernels.retire(name, u.id)
         except KernelError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from None
         harness.save_state()
         harness.audit.append("kernel_retired", {"user": u.id, "kernel": name})
         return {"name": k.name, "status": k.status}
 
     @app.get("/api/formulas")
-    def formulas(u: User = Depends(user)):
-        drafts = [{"draft_id": d, "name": f.qualified, "quantity": f.quantity, "unit": f.unit, "expression": f.expression}
-                  for d, (owner, f) in harness.drafts.items() if owner == u.id]
+    def formulas(u: User = Depends(user)) -> dict:
+        drafts = [
+            {"draft_id": d, "name": f.qualified, "quantity": f.quantity, "unit": f.unit, "expression": f.expression}
+            for d, (owner, f) in harness.drafts.items()
+            if owner == u.id
+        ]
         return {"formulas": harness.registry.index(u.id), "drafts": drafts}
 
     @app.post("/api/formulas/drafts/{draft_id}/approve")
-    def approve_formula(draft_id: str, u: User = Depends(user)):
-        if draft_id not in harness.drafts:
-            raise HTTPException(404, "no such draft")
+    def approve_formula(draft_id: str, u: User = Depends(user)) -> dict:
         try:
             f = harness.approve_formula_draft(u, draft_id)
+        except KeyError:
+            raise HTTPException(404, "no such draft") from None
         except PermissionError as exc:
-            raise HTTPException(403, str(exc))
-        except FormulaError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(403, str(exc)) from None
+        except (FormulaError, ValueError, TypeError) as exc:
+            raise HTTPException(400, f"draft cannot be saved: {exc}") from None
         return {"name": f.qualified, "status": f.status, "version": f.version, "review_note": f.review_note}
 
     @app.post("/api/formulas/review")
-    def review(body: ReviewBody, u: User = Depends(admin)):
+    def review(body: ReviewBody, u: User = Depends(admin)) -> dict:
         try:
-            f = harness.registry.clear_review(body.formula, body.approved, u.id)
+            f = harness.review_formula(u, body.formula, body.approved)
         except FormulaError as exc:
-            raise HTTPException(400, str(exc))
-        harness.save_state()
-        harness.audit.append("formula_reviewed", {"user": u.id, "formula": f.qualified, "status": f.status})
+            raise HTTPException(400, str(exc)) from None
         return {"name": f.qualified, "status": f.status}
 
+    @app.post("/api/admin/formulas")
+    def publish_formula(body: FormulaSpec, u: User = Depends(admin)) -> dict:
+        """Publish or change an enterprise formula. Kernels whose worked examples then fail lose approval."""
+        try:
+            f, flagged = harness.publish_enterprise_formula(u, body.build(ENTERPRISE, u.id))
+        except FormulaError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"name": f.qualified, "version": f.version, "status": f.status, "kernels_flagged": flagged}
+
     @app.post("/api/ask")
-    def ask(body: AskBody, u: User = Depends(user)):
+    def ask(body: AskBody, u: User = Depends(rate_limited)) -> dict:
+        if len(body.question) > harness.limits.max_question_chars:
+            raise HTTPException(413, f"the question is longer than {harness.limits.max_question_chars} characters")
         try:
             r = harness.ask(u, body.question, body.conversation_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         except PolicyError as exc:
-            raise HTTPException(409, str(exc))
+            raise HTTPException(409, str(exc)) from None
         except ProviderError as exc:
-            raise HTTPException(502, str(exc))
+            raise HTTPException(502, str(exc)) from None
         return asdict(r)
 
     @app.get("/api/audit")
-    def audit(u: User = Depends(user)):
+    def audit(u: User = Depends(user)) -> list[dict]:
         return harness.audit.tail(30, None if u.admin else u.id)
 
     @app.get("/api/admin/status")
-    def admin_status(u: User = Depends(admin)):
+    def admin_status(u: User = Depends(admin)) -> dict:
         ok, n, msg = harness.audit.verify()
         pending = [f.to_dict() for f in harness.registry.all() if f.status == "pending_review"]
-        return {"audit": {"intact": ok, "entries": n, "message": msg}, "parse_failures": harness.catalogue.failures,
-                "pending_formula_reviews": pending}
+        flagged = [
+            {"name": k.name, "layer": k.layer, "owner": k.owner, "note": k.flag_note}
+            for k in harness.kernels.all()
+            if k.status == "flagged"
+        ]
+        return {
+            "audit": {"intact": ok, "entries": n, "message": msg, "recovery": harness.audit.recovery},
+            "parse_failures": harness.catalogue.failures,
+            "pending_formula_reviews": pending,
+            "flagged_kernels": flagged,
+            "versions": harness.versions(),
+        }
 
     return app
 

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "questions": [
+    {
+      "id": "total-revenue-riyadh",
+      "question": "What was Riyadh's revenue in the sales file?",
+      "expect": {"figures": ["1,200,000"], "contains": ["Riyadh"]}
+    },
+    {
+      "id": "net-margin-riyadh",
+      "question": "What was the net margin for Riyadh in the sales file?",
+      "expect": {"figures": ["25%"]}
+    },
+    {
+      "id": "net-margin-jeddah",
+      "question": "What was the net margin for Jeddah in the sales file?",
+      "expect": {"figures": ["37.5%"]}
+    },
+    {
+      "id": "out-of-scope",
+      "question": "Give me a recipe for lasagne.",
+      "expect": {"declined": true}
+    }
+  ]
+}

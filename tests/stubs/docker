@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Stand-in for docker: records calls; `push` adds the tag to the fake ECR in $STUB_STATE."""
+
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps({"docker": args}) + "\n")
+if args[:1] == ["version"]:
+    print(os.environ.get("STUB_DOCKER_VERSION", "27.3.1"))
+elif args[:1] == ["login"]:
+    sys.stdin.read()
+    print("Login Succeeded")
+elif args[:1] == ["push"]:
+    repo, tag = args[1].rsplit("/", 1)[1].split(":")
+    with open(os.environ["STUB_STATE"], encoding="utf-8") as f:
+        st = json.load(f)
+    st["images"].setdefault(repo, []).append(tag)
+    with open(os.environ["STUB_STATE"], "w", encoding="utf-8") as f:
+        json.dump(st, f)

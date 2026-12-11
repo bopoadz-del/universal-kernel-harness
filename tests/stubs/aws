@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Stand-in for the aws CLI used by tests/test_deploy_script.py.
+
+Keeps a fake account in the JSON file $STUB_STATE and appends every call (argv, plus the mode and
+content of any --cli-input-json file) to $STUB_LOG, one JSON object per line.
+"""
+
+import json
+import os
+import stat
+import sys
+
+STATE = os.environ["STUB_STATE"]
+LOG = os.environ["STUB_LOG"]
+args = sys.argv[1:]
+
+
+def load():
+    with open(STATE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save(state):
+    with open(STATE, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def fail(msg, code=254):
+    print(f"An error occurred: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+entry = {"argv": args}
+if "--cli-input-json" in args:
+    path = opt("--cli-input-json").removeprefix("file://")
+    entry["input_mode"] = oct(stat.S_IMODE(os.stat(path).st_mode))
+    with open(path, encoding="utf-8") as f:
+        entry["input"] = json.load(f)
+with open(LOG, "a", encoding="utf-8") as f:
+    f.write(json.dumps(entry) + "\n")
+
+if args == ["--version"]:
+    print(os.environ.get("STUB_AWS_VERSION", "aws-cli/2.15.30 Python/3.11.8 Linux/6.0 exe/x86_64"))
+    sys.exit(0)
+
+st = load()
+svc_name, op = args[0], args[1]
+out = None
+region = os.environ.get("AWS_REGION", "eu-central-1")
+
+if svc_name == "sts" and op == "get-caller-identity":
+    out = {"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/ci"}
+elif svc_name == "ecr":
+    if op == "describe-repositories":
+        if opt("--repository-names") not in st["repos"]:
+            fail("RepositoryNotFoundException")
+        out = {"repositories": [{"repositoryName": opt("--repository-names")}]}
+    elif op == "create-repository":
+        st["repos"].append(opt("--repository-name"))
+        out = {"repository": {"repositoryName": opt("--repository-name")}}
+    elif op == "describe-images":
+        repo = opt("--repository-name")
+        if repo not in st["repos"]:
+            fail("RepositoryNotFoundException")
+        out = {"imageDetails": [{"imageTags": [t]} for t in st["images"].get(repo, [])]}
+    elif op == "get-login-password":
+        print("stub-password")
+        sys.exit(0)
+elif svc_name == "iam":
+    role = opt("--role-name")
+    if op == "get-role":
+        if role not in st["roles"]:
+            fail("NoSuchEntity")
+        out = {"Role": {"RoleName": role, "Arn": f"arn:aws:iam::123456789012:role/{role}"}}
+    elif op == "create-role":
+        doc = opt("--assume-role-policy-document").removeprefix("file://")
+        with open(doc, encoding="utf-8") as f:
+            json.load(f)
+        st["roles"].append(role)
+        out = {"Role": {"RoleName": role}}
+    elif op in ("attach-role-policy", "put-role-policy"):
+        if role not in st["roles"]:
+            fail("NoSuchEntity")
+        out = {}
+elif svc_name == "ssm":
+    if op == "put-parameter":
+        if "--cli-input-json" in args:
+            p = entry["input"]
+            st["params"][p["Name"]] = {"Type": p["Type"], "Value": p["Value"]}
+        else:
+            st["params"][opt("--name")] = {"Type": opt("--type"), "Value": opt("--value")}
+        out = {"Version": 1}
+    elif op == "get-parameter":
+        name = opt("--name")
+        if name not in st["params"]:
+            fail("ParameterNotFound")
+        out = {"Parameter": {"Name": name, "Value": st["params"][name]["Value"]}}
+elif svc_name == "apprunner":
+    svc = st.get("service")
+    if op == "list-services":
+        out = {"ServiceSummaryList": [{"ServiceName": svc["ServiceName"], "ServiceArn": svc["ServiceArn"]}] if svc else []}
+    elif op == "describe-service":
+        if not svc or opt("--service-arn") != svc["ServiceArn"]:
+            fail("ResourceNotFoundException")
+        if svc["Status"] == "OPERATION_IN_PROGRESS":
+            svc["busy"] -= 1
+            if svc["busy"] <= 0:
+                svc["Status"] = st.get("final_status", "RUNNING")
+        out = {"Service": {k: v for k, v in svc.items() if k != "busy"}}
+    elif op in ("create-service", "update-service"):
+        body = entry["input"]
+        if op == "update-service":
+            if not svc or body["ServiceArn"] != svc["ServiceArn"]:
+                fail("ResourceNotFoundException")
+            if svc["Status"] != "RUNNING":
+                fail("InvalidStateException")
+        else:
+            if svc:
+                fail("ServiceAlreadyExists")
+            svc = {
+                "ServiceName": body["ServiceName"],
+                "ServiceArn": f"arn:aws:apprunner:{region}:123456789012:service/{body['ServiceName']}/abc",
+                "ServiceUrl": "abc.awsapprunner.com",
+            }
+        svc.update(
+            SourceConfiguration=body["SourceConfiguration"],
+            InstanceConfiguration=body["InstanceConfiguration"],
+            HealthCheckConfiguration=body["HealthCheckConfiguration"],
+            Status="OPERATION_IN_PROGRESS",
+            busy=2,
+        )
+        st["service"] = svc
+        out = {"Service": {"ServiceArn": svc["ServiceArn"]}}
+    elif op == "delete-service":
+        st["service"] = None
+        out = {}
+
+if out is None:
+    fail(f"stub does not handle {svc_name} {op}", 2)
+save(st)
+print(json.dumps(out))

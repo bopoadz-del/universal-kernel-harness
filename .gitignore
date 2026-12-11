@@ -1,5 +1,13 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+build/
+dist/
 state/
 *.egg-info/
+*.corrupt-*
+*.torn-*
+Dockerfile.local

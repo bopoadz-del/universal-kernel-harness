@@ -1,23 +1,32 @@
-"""OpenAI chat-completions format: OpenAI, Azure OpenAI, vLLM, Ollama, llama.cpp, Together, Mistral and any compatible endpoint."""
+"""OpenAI chat-completions format.
+
+OpenAI, vLLM, Ollama, llama.cpp, Together, Mistral and any compatible endpoint that takes a bearer token.
+"""
+
 from __future__ import annotations
 
 import json
 
 from ..types import Message, ModelResponse, ProviderError, ToolCall, ToolSpec, Usage
-from .base import ModelAdapter
+from .base import ModelAdapter, as_arguments, token_count
 
 
 class OpenAICompatAdapter(ModelAdapter):
-    def _build_request(self, model, messages, tools, max_tokens):
+    def _build_request(
+        self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int
+    ) -> tuple[str, dict, dict]:
         url = self.config.base_url.rstrip("/") + "/chat/completions"
         headers = {"Content-Type": "application/json"}
         key = self.config.api_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        body = {"model": model, "messages": [self._message(m) for m in messages], "max_tokens": max_tokens}
+        body: dict = {"model": model, "messages": [self._message(m) for m in messages], "max_tokens": max_tokens}
         if tools:
             body["tools"] = [
-                {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
+                {
+                    "type": "function",
+                    "function": {"name": t.name, "description": t.description, "parameters": t.parameters},
+                }
                 for t in tools
             ]
             body["tool_choice"] = "auto"
@@ -35,21 +44,40 @@ class OpenAICompatAdapter(ModelAdapter):
             ]
         return out
 
-    def _parse_response(self, model, data):
+    def _parse_response(self, model: str, data: dict) -> ModelResponse:
         try:
             choice = data["choices"][0]
             msg = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise ProviderError("server", f"unexpected response shape: {str(data)[:200]}") from exc
-        calls = []
+            raise ProviderError("bad_response", f"unexpected response shape: {str(data)[:200]}") from exc
+        if not isinstance(msg, dict):
+            raise ProviderError("bad_response", f"message is not an object: {str(msg)[:200]}")
+        calls: list[ToolCall] = []
         for c in msg.get("tool_calls") or []:
             raw = c["function"].get("arguments") or "{}"
             try:
                 args = json.loads(raw) if isinstance(raw, str) else raw
             except json.JSONDecodeError:
                 args = {"_unparsed": raw}
-            calls.append(ToolCall(id=c.get("id") or f"call_{len(calls)}", name=c["function"]["name"], arguments=args))
+            calls.append(
+                ToolCall(
+                    id=str(c.get("id") or f"call_{len(calls)}"),
+                    name=str(c["function"]["name"]),
+                    arguments=as_arguments(args),
+                )
+            )
         u = data.get("usage") or {}
-        usage = Usage(input_tokens=u.get("prompt_tokens", 0), output_tokens=u.get("completion_tokens", 0))
-        return ModelResponse(text=msg.get("content") or "", tool_calls=calls, usage=usage, model=model,
-                             provider=self.config.name, stop_reason=choice.get("finish_reason") or "")
+        usage = Usage(
+            input_tokens=token_count(u.get("prompt_tokens")), output_tokens=token_count(u.get("completion_tokens"))
+        )
+        content = msg.get("content") or ""
+        if not isinstance(content, str):
+            raise ProviderError("bad_response", "message content is not text")
+        return ModelResponse(
+            text=content,
+            tool_calls=calls,
+            usage=usage,
+            model=model,
+            provider=self.config.name,
+            stop_reason=choice.get("finish_reason") or "",
+        )

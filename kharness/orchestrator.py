@@ -1,17 +1,26 @@
-"""The model loop: one model call per round with every permitted tool offered; code runs the tools; exit checks gate the answer."""
+"""The model loop.
+
+One model call per round with every permitted tool offered; code runs the tools; exit checks gate the answer.
+"""
+
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from .exitchecks import CheckedAnswer, check_answer
-from .formulas import Formula, FormulaError, FormulaInput, FormulaTest
-from .kernels import Kernel, KernelError, KernelExample
+from .formulas import FormulaError, formula_from_draft
+from .kernels import KernelError, kernel_from_draft
 from .sandbox import Sandbox, SandboxError
-from .types import Message, ModelResponse, PolicyError, ProviderError, ToolCall, ToolSpec, Usage
+from .types import Message, ModelResponse, PolicyError, ToolCall, ToolSpec, Usage
+
+if TYPE_CHECKING:
+    from .harness import Harness
 
 STANDING_RULES = """You answer work questions for {enterprise} using ONLY the company's files and registered formulas.
 Rules that never change:
@@ -25,8 +34,33 @@ Rules that never change:
 6. Use spawn_workers only for wide reads across many files or sheets; most questions need none.
 Scope of work: {scope}"""
 
-FINAL_NUDGE = ("You have reached the round limit. Write your final answer now with what you have, "
-               "tagging every figure, and state plainly what is missing.")
+SCOPE_PROMPT = (
+    "Decide if a question is within the scope of work below. Adjacent work tasks "
+    "(drafting an email about an analysis, explaining a figure) are in scope. Reply with JSON only: "
+    '{{"in_scope": true|false, "reason": "one short line"}}\nScope: {scope}'
+)
+SCOPE_RETRY = 'Reply with the JSON object only, for example {"in_scope": true, "reason": "finance question"}.'
+SCOPE_UNREADABLE = (
+    "This question was not answered: the scope check gave no readable verdict twice, "
+    "so it could not be confirmed that the question is within the work this assistant covers. "
+    "Please try again or rephrase the question."
+)
+
+
+def standing_rules_text(enterprise: str, scope: str) -> str:
+    return STANDING_RULES.format(enterprise=enterprise, scope=scope)
+
+
+def rules_version(enterprise: str, scope: str) -> str:
+    """Version of the rules every turn runs under: a hash of the exact standing-rules, worker and scope prompt text."""
+    text = "\n---\n".join([standing_rules_text(enterprise, scope), WORKER_BRIEF, SCOPE_PROMPT.format(scope=scope)])
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+FINAL_NUDGE = (
+    "You have reached the round limit. Write your final answer now with what you have, "
+    "tagging every figure, and state plainly what is missing."
+)
 
 
 @dataclass
@@ -57,32 +91,100 @@ def _schema(props: dict, required: list[str]) -> dict:
 
 
 TOOL_SPECS = {
-    "catalogue_query": ToolSpec("catalogue_query", "Find files by content, columns, dates or owner. Returns file ids and summaries.",
-                                _schema({"text": {"type": "string"}, "limit": {"type": "integer"}}, ["text"])),
+    "catalogue_query": ToolSpec(
+        "catalogue_query",
+        "Find files by content, columns, dates or owner. Returns file ids and summaries.",
+        _schema({"text": {"type": "string"}, "limit": {"type": "integer"}}, ["text"]),
+    ),
     "list_files": ToolSpec("list_files", "List every file this user may read.", _schema({}, [])),
-    "grep": ToolSpec("grep", "Search file contents with a regular expression. Every hit carries its pointer.",
-                     _schema({"pattern": {"type": "string"}, "file_ids": {"type": "array", "items": {"type": "string"}}}, ["pattern"])),
-    "read_rows": ToolSpec("read_rows", "Read table rows from a file, optionally filtered by exact column values. Every value carries its pointer.",
-                          _schema({"file_id": {"type": "string"}, "sheet": {"type": "string"},
-                                   "where": {"type": "object"}, "columns": {"type": "array", "items": {"type": "string"}},
-                                   "limit": {"type": "integer"}, "offset": {"type": "integer"}}, ["file_id"])),
-    "read_span": ToolSpec("read_span", "Read text paragraphs from a document, with pointers.",
-                          _schema({"file_id": {"type": "string"}, "start": {"type": "integer"}, "count": {"type": "integer"}}, ["file_id"])),
-    "call_formula": ToolSpec("call_formula", "Execute a registered formula. inputs = {name: {value, unit}}. Returns the result and a call id to cite.",
-                             _schema({"name": {"type": "string"}, "inputs": {"type": "object"}}, ["name", "inputs"])),
-    "load_kernel": ToolSpec("load_kernel", "Load a kernel's full text by name.", _schema({"name": {"type": "string"}}, ["name"])),
-    "propose_kernel": ToolSpec("propose_kernel", "Draft a user kernel from the steps actually taken, for the user to approve. Needs a worked example that re-runs a formula.",
-                               _schema({"name": {"type": "string"}, "purpose": {"type": "string"}, "when_to_use": {"type": "string"},
-                                        "steps": {"type": "array", "items": {"type": "string"}},
-                                        "examples": {"type": "array", "items": {"type": "object"}}},
-                                       ["name", "purpose", "when_to_use", "steps", "examples"])),
-    "propose_formula": ToolSpec("propose_formula", "Draft a user formula for the user to approve: name, quantity, unit, inputs [{name, unit, min, max}], expression, tests [{inputs, expected}].",
-                                _schema({"name": {"type": "string"}, "quantity": {"type": "string"}, "unit": {"type": "string"},
-                                         "inputs": {"type": "array", "items": {"type": "object"}}, "expression": {"type": "string"},
-                                         "tests": {"type": "array", "items": {"type": "object"}}},
-                                        ["name", "quantity", "unit", "inputs", "expression", "tests"])),
-    "spawn_workers": ToolSpec("spawn_workers", "Run narrow read jobs in parallel. Each task: {task, file_ids}. Workers return values with pointers.",
-                              _schema({"tasks": {"type": "array", "items": {"type": "object"}}}, ["tasks"])),
+    "grep": ToolSpec(
+        "grep",
+        "Search file contents with a regular expression. Every hit carries its pointer.",
+        _schema(
+            {"pattern": {"type": "string"}, "file_ids": {"type": "array", "items": {"type": "string"}}}, ["pattern"]
+        ),
+    ),
+    "read_rows": ToolSpec(
+        "read_rows",
+        "Read table rows from a file, optionally filtered by exact column values. Every value carries its pointer.",
+        _schema(
+            {
+                "file_id": {"type": "string"},
+                "sheet": {"type": "string"},
+                "where": {"type": "object"},
+                "columns": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
+            },
+            ["file_id"],
+        ),
+    ),
+    "read_span": ToolSpec(
+        "read_span",
+        "Read text paragraphs from a document, with pointers.",
+        _schema(
+            {"file_id": {"type": "string"}, "start": {"type": "integer"}, "count": {"type": "integer"}}, ["file_id"]
+        ),
+    ),
+    "call_formula": ToolSpec(
+        "call_formula",
+        "Execute a registered formula. inputs = {name: {value, unit}}. Returns the result and a call id to cite.",
+        _schema({"name": {"type": "string"}, "inputs": {"type": "object"}}, ["name", "inputs"]),
+    ),
+    "load_kernel": ToolSpec(
+        "load_kernel", "Load a kernel's full text by name.", _schema({"name": {"type": "string"}}, ["name"])
+    ),
+    "propose_kernel": ToolSpec(
+        "propose_kernel",
+        "Draft a user kernel from the steps actually taken, for the user to approve. "
+        "Needs a worked example that re-runs a formula.",
+        _schema(
+            {
+                "name": {"type": "string"},
+                "purpose": {"type": "string"},
+                "when_to_use": {"type": "string"},
+                "steps": {"type": "array", "items": {"type": "string"}},
+                "examples": {"type": "array", "items": {"type": "object"}},
+            },
+            ["name", "purpose", "when_to_use", "steps", "examples"],
+        ),
+    ),
+    "propose_formula": ToolSpec(
+        "propose_formula",
+        "Draft a user formula for the user to approve: name, quantity, unit, inputs [{name, unit, min, max}], "
+        "expression, tests [{inputs, expected}].",
+        _schema(
+            {
+                "name": {"type": "string"},
+                "quantity": {"type": "string"},
+                "unit": {"type": "string"},
+                "inputs": {"type": "array", "items": {"type": "object"}},
+                "expression": {"type": "string"},
+                "tests": {"type": "array", "items": {"type": "object"}},
+            },
+            ["name", "quantity", "unit", "inputs", "expression", "tests"],
+        ),
+    ),
+    "spawn_workers": ToolSpec(
+        "spawn_workers",
+        "Run narrow read jobs in parallel. Each task: {task, file_ids}. Workers return values with pointers.",
+        _schema(
+            {
+                "tasks": {
+                    "type": "array",
+                    "items": _schema(
+                        {
+                            "task": {"type": "string"},
+                            "file_ids": {"type": "array", "items": {"type": "string"}},
+                            "kernel_steps": {"type": "string"},
+                        },
+                        ["task"],
+                    ),
+                }
+            },
+            ["tasks"],
+        ),
+    ),
 }
 ORCHESTRATOR_TOOLS = list(TOOL_SPECS)
 WORKER_TOOLS = ["catalogue_query", "list_files", "grep", "read_rows", "read_span"]
@@ -95,8 +197,43 @@ Files to use: {files}
 {kernel}"""
 
 
+_JSON_TYPES: dict[str, Any] = {
+    "object": dict,
+    "array": list,
+    "string": str,
+    "integer": int,
+    "number": (int, float),
+    "boolean": bool,
+}
+
+
+def validate_arguments(schema: dict, args: object, where: str = "arguments") -> list[str]:
+    """Check tool-call arguments against the tool's JSON schema (types, required, no unknown properties)."""
+    errors: list[str] = []
+    expected = schema.get("type")
+    if expected:
+        py = _JSON_TYPES[expected]
+        is_bool = isinstance(args, bool)
+        if not isinstance(args, py) or (is_bool and expected in ("integer", "number")):
+            return [f"{where} must be a JSON {expected}, got {type(args).__name__}"]
+    if expected == "object" and isinstance(args, dict) and "properties" in schema:
+        props = schema["properties"]
+        for name in schema.get("required", []):
+            if name not in args:
+                errors.append(f"{where}.{name} is required")
+        for name, value in args.items():
+            if name not in props:
+                errors.append(f"{where}.{name} is not a known argument")
+            else:
+                errors += validate_arguments(props[name], value, f"{where}.{name}")
+    if expected == "array" and isinstance(args, list) and "items" in schema:
+        for i, item in enumerate(args):
+            errors += validate_arguments(schema["items"], item, f"{where}[{i}]")
+    return errors
+
+
 class Session:
-    def __init__(self, harness, user_id: str, groups: set[str]):
+    def __init__(self, harness: Harness, user_id: str, groups: set[str]):
         self.h = harness
         self.user_id = user_id
         self.groups = groups
@@ -106,6 +243,12 @@ class Session:
         self.trace: list[dict] = []
         self.usage = Usage()
         self.models: list[str] = []
+        self.clock = time.monotonic
+        self.started = self.clock()
+
+    def over_budget(self) -> bool:
+        b = self.h.budgets
+        return self.usage.total_tokens > b.max_tokens or self.clock() - self.started > b.max_seconds
 
     # ---------- model calls ----------
     def _classes(self) -> set[str]:
@@ -120,72 +263,108 @@ class Session:
     # ---------- tools ----------
     def run_tool(self, call: ToolCall, allowed: list[str]) -> str:
         started = time.monotonic()
+        result: Any
         try:
-            if call.name not in allowed:
+            if call.name not in allowed or call.name not in TOOL_SPECS:
                 raise PolicyError(f"tool {call.name} is not available here")
+            problems = validate_arguments(TOOL_SPECS[call.name].parameters, call.arguments)
+            if problems:
+                raise ValueError("invalid arguments: " + "; ".join(problems))
             result = getattr(self, f"_t_{call.name}")(**call.arguments)
             ok = True
         except (SandboxError, FormulaError, KernelError, PolicyError, TypeError, ValueError) as exc:
             result, ok = {"error": str(exc)}, False
         out = json.dumps(result, default=str)
-        self.trace.append({"tool": call.name, "arguments": call.arguments, "ok": ok,
-                           "result": out[:2000], "seconds": round(time.monotonic() - started, 4)})
+        self.trace.append(
+            {
+                "tool": call.name,
+                "arguments": call.arguments,
+                "ok": ok,
+                "result": out[:2000],
+                "seconds": round(time.monotonic() - started, 4),
+            }
+        )
         return out
 
-    def _t_catalogue_query(self, text: str, limit: int = 8):
+    def _t_catalogue_query(self, text: str, limit: int = 8) -> Any:
         return self.sandbox.catalogue_query(text, limit)
 
-    def _t_list_files(self):
+    def _t_list_files(self) -> Any:
         return self.sandbox.list_files()
 
-    def _t_grep(self, pattern: str, file_ids: list[str] | None = None):
+    def _t_grep(self, pattern: str, file_ids: list[str] | None = None) -> Any:
         return self.sandbox.grep(pattern, file_ids)
 
-    def _t_read_rows(self, file_id: str, sheet: str | None = None, where: dict | None = None,
-                     columns: list[str] | None = None, limit: int = 50, offset: int = 0):
+    def _t_read_rows(
+        self,
+        file_id: str,
+        sheet: str | None = None,
+        where: dict | None = None,
+        columns: list[str] | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Any:
         return self.sandbox.read_rows(file_id, sheet, where, columns, limit, offset)
 
-    def _t_read_span(self, file_id: str, start: int = 1, count: int = 5):
+    def _t_read_span(self, file_id: str, start: int = 1, count: int = 5) -> Any:
         return self.sandbox.read_span(file_id, start, count)
 
-    def _t_call_formula(self, name: str, inputs: dict):
+    def _t_call_formula(self, name: str, inputs: dict) -> Any:
         name = self._prefer_enterprise(name)
         rec = self.h.registry.call(name, inputs, self.user_id)
         self.call_ids.add(rec.id)
-        return {"call_id": rec.id, "formula": rec.formula, "version": rec.version, "output": rec.output, "unit": rec.unit}
+        return {
+            "call_id": rec.id,
+            "formula": rec.formula,
+            "version": rec.version,
+            "output": rec.output,
+            "unit": rec.unit,
+        }
 
     def _prefer_enterprise(self, name: str) -> str:
-        """Enterprise wins at answer time: a user formula whose input signature matches an enterprise formula yields to it."""
+        """Enterprise wins at answer time.
+
+        A user formula whose input signature and quantity match an active enterprise formula yields to it.
+        """
         f = self.h.registry.get(name)
         if f.namespace == "enterprise":
             return name
         sig = tuple(sorted((i.name, i.unit) for i in f.inputs))
         for e in self.h.registry.enterprise():
-            if e.status == "active" and tuple(sorted((i.name, i.unit) for i in e.inputs)) == sig and e.quantity == f.quantity:
+            if (
+                e.status == "active"
+                and tuple(sorted((i.name, i.unit) for i in e.inputs)) == sig
+                and e.quantity == f.quantity
+            ):
                 return e.qualified
         return name
 
-    def _t_load_kernel(self, name: str):
+    def _t_load_kernel(self, name: str) -> Any:
         k = self.h.kernels.load(name, self.user_id)
         self.loaded_kernels.append({"name": k.name, "layer": k.layer, "version": k.version})
-        return {"name": k.name, "layer": k.layer, "version": k.version, "purpose": k.purpose,
-                "when_to_use": k.when_to_use, "steps": k.steps, "examples": [asdict(e) for e in k.examples]}
+        return {
+            "name": k.name,
+            "layer": k.layer,
+            "version": k.version,
+            "purpose": k.purpose,
+            "when_to_use": k.when_to_use,
+            "steps": k.steps,
+            "examples": [asdict(e) for e in k.examples],
+        }
 
-    def _t_propose_kernel(self, name, purpose, when_to_use, steps, examples):
-        k = Kernel(name=name, purpose=purpose, when_to_use=when_to_use, steps=list(steps),
-                   examples=[KernelExample(**e) for e in examples], layer="user", author=self.user_id, owner=self.user_id)
+    def _t_propose_kernel(self, **draft: Any) -> dict:
+        k = kernel_from_draft(draft, "user", self.user_id, self.user_id)
+        name = k.name
         k = self.h.kernels.propose(k)
         self.h.audit.append("kernel_proposed", {"user": self.user_id, "kernel": name, "version": k.version})
         return {"status": "draft saved; waiting for the user's approval", "name": name, "version": k.version}
 
-    def _t_propose_formula(self, name, quantity, unit, inputs, expression, tests):
-        f = Formula(name=name, namespace=f"user.{self.user_id}", quantity=quantity, unit=unit,
-                    inputs=[FormulaInput(**i) for i in inputs], expression=expression,
-                    tests=[FormulaTest(**t) for t in tests], author=self.user_id)
+    def _t_propose_formula(self, **draft: Any) -> dict:
+        f = formula_from_draft(draft, f"user.{self.user_id}", self.user_id)
         draft_id = self.h.stage_formula(self.user_id, f)
         return {"status": "draft staged; waiting for the user's approval", "draft_id": draft_id}
 
-    def _t_spawn_workers(self, tasks: list[dict]):
+    def _t_spawn_workers(self, tasks: list[dict]) -> dict:
         tasks = tasks[: self.h.budgets.max_workers]
         with ThreadPoolExecutor(max_workers=max(1, len(tasks))) as pool:
             results = list(pool.map(self._worker, tasks))
@@ -194,10 +373,18 @@ class Session:
     def _worker(self, task: dict) -> dict:
         files = [f for f in task.get("file_ids", []) if f in self.sandbox.permitted]
         kernel_slice = task.get("kernel_steps") or ""
-        messages = [Message("system", WORKER_BRIEF.format(task=task.get("task", ""), files=files,
-                                                          kernel=f"Steps: {kernel_slice}" if kernel_slice else "")),
-                    Message("user", "Begin.")]
+        messages = [
+            Message(
+                "system",
+                WORKER_BRIEF.format(
+                    task=task.get("task", ""), files=files, kernel=f"Steps: {kernel_slice}" if kernel_slice else ""
+                ),
+            ),
+            Message("user", "Begin."),
+        ]
         for _ in range(self.h.budgets.worker_rounds):
+            if self.over_budget():
+                return {"values": [], "missing": ["the turn's token or time budget ran out"], "rejected": []}
             resp = self._complete("worker", messages, WORKER_TOOLS)
             messages.append(Message("assistant", resp.text, resp.tool_calls))
             if not resp.tool_calls:
@@ -225,28 +412,33 @@ class Session:
     def system_prompt(self) -> str:
         cfg = self.h.settings
         index = {"kernels": self.h.kernels.index(self.user_id), "formulas": self.h.registry.index(self.user_id)}
-        return STANDING_RULES.format(enterprise=cfg.enterprise_name, scope=cfg.scope) + \
-            "\n\nKernels and formulas available to this user:\n" + json.dumps(index)
+        return (
+            standing_rules_text(cfg.enterprise_name, cfg.scope)
+            + "\n\nKernels and formulas available to this user:\n"
+            + json.dumps(index)
+        )
 
-    def scope_check(self, question: str) -> tuple[bool, str]:
-        msgs = [Message("system", "Decide if a question is within the scope of work below. Adjacent work tasks "
-                                  "(drafting an email about an analysis, explaining a figure) are in scope. Reply with JSON only: "
-                                  '{"in_scope": true|false, "reason": "one short line"}\nScope: ' + self.h.settings.scope),
-                Message("user", question)]
-        resp, profile = self.h.router.complete("orchestrator", msgs, [], {"internal"}, max_tokens=200)
-        self.usage.add(resp.usage)
-        self.models.append(f"scope:{profile.name}")
-        try:
-            t = resp.text
-            data = json.loads(t[t.index("{"): t.rindex("}") + 1])
-            return bool(data.get("in_scope", True)), str(data.get("reason", ""))
-        except ValueError:
-            return True, "scope check unreadable; allowed"
+    def scope_check(self, question: str) -> tuple[bool | None, str]:
+        """(in scope, reason). Fails closed: None when no readable verdict came back after one retry."""
+        msgs = [Message("system", SCOPE_PROMPT.format(scope=self.h.settings.scope)), Message("user", question)]
+        for attempt in range(2):
+            resp, profile = self.h.router.complete("orchestrator", msgs, [], {"internal"}, max_tokens=200)
+            self.usage.add(resp.usage)
+            self.models.append(f"scope:{profile.name}")
+            verdict = _read_verdict(resp.text)
+            if verdict is not None:
+                return verdict
+            if attempt == 0:
+                msgs = [*msgs, Message("assistant", resp.text), Message("user", SCOPE_RETRY)]
+        return None, "scope check unreadable"
 
     def ask(self, question: str, history: list[Message] | None = None) -> TurnResult:
         b = self.h.budgets
         started = time.monotonic()
+        self.started = self.clock()
         in_scope, reason = self.scope_check(question)
+        if in_scope is None:
+            return self._finish(question, CheckedAnswer(text=SCOPE_UNREADABLE), declined=True, started=started)
         if not in_scope:
             text = f"That is outside the work this assistant covers: {reason}"
             return self._finish(question, CheckedAnswer(text=text), declined=True, started=started)
@@ -255,7 +447,7 @@ class Session:
         final_text = None
         tool_rounds = 0
         for _ in range(b.max_rounds):
-            if self.usage.total_tokens > b.max_tokens or time.monotonic() - started > b.max_seconds:
+            if self.over_budget():
                 break
             resp = self._complete("orchestrator", messages, ORCHESTRATOR_TOOLS)
             messages.append(Message("assistant", resp.text, resp.tool_calls))
@@ -264,30 +456,71 @@ class Session:
                 break
             tool_rounds += 1
             for c in resp.tool_calls:
-                messages.append(Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name))
+                messages.append(
+                    Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name)
+                )
         if final_text is None:
             messages.append(Message("user", FINAL_NUDGE))
             resp = self._complete("orchestrator", messages, [])
             final_text = resp.text
-        checked = check_answer(final_text, question, self.sandbox.evidence, self.h.registry, self.call_ids,
-                               self.h.catalogue, self.user_id, self.groups)
+        checked = check_answer(
+            final_text,
+            question,
+            self.sandbox.evidence,
+            self.h.registry,
+            self.call_ids,
+            self.h.catalogue,
+            self.user_id,
+            self.groups,
+        )
         suggest = tool_rounds >= 2 and not any(k["layer"] == "user" for k in self.loaded_kernels)
         return self._finish(question, checked, declined=False, started=started, suggest=suggest)
 
-    def _finish(self, question, checked: CheckedAnswer, declined: bool, started: float, suggest: bool = False) -> TurnResult:
-        record = {
-            "user": self.user_id, "question": question, "answer": checked.text, "declined": declined,
-            "versions": self.h.versions(), "kernels_loaded": self.loaded_kernels, "tool_calls": self.trace,
+    def _finish(
+        self, question: str, checked: CheckedAnswer, declined: bool, started: float, suggest: bool = False
+    ) -> TurnResult:
+        record: dict[str, Any] = {
+            "user": self.user_id,
+            "question": question,
+            "answer": checked.text,
+            "declined": declined,
+            "versions": self.h.versions(),
+            "kernels_loaded": self.loaded_kernels,
+            "tool_calls": self.trace,
             "formula_calls": [asdict(self.h.registry.calls[c]) for c in sorted(self.call_ids)],
-            "files_read": sorted(self.sandbox.evidence.files), "sources": checked.sources, "removed": checked.removed,
+            "files_read": sorted(self.sandbox.evidence.files),
+            "sources": checked.sources,
+            "removed": checked.removed,
             "models": self.models,
-            "cost": {"tokens_in": self.usage.input_tokens, "tokens_out": self.usage.output_tokens,
-                     "usd": round(self.usage.cost, 6), "seconds": round(time.monotonic() - started, 3)},
+            "cost": {
+                "tokens_in": self.usage.input_tokens,
+                "tokens_out": self.usage.output_tokens,
+                "usd": round(self.usage.cost, 6),
+                "seconds": round(time.monotonic() - started, 3),
+            },
         }
         entry = self.h.audit.append("answer", record)
-        return TurnResult(answer=checked.text, sources=checked.sources, removed=checked.removed, declined=declined,
-                          suggest_kernel=suggest, trace=self.trace, usage=record["cost"], models=self.models,
-                          audit_hash=entry["hash"])
+        return TurnResult(
+            answer=checked.text,
+            sources=checked.sources,
+            removed=checked.removed,
+            declined=declined,
+            suggest_kernel=suggest,
+            trace=self.trace,
+            usage=record["cost"],
+            models=self.models,
+            audit_hash=entry["hash"],
+        )
+
+
+def _read_verdict(text: str) -> tuple[bool, str] | None:
+    try:
+        data = json.loads(text[text.index("{") : text.rindex("}") + 1])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("in_scope"), bool):
+        return None
+    return data["in_scope"], str(data.get("reason", ""))
 
 
 def new_draft_id() -> str:

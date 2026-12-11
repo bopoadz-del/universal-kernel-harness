@@ -23,6 +23,7 @@ def test_ingest_permissions_and_failures(deployment):
 
 def test_xlsx_and_text_pointers(tmp_path):
     import openpyxl
+
     root = tmp_path / "files"
     root.mkdir()
     wb = openpyxl.Workbook()
@@ -62,8 +63,10 @@ def test_exit_checks(deployment):
     rows = sb.read_rows(fid, where={"region": "Riyadh"})
     ptr = rows["rows"][0]["revenue_sar"]["pointer"]
     reg = FormulaRegistry()
-    ans = (f"Riyadh revenue was 1,200,000 SAR [[src:{ptr}]]. Jeddah was 800,000 SAR. "
-           f"Cost was 999 [[src:{rows['rows'][0]['cost_sar']['pointer']}]]. Made up 5 [[src:{fid}@deadbeef:Sheet1!Z9]].")
+    ans = (
+        f"Riyadh revenue was 1,200,000 SAR [[src:{ptr}]]. Jeddah was 800,000 SAR. "
+        f"Cost was 999 [[src:{rows['rows'][0]['cost_sar']['pointer']}]]. Made up 5 [[src:{fid}@deadbeef:Sheet1!Z9]]."
+    )
     out = check_answer(ans, "What was revenue in 2026-10?", sb.evidence, reg, set(), c, "sara", {"finance"})
     assert "1,200,000 SAR [1]" in out.text
     assert [r["figure"] for r in out.removed] == ["800,000", "999", "5"]
@@ -76,10 +79,23 @@ def test_exit_checks_calc_and_percent(deployment):
     c.ingest_all()
     reg = FormulaRegistry()
     from tests.conftest import FORMULAS
+
     reg.load(FORMULAS)
-    rec = reg.call("enterprise.net_margin", {"revenue": {"value": 1200000, "unit": "SAR"}, "cost": {"value": 900000, "unit": "SAR"}}, "sara")
+    rec = reg.call(
+        "enterprise.net_margin",
+        {"revenue": {"value": 1200000, "unit": "SAR"}, "cost": {"value": 900000, "unit": "SAR"}},
+        "sara",
+    )
     sb = Sandbox(c, "sara", {"finance"})
-    out = check_answer(f"Margin was 25% [[calc:{rec.id}]] and also 0.25 [[calc:{rec.id}]], not 30% [[calc:calc_fake]].",
-                       "", sb.evidence, reg, {rec.id}, c, "sara", {"finance"})
+    out = check_answer(
+        f"Margin was 25% [[calc:{rec.id}]] and also 0.25 [[calc:{rec.id}]], not 30% [[calc:calc_fake]].",
+        "",
+        sb.evidence,
+        reg,
+        {rec.id},
+        c,
+        "sara",
+        {"finance"},
+    )
     assert out.text.startswith("Margin was 25% [1] and also 0.25 [1]")
     assert out.removed == [{"figure": "30%", "reason": "source not verified"}]

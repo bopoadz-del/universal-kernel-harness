@@ -19,19 +19,33 @@ def tool_results(messages, name):
 def margin_script():
     def call_formula(msgs):
         row = tool_results(msgs, "read_rows")[-1]["rows"][0]
-        return [("call_formula", {"name": "enterprise.net_margin", "inputs": {
-            "revenue": {"value": row["revenue_sar"]["value"], "unit": "SAR"},
-            "cost": {"value": row["cost_sar"]["value"], "unit": "SAR"}}})]
+        return [
+            (
+                "call_formula",
+                {
+                    "name": "enterprise.net_margin",
+                    "inputs": {
+                        "revenue": {"value": row["revenue_sar"]["value"], "unit": "SAR"},
+                        "cost": {"value": row["cost_sar"]["value"], "unit": "SAR"},
+                    },
+                },
+            )
+        ]
 
     def answer(msgs):
         row = tool_results(msgs, "read_rows")[-1]["rows"][0]
         calc = tool_results(msgs, "call_formula")[-1]
-        return (f"Riyadh revenue in October was 1,200,000 SAR [[src:{row['revenue_sar']['pointer']}]] against cost of "
-                f"900,000 SAR [[src:{row['cost_sar']['pointer']}]], so net margin was 25% [[calc:{calc['call_id']}]].")
+        return (
+            f"Riyadh revenue in October was 1,200,000 SAR [[src:{row['revenue_sar']['pointer']}]] against cost of "
+            f"900,000 SAR [[src:{row['cost_sar']['pointer']}]], so net margin was 25% [[calc:{calc['call_id']}]]."
+        )
 
-    return [SCOPE_OK,
-            [("load_kernel", {"name": "regional_margin"}), ("read_rows", {"file_id": FID, "where": {"region": "Riyadh"}})],
-            call_formula, answer]
+    return [
+        SCOPE_OK,
+        [("load_kernel", {"name": "regional_margin"}), ("read_rows", {"file_id": FID, "where": {"region": "Riyadh"}})],
+        call_formula,
+        answer,
+    ]
 
 
 def test_full_turn_with_kernel_formula_sources_and_audit(deployment):
@@ -58,8 +72,7 @@ def test_out_of_scope_declined(deployment):
 
 
 def test_permission_leak_attempt_and_invented_figure(deployment):
-    script = [SCOPE_OK, [("read_rows", {"file_id": HR})],
-              f"Employee A earns 50000 [[src:{HR}@abc:Sheet1!B2]]."]
+    script = [SCOPE_OK, [("read_rows", {"file_id": HR})], f"Employee A earns 50000 [[src:{HR}@abc:Sheet1!B2]]."]
     h, _, _ = make_harness(deployment, script)
     r = h.ask(h.settings.users["sara"], "What does employee A earn?", "c1")
     assert json.loads(r.trace[0]["result"]) == {"error": f"no such file {HR!r}"}
@@ -84,8 +97,20 @@ def test_round_ceiling_forces_answer(deployment):
 def test_workers_return_verified_values_only(deployment):
     def worker_answer(msgs):
         row = tool_results(msgs, "read_rows")[-1]["rows"][0]
-        return json.dumps({"values": [{"label": "revenue", "value": row["revenue_sar"]["value"], "pointer": row["revenue_sar"]["pointer"]},
-                                      {"label": "fake", "value": 7, "pointer": "f_x@1:Sheet1!A1"}], "missing": []})
+        return json.dumps(
+            {
+                "values": [
+                    {
+                        "label": "revenue",
+                        "value": row["revenue_sar"]["value"],
+                        "pointer": row["revenue_sar"]["pointer"],
+                    },
+                    {"label": "fake", "value": 7, "pointer": "f_x@1:Sheet1!A1"},
+                ],
+                "missing": [],
+            }
+        )
+
     orch = [SCOPE_OK, [("spawn_workers", {"tasks": [{"task": "revenue for Jeddah", "file_ids": [FID]}]})], "Done."]
     workers = [[("read_rows", {"file_id": FID, "where": {"region": "Jeddah"}})], worker_answer]
     h, _, w = make_harness(deployment, orch, workers)
@@ -96,14 +121,39 @@ def test_workers_return_verified_values_only(deployment):
 
 
 def test_user_kernel_and_formula_proposals_need_approval(deployment):
-    script = [SCOPE_OK, [
-        ("propose_kernel", {"name": "riyadh_margin", "purpose": "Riyadh monthly margin", "when_to_use": "monthly review",
-                            "steps": ["read Riyadh row", "call enterprise.net_margin"],
-                            "examples": [{"formula": "enterprise.net_margin", "inputs": {"revenue": 1200000, "cost": 900000}, "expected": 0.25}]}),
-        ("propose_formula", {"name": "cost_ratio", "quantity": "cost_ratio", "unit": "ratio",
-                             "inputs": [{"name": "spend", "unit": "SAR"}, {"name": "budget", "unit": "SAR"}],
-                             "expression": "spend / budget", "tests": [{"inputs": {"spend": 50, "budget": 100}, "expected": 0.5}]})],
-        "Drafts saved for your approval."]
+    script = [
+        SCOPE_OK,
+        [
+            (
+                "propose_kernel",
+                {
+                    "name": "riyadh_margin",
+                    "purpose": "Riyadh monthly margin",
+                    "when_to_use": "monthly review",
+                    "steps": ["read Riyadh row", "call enterprise.net_margin"],
+                    "examples": [
+                        {
+                            "formula": "enterprise.net_margin",
+                            "inputs": {"revenue": 1200000, "cost": 900000},
+                            "expected": 0.25,
+                        }
+                    ],
+                },
+            ),
+            (
+                "propose_formula",
+                {
+                    "name": "cost_ratio",
+                    "quantity": "cost_ratio",
+                    "unit": "ratio",
+                    "inputs": [{"name": "spend", "unit": "SAR"}, {"name": "budget", "unit": "SAR"}],
+                    "expression": "spend / budget",
+                    "tests": [{"inputs": {"spend": 50, "budget": 100}, "expected": 0.5}],
+                },
+            ),
+        ],
+        "Drafts saved for your approval.",
+    ]
     h, _, _ = make_harness(deployment, script)
     sara = h.settings.users["sara"]
     h.ask(sara, "Save this as a kernel and a formula", "c1")
@@ -122,13 +172,19 @@ def test_api_upload_ask_and_ui(deployment):
     assert c.get("/").status_code == 200 and "Upload documents" in c.get("/").text
     assert c.get("/api/me").status_code == 401
     auth = {"Authorization": "Bearer sara-token"}
-    up = c.post("/api/files", headers=auth, files={"file": ("budget.csv", b"item,amount\nsteel,4500\n", "text/csv")},
-                data={"data_class": "internal", "share_groups": "finance,hr"})
+    up = c.post(
+        "/api/files",
+        headers=auth,
+        files={"file": ("budget.csv", b"item,amount\nsteel,4500\n", "text/csv")},
+        data={"data_class": "internal", "share_groups": "finance,hr"},
+    )
     assert up.status_code == 200, up.text
     files = c.get("/api/files", headers=auth).json()
     assert any(f["path"] == "uploads/sara/budget.csv" for f in files)
     # shared only with groups the uploader belongs to: omar (hr) cannot see it
-    assert not any("budget" in f["path"] for f in c.get("/api/files", headers={"Authorization": "Bearer omar-token"}).json())
+    assert not any(
+        "budget" in f["path"] for f in c.get("/api/files", headers={"Authorization": "Bearer omar-token"}).json()
+    )
     bad = c.post("/api/files", headers=auth, files={"file": ("x.exe", b"MZ", "application/octet-stream")})
     assert bad.status_code == 422
     r = c.post("/api/ask", headers=auth, json={"question": "What is in my budget?"}).json()

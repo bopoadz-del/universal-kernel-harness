@@ -1,4 +1,5 @@
 """Ingest and catalogue: parse each file once into text and tables, keep a pointer to every cell and paragraph."""
+
 from __future__ import annotations
 
 import csv
@@ -9,6 +10,9 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
+
+from .types import check_data_class
 
 SUPPORTED = {".csv", ".tsv", ".xlsx", ".xlsm", ".txt", ".md", ".pdf", ".json"}
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}")
@@ -64,38 +68,74 @@ class FileAccess:
     readers: list[str]  # user ids or group names ("group:finance"), "*" for everyone
     data_class: str = "internal"
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.owner, str) or not self.owner:
+            raise ValueError("owner must be a non-empty string")
+        if not isinstance(self.readers, list) or not all(isinstance(r, str) for r in self.readers):
+            raise ValueError("readers must be a list of strings")
+        check_data_class(self.data_class)
+
+
+def _validate_rules(rules: Any, where: str) -> dict[str, dict]:
+    if not isinstance(rules, dict):
+        raise ValueError(f"{where}: permissions must be an object of {{path or glob: {{owner, readers, data_class}}}}")
+    for pattern, rule in rules.items():
+        if not isinstance(rule, dict):
+            raise ValueError(f"{where}: rule for {pattern!r} must be an object")
+        extra = set(rule) - {"owner", "readers", "data_class"}
+        if extra:
+            raise ValueError(f"{where}: rule for {pattern!r} has unknown keys {sorted(extra)}")
+        try:
+            FileAccess(**rule)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{where}: rule for {pattern!r}: {exc}") from None
+    return rules
+
 
 class PermissionsManifest:
-    """The company's existing permissions, exported once per ingest as JSON: {relative path or glob: {owner, readers, data_class}}."""
+    """The company's existing permissions, exported once per ingest as JSON.
 
-    def __init__(self, rules: dict[str, dict]):
-        self.rules = rules
+    Shape: {relative path or glob: {owner, readers, data_class}}.
+
+    `rules` are the shipped (read-only) rules; `overlay` holds rules set at run time (uploads), which the harness
+    saves in its state dir. Overlay rules win over shipped ones for the same path.
+    """
+
+    def __init__(self, rules: dict[str, dict], overlay: dict[str, dict] | None = None):
+        self.rules = _validate_rules(rules, "permissions")
+        self.overlay = _validate_rules(overlay or {}, "permissions overlay")
 
     @staticmethod
-    def from_file(path: Path) -> "PermissionsManifest":
-        return PermissionsManifest(json.loads(Path(path).read_text()))
+    def from_file(path: Path) -> PermissionsManifest:
+        try:
+            data = json.loads(Path(path).read_text())
+        except ValueError as exc:
+            raise ValueError(f"{path}: not valid JSON: {exc}") from None
+        return PermissionsManifest(_validate_rules(data, str(path)))
 
     def access_for(self, rel_path: str) -> FileAccess | None:
+        if rel_path in self.overlay:
+            return FileAccess(**self.overlay[rel_path])
         if rel_path in self.rules:
             return FileAccess(**self.rules[rel_path])
-        best = None
+        best: tuple[str, dict] | None = None
         for pattern, rule in self.rules.items():
-            if Path(rel_path).match(pattern):
-                if best is None or len(pattern) > len(best[0]):
-                    best = (pattern, rule)
+            if Path(rel_path).match(pattern) and (best is None or len(pattern) > len(best[0])):
+                best = (pattern, rule)
         return FileAccess(**best[1]) if best else None
 
     def set(self, rel_path: str, access: FileAccess) -> None:
-        self.rules[rel_path] = asdict(access)
+        """Record a run-time rule (an upload). It goes to the overlay; shipped rules are never rewritten."""
+        self.overlay[rel_path] = asdict(access)
 
 
-def _fmt(v):
+def _fmt(v: Any) -> Any:
     if isinstance(v, (datetime, date)):
         return v.isoformat()[:10]
     return v
 
 
-def _num(v):
+def _num(v: Any) -> Any:
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         return v
     if isinstance(v, str):
@@ -124,6 +164,7 @@ def parse_file(path: Path, file_id: str, version: str) -> ParsedFile:
         pf.tables.append(_table("Sheet1", rows, base))
     elif ext in (".xlsx", ".xlsm"):
         import openpyxl
+
         wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
         for ws in wb.worksheets:
             rows = [[_fmt(c) for c in r] for r in ws.iter_rows(values_only=True)]
@@ -142,6 +183,7 @@ def parse_file(path: Path, file_id: str, version: str) -> ParsedFile:
             _paragraphs(pf, json.dumps(data, indent=1), base, "p")
     elif ext == ".pdf":
         from pypdf import PdfReader
+
         reader = PdfReader(str(path))
         for n, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
@@ -174,8 +216,10 @@ def _paragraphs(pf: ParsedFile, text: str, base: str, prefix: str) -> None:
 
 
 class Catalogue:
-    def __init__(self, root: Path, manifest: PermissionsManifest):
+    def __init__(self, root: Path, manifest: PermissionsManifest, extra_roots: dict[str, Path] | None = None):
+        """`root` holds the shipped files; each extra root is catalogued under its prefix (e.g. "uploads")."""
         self.root = Path(root)
+        self.extra_roots = {k: Path(v) for k, v in (extra_roots or {}).items()}
         self.manifest = manifest
         self.entries: dict[str, CatalogueEntry] = {}
         self.parsed: dict[str, ParsedFile] = {}
@@ -183,15 +227,26 @@ class Catalogue:
 
     @staticmethod
     def file_id_for(rel: str) -> str:
-        return "f_" + hashlib.sha1(rel.encode()).hexdigest()[:10]
+        # an identifier, not a security control; kept as sha1 so file ids stay stable across releases
+        return "f_" + hashlib.sha1(rel.encode(), usedforsecurity=False).hexdigest()[:10]
 
     def ingest_all(self) -> None:
-        for p in sorted(self.root.rglob("*")):
-            if p.is_file() and not p.name.startswith("."):
-                self.ingest(p)
+        for root in [self.root, *self.extra_roots.values()]:
+            if not root.exists():
+                continue
+            for p in sorted(root.rglob("*")):
+                if p.is_file() and not p.name.startswith("."):
+                    self.ingest(p)
+
+    def rel_path(self, path: Path) -> str:
+        path = Path(path)
+        for prefix, root in self.extra_roots.items():
+            if path.is_relative_to(root):
+                return str(Path(prefix) / path.relative_to(root))
+        return str(path.relative_to(self.root))
 
     def ingest(self, path: Path) -> CatalogueEntry | None:
-        rel = str(path.relative_to(self.root))
+        rel = self.rel_path(path)
         if path.suffix.lower() not in SUPPORTED:
             self.failures[rel] = f"unsupported file type {path.suffix or '(none)'}"
             return None
@@ -206,15 +261,23 @@ class Catalogue:
             return self.entries[fid]
         try:
             pf = parse_file(path, fid, version)
-        except Exception as exc:  # parse failures are listed, never silently skipped
+        except Exception as exc:  # noqa: BLE001 - any parser failure is listed for the admin, never silently skipped
             self.failures[rel] = f"parse failed: {exc}"
             return None
         self.failures.pop(rel, None)
         self.parsed[fid] = pf
-        entry = CatalogueEntry(file_id=fid, path=rel, kind=pf.kind, version=version, owner=access.owner,
-                               readers=list(access.readers), data_class=access.data_class,
-                               sheets=[{"sheet": t.sheet, "columns": t.columns, "rows": len(t.rows)} for t in pf.tables],
-                               date_range=_date_range(pf), summary=_summary(pf))
+        entry = CatalogueEntry(
+            file_id=fid,
+            path=rel,
+            kind=pf.kind,
+            version=version,
+            owner=access.owner,
+            readers=list(access.readers),
+            data_class=access.data_class,
+            sheets=[{"sheet": t.sheet, "columns": t.columns, "rows": len(t.rows)} for t in pf.tables],
+            date_range=_date_range(pf),
+            summary=_summary(pf),
+        )
         self.entries[fid] = entry
         return entry
 
@@ -242,8 +305,18 @@ class Catalogue:
             if score or not terms:
                 scored.append((score, e))
         scored.sort(key=lambda x: (-x[0], x[1].path))
-        return [{"file_id": e.file_id, "path": e.path, "kind": e.kind, "sheets": e.sheets,
-                 "date_range": e.date_range, "summary": e.summary[:300], "owner": e.owner} for _, e in scored[:limit]]
+        return [
+            {
+                "file_id": e.file_id,
+                "path": e.path,
+                "kind": e.kind,
+                "sheets": e.sheets,
+                "date_range": e.date_range,
+                "summary": e.summary[:300],
+                "owner": e.owner,
+            }
+            for _, e in scored[:limit]
+        ]
 
 
 def _date_range(pf: ParsedFile) -> list[str] | None:

@@ -1,0 +1,18 @@
+Proprietary software. All rights reserved.
+
+Copyright (c) 2026 the owner of the universal-kernel-harness repository
+(github.com/bopoadz-del/universal-kernel-harness).
+
+This software and its source code are confidential and proprietary. No licence is
+granted to use, copy, modify, merge, publish, distribute, sublicense or sell copies
+of the software, in whole or in part, except under a separate written agreement
+with the copyright owner.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT OWNER BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+Third-party dependencies keep their own licences (MIT, BSD, Apache-2.0, PSF-2.0,
+MPL-2.0); scripts/check_licenses.py verifies every locked dependency against that list.

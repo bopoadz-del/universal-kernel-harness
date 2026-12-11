@@ -1,4 +1,5 @@
 """The adapter contract: one standard request and response for every provider."""
+
 from __future__ import annotations
 
 import os
@@ -8,7 +9,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from ..types import Message, ModelResponse, ProviderError, ToolSpec, Usage
+from ..types import Message, ModelResponse, ProviderError, ToolSpec
 
 
 @dataclass
@@ -42,14 +43,17 @@ class ModelAdapter(ABC):
         return self.config.available()
 
     @abstractmethod
-    def _build_request(self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int) -> tuple[str, dict, dict]:
+    def _build_request(
+        self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int
+    ) -> tuple[str, dict, dict]:
         """Return (url, headers, json body)."""
 
     @abstractmethod
-    def _parse_response(self, model: str, data: dict) -> ModelResponse:
-        ...
+    def _parse_response(self, model: str, data: dict) -> ModelResponse: ...
 
-    def complete(self, model: str, messages: list[Message], tools: list[ToolSpec] | None = None, max_tokens: int = 4096) -> ModelResponse:
+    def complete(
+        self, model: str, messages: list[Message], tools: list[ToolSpec] | None = None, max_tokens: int = 4096
+    ) -> ModelResponse:
         url, headers, body = self._build_request(model, messages, tools or [], max_tokens)
         headers = {**headers, **self.config.extra_headers}
         started = time.monotonic()
@@ -64,8 +68,17 @@ class ModelAdapter(ABC):
         try:
             data = resp.json()
         except ValueError as exc:
-            raise ProviderError("server", f"non-JSON response: {resp.text[:200]}") from exc
-        result = self._parse_response(model, data)
+            raise ProviderError("bad_response", f"non-JSON response: {resp.text[:200]}") from exc
+        if not isinstance(data, dict):
+            raise ProviderError("bad_response", f"response is not a JSON object: {str(data)[:200]}")
+        try:
+            result = self._parse_response(model, data)
+        except ProviderError:
+            raise
+        except (KeyError, AttributeError, TypeError, IndexError, ValueError) as exc:
+            raise ProviderError(
+                "bad_response", f"malformed response ({type(exc).__name__}: {exc}): {str(data)[:200]}"
+            ) from exc
         result.usage.seconds = time.monotonic() - started
         return result
 
@@ -95,11 +108,21 @@ def build_adapter(config: ProviderConfig, client: httpx.Client | None = None) ->
     from .gemini import GeminiAdapter
     from .openai_compat import OpenAICompatAdapter
 
-    kinds = {"openai_compat": OpenAICompatAdapter, "anthropic": AnthropicAdapter, "gemini": GeminiAdapter}
+    kinds: dict[str, type[ModelAdapter]] = {
+        "openai_compat": OpenAICompatAdapter,
+        "anthropic": AnthropicAdapter,
+        "gemini": GeminiAdapter,
+    }
     if config.kind not in kinds:
         raise ValueError(f"unknown provider kind {config.kind!r}; expected one of {sorted(kinds)}")
     return kinds[config.kind](config, client)
 
 
-def empty_usage() -> Usage:
-    return Usage()
+def as_arguments(raw: object) -> dict:
+    """Tool-call arguments as a dict. Anything else is kept under one key so argument validation rejects it."""
+    return raw if isinstance(raw, dict) else {"_not_an_object": raw}
+
+
+def token_count(value: object) -> int:
+    """A usage count from a provider response; anything that is not a non-negative integer counts as 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0

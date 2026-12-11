@@ -1,32 +1,74 @@
+# Manual deploy, plan or rollback of the App Runner service (the automatic deploy on push to main
+# lives in ci.yml, after the tests). Missing secrets fail this workflow; they never skip it silently.
+#
+# Runner egress: github.com, objects.githubusercontent.com, pypi.org, files.pythonhosted.org,
+# registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com,
+# sts/ecr/api.ecr/iam/ssm/apprunner.<region>.amazonaws.com, <account>.dkr.ecr.<region>.amazonaws.com,
+# *.awsapprunner.com.
 name: deploy-aws
 on:
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
-concurrency: deploy-aws
+    inputs:
+      mode:
+        description: "plan (show the diff only), apply (build if needed and deploy this commit) or rollback"
+        type: choice
+        options: [plan, apply, rollback]
+        default: plan
+      image_tag:
+        description: "rollback: image tag already in ECR to go back to (empty = the previous image); apply: tag to build/deploy (empty = commit sha)"
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: deploy-aws
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
-    env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
-      KHARNESS_ADMIN_TOKEN_SHA256: ${{ secrets.KHARNESS_ADMIN_TOKEN_SHA256 }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - id: creds
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock -r requirements.lock
+          python -m pip install --no-deps --no-build-isolation .
+      - id: deploy
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
+          KHARNESS_ADMIN_TOKEN_SHA256: ${{ secrets.KHARNESS_ADMIN_TOKEN_SHA256 }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
+          MODE: ${{ inputs.mode }}
+          TAG_INPUT: ${{ inputs.image_tag }}
         run: |
-          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ] && [ -n "$KHARNESS_ADMIN_TOKEN_SHA256" ]; then echo "ok=1" >> "$GITHUB_OUTPUT"; else echo "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY or KHARNESS_ADMIN_TOKEN_SHA256 secret missing; deploy skipped."; fi
-      - if: steps.creds.outputs.ok == '1'
-        id: deploy
-        run: IMAGE_TAG=${GITHUB_SHA::12} ./scripts/deploy_aws.sh
-      - if: steps.creds.outputs.ok == '1'
-        run: echo "Deployed at ${{ steps.deploy.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"
+          missing=""
+          for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY KHARNESS_ADMIN_TOKEN_SHA256; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY" ] || missing="$missing (a provider key)"
+          if [ -n "$missing" ]; then echo "::error::missing secrets:$missing"; exit 1; fi
+          case "$MODE" in
+            rollback) ./scripts/deploy_aws.sh rollback ${TAG_INPUT:+"$TAG_INPUT"} ;;
+            apply|plan) IMAGE_TAG="${TAG_INPUT:-${GITHUB_SHA::12}}" ./scripts/deploy_aws.sh "$MODE" ;;
+            *) echo "::error::unknown mode $MODE"; exit 1 ;;
+          esac
+      - if: inputs.mode != 'plan'
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+          IMAGE: ${{ steps.deploy.outputs.image }}
+        run: echo "Deployed $IMAGE at $URL" >> "$GITHUB_STEP_SUMMARY"

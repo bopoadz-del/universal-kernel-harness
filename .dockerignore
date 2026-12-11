@@ -1,6 +1,17 @@
 .git
 .github
+.venv
 tests
+scripts
 **/__pycache__
+**/*.pyc
 **/state
+**/*.corrupt-*
+**/*.torn-*
+*.egg-info
+build
+dist
 *.zip
+.ruff_cache
+.mypy_cache
+.pytest_cache

@@ -1,14 +1,17 @@
 """Google Gemini generateContent format."""
+
 from __future__ import annotations
 
 import json
 
-from ..types import Message, ModelResponse, ProviderError, ToolCall, Usage
-from .base import ModelAdapter
+from ..types import Message, ModelResponse, ProviderError, ToolCall, ToolSpec, Usage
+from .base import ModelAdapter, as_arguments, token_count
 
 
 class GeminiAdapter(ModelAdapter):
-    def _build_request(self, model, messages, tools, max_tokens):
+    def _build_request(
+        self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int
+    ) -> tuple[str, dict, dict]:
         url = self.config.base_url.rstrip("/") + f"/v1beta/models/{model}:generateContent"
         headers = {"Content-Type": "application/json"}
         key = self.config.api_key()
@@ -19,8 +22,13 @@ class GeminiAdapter(ModelAdapter):
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
         if tools:
-            body["tools"] = [{"functionDeclarations": [
-                {"name": t.name, "description": t.description, "parameters": t.parameters} for t in tools]}]
+            body["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {"name": t.name, "description": t.description, "parameters": t.parameters} for t in tools
+                    ]
+                }
+            ]
         return url, headers, body
 
     @staticmethod
@@ -53,20 +61,35 @@ class GeminiAdapter(ModelAdapter):
             out.append({"role": "user", "parts": [{"text": m.content}]})
         return out
 
-    def _parse_response(self, model, data):
+    def _parse_response(self, model: str, data: dict) -> ModelResponse:
         try:
             cand = data["candidates"][0]
             parts = cand.get("content", {}).get("parts", [])
-        except (KeyError, IndexError, TypeError) as exc:
-            raise ProviderError("server", f"unexpected response shape: {str(data)[:200]}") from exc
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise ProviderError("bad_response", f"unexpected response shape: {str(data)[:200]}") from exc
         text, calls = [], []
         for i, p in enumerate(parts):
             if "text" in p:
-                text.append(p["text"])
+                text.append(str(p["text"]))
             elif "functionCall" in p:
                 fc = p["functionCall"]
-                calls.append(ToolCall(id=f"gemini_{i}_{fc['name']}", name=fc["name"], arguments=fc.get("args") or {}))
+                calls.append(
+                    ToolCall(
+                        id=f"gemini_{i}_{fc['name']}",
+                        name=str(fc["name"]),
+                        arguments=as_arguments(fc.get("args") or {}),
+                    )
+                )
         u = data.get("usageMetadata") or {}
-        usage = Usage(input_tokens=u.get("promptTokenCount", 0), output_tokens=u.get("candidatesTokenCount", 0))
-        return ModelResponse(text="".join(text), tool_calls=calls, usage=usage, model=model,
-                             provider=self.config.name, stop_reason=cand.get("finishReason") or "")
+        usage = Usage(
+            input_tokens=token_count(u.get("promptTokenCount")),
+            output_tokens=token_count(u.get("candidatesTokenCount")),
+        )
+        return ModelResponse(
+            text="".join(text),
+            tool_calls=calls,
+            usage=usage,
+            model=model,
+            provider=self.config.name,
+            stop_reason=cand.get("finishReason") or "",
+        )

@@ -1,4 +1,5 @@
 """Loading a deployment config: token hashes from env, provider readiness, the smoke command."""
+
 import json
 
 import pytest
@@ -6,19 +7,30 @@ import pytest
 from kharness import cli
 from kharness.adapters.base import ProviderConfig
 from kharness.harness import hash_token, load_config
+
 from .conftest import make_harness
 from .test_end_to_end import SCOPE_OK, margin_script
 
 
 def write_config(tmp_path, data_dir, user):
     cfg = {
-        "enterprise_name": "Acme", "scope": "finance work", "data_dir": str(data_dir),
-        "providers": [{"name": "cloud", "kind": "anthropic", "base_url": "https://api.anthropic.com",
-                       "api_key_env": "KH_TEST_CLOUD_KEY"},
-                      {"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
+        "enterprise_name": "Acme",
+        "scope": "finance work",
+        "data_dir": str(data_dir),
+        "providers": [
+            {
+                "name": "cloud",
+                "kind": "anthropic",
+                "base_url": "https://api.anthropic.com",
+                "api_key_env": "KH_TEST_CLOUD_KEY",
+            },
+            {"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"},
+        ],
         "allowed_providers": ["cloud", "local"],
-        "models": [{"name": "c", "provider": "cloud", "model": "m1"},
-                   {"name": "l", "provider": "local", "model": "m2"}],
+        "models": [
+            {"name": "c", "provider": "cloud", "model": "m1"},
+            {"name": "l", "provider": "local", "model": "m2"},
+        ],
         "roles": {"orchestrator": ["c", "l"], "worker": ["l"]},
         "users": [user],
     }
@@ -68,4 +80,5 @@ def test_smoke_passes_on_verified_answer_and_fails_on_invented_figure(deployment
 
 def test_ui_ships_inside_the_installed_package():
     from importlib.resources import files
+
     assert (files("kharness") / "ui" / "index.html").is_file()

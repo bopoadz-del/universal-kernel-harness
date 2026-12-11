@@ -1,10 +1,14 @@
-"""Per-user session sandbox: read-only tools over the files that user may read, every value returned with its pointer."""
+"""Per-user session sandbox: read-only tools over the files that user may read.
+
+Every value returned carries its pointer.
+"""
+
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 
-from .catalogue import Catalogue
+from .catalogue import Catalogue, ParsedFile
 
 MAX_ROWS = 200
 MAX_HITS = 100
@@ -17,6 +21,7 @@ class SandboxError(Exception):
 @dataclass
 class Evidence:
     """Every value the model was shown, keyed by pointer. Exit checks verify figures against this."""
+
     values: dict[str, object] = field(default_factory=dict)
     files: set[str] = field(default_factory=set)
 
@@ -34,7 +39,7 @@ class Sandbox:
         self.evidence = Evidence()
         self.data_classes: set[str] = set()
 
-    def _file(self, file_id: str):
+    def _file(self, file_id: str) -> ParsedFile:
         # a file the user may not read does not exist from the model's point of view
         if file_id not in self.permitted:
             raise SandboxError(f"no such file {file_id!r}")
@@ -48,8 +53,10 @@ class Sandbox:
         return hits
 
     def list_files(self) -> list[dict]:
-        return [{"file_id": fid, "path": self.catalogue.entries[fid].path, "kind": self.catalogue.entries[fid].kind}
-                for fid in sorted(self.permitted, key=lambda f: self.catalogue.entries[f].path)]
+        return [
+            {"file_id": fid, "path": self.catalogue.entries[fid].path, "kind": self.catalogue.entries[fid].kind}
+            for fid in sorted(self.permitted, key=lambda f: self.catalogue.entries[f].path)
+        ]
 
     def grep(self, pattern: str, file_ids: list[str] | None = None, ignore_case: bool = True) -> list[dict]:
         try:
@@ -57,13 +64,21 @@ class Sandbox:
         except re.error as exc:
             raise SandboxError(f"bad pattern: {exc}") from exc
         out = []
-        for fid in (file_ids or sorted(self.permitted)):
+        for fid in file_ids or sorted(self.permitted):
             pf = self._file(fid)
             for t in pf.tables:
                 for row in t.rows:
-                    for col, c in zip(t.columns, row):
+                    for col, c in zip(t.columns, row, strict=True):
                         if c.value is not None and rx.search(str(c.value)):
-                            out.append({"file_id": fid, "sheet": t.sheet, "column": col, "value": c.value, "pointer": c.pointer})
+                            out.append(
+                                {
+                                    "file_id": fid,
+                                    "sheet": t.sheet,
+                                    "column": col,
+                                    "value": c.value,
+                                    "pointer": c.pointer,
+                                }
+                            )
                             self.evidence.record(c.pointer, c.value, fid)
                             if len(out) >= MAX_HITS:
                                 return out
@@ -75,8 +90,15 @@ class Sandbox:
                         return out
         return out
 
-    def read_rows(self, file_id: str, sheet: str | None = None, where: dict | None = None,
-                  columns: list[str] | None = None, limit: int = 50, offset: int = 0) -> dict:
+    def read_rows(
+        self,
+        file_id: str,
+        sheet: str | None = None,
+        where: dict | None = None,
+        columns: list[str] | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
         pf = self._file(file_id)
         tables = [t for t in pf.tables if sheet in (None, t.sheet)]
         if not tables:
@@ -87,10 +109,12 @@ class Sandbox:
         if bad:
             raise SandboxError(f"unknown columns {bad}; available: {t.columns}")
         idx = {c: t.columns.index(c) for c in t.columns}
-        rows = []
+        rows: list[dict] = []
         matched = 0
         for row in t.rows:
-            if where and any(str(row[idx[k]].value).strip().lower() != str(v).strip().lower() for k, v in where.items()):
+            if where and any(
+                str(row[idx[k]].value).strip().lower() != str(v).strip().lower() for k, v in where.items()
+            ):
                 continue
             matched += 1
             if matched <= offset:
@@ -109,8 +133,11 @@ class Sandbox:
         pf = self._file(file_id)
         if not pf.paragraphs:
             raise SandboxError(f"{file_id} has no text paragraphs; use read_rows")
-        sel = pf.paragraphs[max(start - 1, 0): max(start - 1, 0) + min(count, 50)]
+        sel = pf.paragraphs[max(start - 1, 0) : max(start - 1, 0) + min(count, 50)]
         for p in sel:
             self.evidence.record(p.pointer, p.text, file_id)
-        return {"file_id": file_id, "total_paragraphs": len(pf.paragraphs),
-                "paragraphs": [{"text": p.text, "pointer": p.pointer, "confidence": p.confidence} for p in sel]}
+        return {
+            "file_id": file_id,
+            "total_paragraphs": len(pf.paragraphs),
+            "paragraphs": [{"text": p.text, "pointer": p.pointer, "confidence": p.confidence} for p in sel],
+        }

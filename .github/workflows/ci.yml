@@ -1,51 +1,217 @@
+# CI: lint/type gates, tests, reproducible image, live smoke (when keys exist) and deploy on main.
+#
+# Runner egress (hosts these jobs reach; allow them if the runner sits behind an egress filter):
+#   all jobs        github.com, api.github.com, codeload.github.com, objects.githubusercontent.com
+#   lint, test      pypi.org, files.pythonhosted.org (locked, hash-checked wheels only)
+#   image, deploy   registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com (base image by digest),
+#                   pypi.org, files.pythonhosted.org
+#   live-smoke      api.anthropic.com, api.openai.com, generativelanguage.googleapis.com
+#   deploy          sts/ecr/api.ecr/iam/ssm/apprunner.<region>.amazonaws.com, <account>.dkr.ecr.<region>.amazonaws.com,
+#                   *.awsapprunner.com (post-deploy readiness gate)
+#
+# Jobs that need secrets are skipped at job level (they show as "skipped", not as a green no-op) when
+# the secrets are absent. A manual run (workflow_dispatch) asks for the live smoke explicitly, so a
+# manual run without provider keys fails in the gate job instead of skipping.
 name: ci
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      require_live:
+        description: "Fail if provider key secrets are missing (live smoke must run)"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  gate:
+    name: secrets available?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      have_provider_keys: ${{ steps.check.outputs.have_provider_keys }}
+      have_aws: ${{ steps.check.outputs.have_aws }}
+    steps:
+      - id: check
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          KHARNESS_ADMIN_TOKEN_SHA256: ${{ secrets.KHARNESS_ADMIN_TOKEN_SHA256 }}
+          REQUIRE_LIVE: ${{ github.event_name == 'workflow_dispatch' && inputs.require_live }}
+        run: |
+          keys=false; aws=false
+          if [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY" ]; then keys=true; fi
+          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ] && [ -n "$KHARNESS_ADMIN_TOKEN_SHA256" ] && [ "$keys" = true ]; then aws=true; fi
+          echo "have_provider_keys=$keys" >> "$GITHUB_OUTPUT"
+          echo "have_aws=$aws" >> "$GITHUB_OUTPUT"
+          echo "provider keys: $keys; aws deploy secrets: $aws" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$REQUIRE_LIVE" = true ] && [ "$keys" != true ]; then
+            echo "::error::manual run asked for the live smoke but no provider key secret is set"
+            exit 1
+          fi
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: install (locked, hash-checked)
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock -r requirements-dev.lock
+          python -m pip install --no-deps --no-build-isolation -e .
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy
+      - name: zizmor (workflow security)
+        run: zizmor --offline .github/workflows
+      - name: shellcheck
+        run: shellcheck scripts/deploy_aws.sh
+
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install -e .[test]
-      - run: pytest -q
+      - name: install (locked, hash-checked)
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock -r requirements-dev.lock
+          python -m pip install --no-deps --no-build-isolation -e .
+      - run: python -m pip check
+      - run: python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock
+      - run: python -m pytest -q
+
   image:
-    runs-on: ubuntu-latest
-    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t kharness:ci .
-      - name: container serves health and UI
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: build twice from scratch and compare (reproducible build)
         run: |
-          H=$(python3 -c "import hashlib;print(hashlib.sha256(b'ci-token').hexdigest())")
-          docker run -d --name kh -p 8080:8080 -e KHARNESS_ADMIN_TOKEN_SHA256=$H kharness:ci
-          for i in $(seq 1 30); do curl -fs localhost:8080/api/health && break; sleep 1; done
-          curl -fs localhost:8080/api/health
-          curl -fs -H "Authorization: Bearer ci-token" localhost:8080/api/me
-          curl -fs localhost:8080/ | grep -q "<html"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          for n in 1 2; do
+            docker buildx build --no-cache --provenance=false --sbom=false \
+              --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+              --output "type=docker,name=kharness:repro$n,rewrite-timestamp=true" .
+          done
+          a="$(docker image inspect --format '{{.Id}}' kharness:repro1)"
+          b="$(docker image inspect --format '{{.Id}}' kharness:repro2)"
+          echo "build 1: $a"; echo "build 2: $b"
+          echo "image id: $a" >> "$GITHUB_STEP_SUMMARY"
+          [ "$a" = "$b" ] || { echo "::error::two clean builds of the same commit differ"; exit 1; }
+      - name: container liveness, readiness and UI
+        run: |
+          H="$(python3 -c "import hashlib;print(hashlib.sha256(b'ci-token').hexdigest())")"
+          docker run -d --name kh -p 8080:8080 -e KHARNESS_ADMIN_TOKEN_SHA256="$H" kharness:repro1
+          for _ in $(seq 1 30); do curl -fs localhost:8080/api/health >/dev/null && break; sleep 1; done
+          curl -fsS localhost:8080/api/health
+          # no provider key in this job: readiness must say 503, not 200
+          code="$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/ready)"
+          [ "$code" = 503 ] || { echo "::error::/api/ready returned $code without provider keys (expected 503)"; exit 1; }
+          curl -fsS -H "Authorization: Bearer ci-token" localhost:8080/api/me
+          curl -fsS localhost:8080/ | grep -q "<html"
+          docker logs kh 2>&1 | head -5 | python3 -c "import json,sys; [json.loads(l) for l in sys.stdin if l.strip()]"
+      - if: always()
+        run: docker rm -f kh || true
+
   live-smoke:
-    # one real question through the real model providers; runs when at least one provider key is set
-    runs-on: ubuntu-latest
-    needs: test
-    env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    # one real question and the scored question set through the real providers
+    needs: [gate, test]
+    if: needs.gate.outputs.have_provider_keys == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - id: keys
-        run: |
-          if [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY" ]; then echo "have=1" >> "$GITHUB_OUTPUT"; else echo "No provider key secret set; live smoke skipped."; fi
-      - if: steps.keys.outputs.have == '1'
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - if: steps.keys.outputs.have == '1'
+      - run: |
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock -r requirements.lock
+          python -m pip install --no-deps --no-build-isolation .
+      - name: smoke and eval
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
         run: |
-          pip install -e .
-          export KHARNESS_ADMIN_TOKEN_SHA256=$(python3 -c "import hashlib;print(hashlib.sha256(b'smoke').hexdigest())")
-          kharness smoke --config deploy/harness.json --question "What was total revenue in the sales file, and what was the net margin for the first region listed?"
+          KHARNESS_ADMIN_TOKEN_SHA256="$(python3 -c "import hashlib;print(hashlib.sha256(b'smoke').hexdigest())")"
+          export KHARNESS_ADMIN_TOKEN_SHA256
+          kharness check-config --config deploy/harness.json --require-provider
+          kharness smoke --config deploy/harness.json \
+            --question "What was total revenue in the sales file, and what was the net margin for the first region listed?"
+          kharness eval --config deploy/harness.json --questions example/questions.json --min-score 0.75 --report eval-report.json
+
+  deploy:
+    # deploys only after lint, tests and the image job pass, on a push to main, in this same run
+    needs: [gate, lint, test, image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gate.outputs.have_aws == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    concurrency:
+      group: deploy-aws
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock -r requirements.lock
+          python -m pip install --no-deps --no-build-isolation .
+      - id: deploy
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
+          KHARNESS_ADMIN_TOKEN_SHA256: ${{ secrets.KHARNESS_ADMIN_TOKEN_SHA256 }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
+        run: |
+          export IMAGE_TAG="${GITHUB_SHA::12}"
+          ./scripts/deploy_aws.sh plan
+          ./scripts/deploy_aws.sh apply
+      - env:
+          URL: ${{ steps.deploy.outputs.url }}
+          IMAGE: ${{ steps.deploy.outputs.image }}
+        run: echo "Deployed $IMAGE at $URL" >> "$GITHUB_STEP_SUMMARY"
