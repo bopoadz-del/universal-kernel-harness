@@ -32,7 +32,7 @@ def _check(c, sb, reg, answer, question=""):
 @pytest.fixture
 def pct_csv(deployment):
     (deployment / "files" / "finance" / "margins.csv").write_text(
-        "region,Margin %,Growth (%),margin_pct\nnorth,0.25,0.031,25\n"
+        "region,Margin %,Growth (%),margin_pct\nnorth,12.5,3.1,25\n"
     )
     c, reg = _catalogue(deployment)
     sb = Sandbox(c, "sara", {"finance"})
@@ -40,20 +40,41 @@ def pct_csv(deployment):
     return c, sb, reg, row
 
 
-def test_csv_header_percent_marker_reads_the_cell_as_a_fraction_shown_as_percent(pct_csv):
+def test_csv_header_percent_marker_reads_the_cell_in_percent_units(pct_csv):
     c, sb, reg, row = pct_csv
     margin = row["Margin %"]
-    assert margin["value"] == 0.25 and margin["display"] == "percent"
+    assert margin["value"] == 12.5 and "display" not in margin
     ptr = margin["pointer"]
-    assert ptr in sb.evidence.percent_format
-    assert _check(c, sb, reg, f"Margin was 25% [[src:{ptr}]].").removed == []
-    assert _check(c, sb, reg, f"Margin was 25.0 percent [[src:{ptr}]].").removed == []
-    bad = _check(c, sb, reg, f"Margin was 0.25% [[src:{ptr}]].")
-    assert bad.removed and bad.removed[0]["figure"] == "0.25%"
-    assert _check(c, sb, reg, f"Margin was 2500% [[src:{ptr}]].").removed
+    assert ptr not in sb.evidence.percent_format
+    # the figure as shown in the file verifies
+    assert _check(c, sb, reg, f"Margin was 12.5% [[src:{ptr}]].").removed == []
+    assert _check(c, sb, reg, f"Margin was 12.5 percent [[src:{ptr}]].").removed == []
+    # a figure 100x too large (the fraction reading) or 100x too small never verifies
+    big = _check(c, sb, reg, f"Margin was 1250% [[src:{ptr}]].")
+    assert big.removed and big.removed[0]["figure"] == "1250%"
+    assert _check(c, sb, reg, f"Margin was 0.125% [[src:{ptr}]].").removed
     growth = row["Growth (%)"]["pointer"]
     assert _check(c, sb, reg, f"Growth 3.1% [[src:{growth}]].").removed == []
-    assert _check(c, sb, reg, f"Growth 0.031% [[src:{growth}]].").removed
+    assert _check(c, sb, reg, f"Growth 310% [[src:{growth}]].").removed
+
+
+def test_xlsx_percent_header_without_percent_format_is_percent_units(deployment):
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["region", "Margin %", "Share %"])
+    ws.append(["north", 12.5, 0.25])
+    ws["C2"].number_format = "0%"  # a percent number format: stores the fraction, shows 25%
+    wb.save(deployment / "files" / "finance" / "hdr.xlsx")
+    c, reg = _catalogue(deployment)
+    sb = Sandbox(c, "sara", {"finance"})
+    (row,) = sb.read_rows(c.file_id_for("finance/hdr.xlsx"))["rows"]
+    units, share = row["Margin %"]["pointer"], row["Share %"]["pointer"]
+    assert _check(c, sb, reg, f"Margin 12.5% [[src:{units}]].").removed == []
+    assert _check(c, sb, reg, f"Margin 1250% [[src:{units}]].").removed
+    assert _check(c, sb, reg, f"Share 25% [[src:{share}]].").removed == []
+    assert _check(c, sb, reg, f"Share 0.25% [[src:{share}]].").removed
 
 
 def test_a_header_naming_percent_without_the_marker_keeps_percent_points(pct_csv):
@@ -100,7 +121,9 @@ def test_percent_number_formats(fmt, percent):
 
 @pytest.fixture
 def money(deployment):
-    (deployment / "files" / "finance" / "money.csv").write_text("item,amount\nlakh,500000\nbare,5\ncrore,20000000\n")
+    (deployment / "files" / "finance" / "money.csv").write_text(
+        "item,amount\nlakh,500000\nbare,5\ncrore,20000000\nbig,5000000\n"
+    )
     c, reg = _catalogue(deployment)
     sb = Sandbox(c, "sara", {"finance"})
     ptr = {r["item"]["value"]: r["amount"]["pointer"] for r in sb.read_rows(c.file_id_for("finance/money.csv"))["rows"]}
@@ -154,6 +177,26 @@ def test_identifier_is_not_a_currency_with_a_negative_figure():
     assert spaced.unverifiable and spaced.scale is None
     (real,) = find_figures("SAR 5m")
     assert real.scale == 1e6 and real.unit == "SAR"
+
+
+@pytest.mark.parametrize(
+    ("figure", "item", "code"),
+    [("2 Cr INR", "crore", "INR"), ("5 lacs INR", "lakh", "INR"), ("5m SAR", "big", "SAR")],
+)
+def test_currency_code_after_a_scaled_figure_must_be_iso_4217(money, figure, item, code):
+    """A code written after the figure makes it a currency only when it is an ISO 4217 code: the same scaled figure
+    followed by a code that is not one (QQQ, ABC, XYZ) has no currency, so its scale stays unknown and it fails."""
+    c, sb, reg, ptr = money
+    (fig,) = find_figures(figure)
+    assert fig.unit == code and fig.scale and not fig.unverifiable
+    assert _check(c, sb, reg, f"Cost {figure} [[src:{ptr[item]}]].").removed == []
+    for fake in ("QQQ", "ABC", "XYZ"):
+        assert fake not in CODES
+        bad_text = figure.replace(code, fake)
+        (bad,) = find_figures(bad_text)
+        assert bad.unit is None and bad.scale is None and bad.unverifiable, bad_text
+        out = _check(c, sb, reg, f"Cost {bad_text} [[src:{ptr[item]}]].")
+        assert out.removed and out.removed[0]["reason"].startswith("cannot be verified:"), bad_text
 
 
 def test_identifier_from_the_question_is_exempt(money):

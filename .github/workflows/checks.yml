@@ -95,6 +95,9 @@ jobs:
           echo "image id: $a" >> "$GITHUB_STEP_SUMMARY"
           [ "$a" = "$b" ] || { echo "::error::two clean builds of the same commit differ"; exit 1; }
           echo "image_id=$a" >> "$GITHUB_OUTPUT"
+          # the job's own annotation: scripts/deploy_aws.sh reads it back through the GitHub API (check-run
+          # annotations of this job) and records or deploys only the image this job verified
+          echo "::notice title=kharness-verified-image::$a"
       - name: image config (non-root user, liveness healthcheck) and Dockerfile checks
         run: python3 scripts/check_image.py --image kharness:repro1
       - name: container liveness, readiness and UI

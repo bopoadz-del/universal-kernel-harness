@@ -32,13 +32,29 @@ Subcommands:
   retained-log-group NAME   read `logs describe-log-groups` JSON on stdin; print NAME if that log group exists
   change-set-empty          read `describe-change-set` JSON on stdin; exit 0 if it failed only because nothing changes
   secret-input NAME FILE    write --cli-input-json for `ssm put-parameter` of env var NAME to FILE (0600)
+  repo-slug PYPROJECT       print the GitHub repository ("owner/name") this checkout deploys, from the committed
+                            [project.urls] Repository of PYPROJECT; exit 2 when it names no GitHub repository
+  image-job                 read a run's `actions/runs/ID/jobs` JSON on stdin; print the id of its image job (the
+                            job named "image", or "<caller> / image" when called as a reusable workflow); exit 1 if
+                            there is none, 2 when the input holds no jobs list
+  verify-run RUN JOBS ANNOTATIONS REPO RUN_ID SHA IMAGE_ID
+                            check, from GitHub API answers saved in files, that CI run RUN_ID of REPO verified the
+                            image IMAGE_ID of commit SHA: the run exists in REPO (not a fork), was started by a push
+                            or a manual dispatch, is for commit SHA, has not failed or been cancelled, its image job
+                            succeeded, and that job's own annotation (title kharness-verified-image) names exactly
+                            IMAGE_ID. Print the run's URL; exit 1 with one line per problem otherwise
+  record-field NAME         read a verified-digest record (image=... run=... commit=...) on stdin; print field NAME
+  record-run-id REPO        read a verified-digest record on stdin; print the id of the CI run its run URL names;
+                            exit 1 when the URL is not a run of REPO
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import tomllib
 from typing import Any
 
 SECRET_NAMES = ("KHARNESS_ADMIN_TOKEN_SHA256", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY")
@@ -199,6 +215,108 @@ def manifest_config(described: dict[str, Any]) -> str:
     return ""
 
 
+# The CI image job writes `::notice title=<IMAGE_ANNOTATION>::<image id>` (checks.yml): GitHub stores it as an
+# annotation of that job's check run, which only a workflow run of the repository itself can create.
+IMAGE_ANNOTATION = "kharness-verified-image"
+IMAGE_JOB = "image"
+CI_EVENTS = frozenset({"push", "workflow_dispatch"})
+FAILED_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"})
+_SLUG = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+_RUN_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/([0-9]+)$")
+_IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def repo_slug(pyproject: str) -> str:
+    """The GitHub repository the committed project metadata names ([project.urls] Repository): the only repository
+    whose CI runs may vouch for an image. Read from the checkout, never from the environment."""
+    urls = tomllib.loads(pyproject).get("project", {}).get("urls", {})
+    m = _SLUG.match(str(urls.get("Repository", "")))
+    if m is None:
+        raise Unreadable("pyproject.toml names no GitHub repository in [project.urls] Repository")
+    return m.group(1)
+
+
+def image_job(jobs_doc: Any) -> dict[str, Any] | None:
+    """The run's image job: "image", or "<caller job> / image" when checks.yml runs as a reusable workflow."""
+    found = [
+        j
+        for j in _list(jobs_doc, "jobs")
+        if isinstance(j, dict) and (j.get("name") == IMAGE_JOB or str(j.get("name", "")).endswith(f" / {IMAGE_JOB}"))
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def run_problems(
+    run: Any, jobs_doc: Any, annotations: Any, repo: str, run_id: str, sha: str, image_id: str
+) -> list[str]:
+    """Why GitHub's own answers do not show that CI run `run_id` of `repo` verified `image_id` built from `sha`."""
+    if not isinstance(run, dict):
+        return ["the GitHub API returned no workflow run"]
+    problems: list[str] = []
+    full = str((run.get("repository") or {}).get("full_name", ""))
+    head = str((run.get("head_repository") or {}).get("full_name", ""))
+    if str(run.get("id")) != run_id:
+        problems.append(f"the GitHub API answered run {run.get('id')!r}, not run {run_id}")
+    if full.lower() != repo.lower():
+        problems.append(f"run {run_id} belongs to {full or 'no repository'}, not {repo}")
+    if head.lower() != repo.lower():
+        problems.append(f"run {run_id} built code from {head or 'no repository'}, not from {repo}")
+    if run.get("event") not in CI_EVENTS:
+        problems.append(f"run {run_id} was started by {run.get('event')!r}, not by a push or a manual dispatch")
+    if not _SHA.match(sha) or run.get("head_sha") != sha:
+        problems.append(f"run {run_id} is for commit {run.get('head_sha')!r}, not {sha!r}")
+    if run.get("conclusion") in FAILED_CONCLUSIONS:
+        problems.append(f"run {run_id} concluded {run['conclusion']}")
+    elif run.get("conclusion") not in (None, "success"):
+        problems.append(f"run {run_id} has conclusion {run.get('conclusion')!r}, not success")
+    try:
+        job = image_job(jobs_doc)
+    except Unreadable as exc:
+        return [*problems, f"the jobs of run {run_id}: {exc}"]
+    if job is None:
+        return [*problems, f"run {run_id} has no single {IMAGE_JOB!r} job"]
+    if job.get("conclusion") != "success":
+        problems.append(f"the image job of run {run_id} concluded {job.get('conclusion')!r}, not success")
+    if str(job.get("run_id", run_id)) != run_id or (job.get("head_sha") not in (None, sha)):
+        problems.append(f"the image job does not belong to run {run_id} at commit {sha}")
+    if not isinstance(annotations, list):
+        return [*problems, "the GitHub API returned no annotation list for the image job"]
+    named = {
+        str(a.get("message", "")).strip()
+        for a in annotations
+        if isinstance(a, dict) and a.get("title") == IMAGE_ANNOTATION and a.get("annotation_level") == "notice"
+    }
+    if not _IMAGE_ID.match(image_id):
+        problems.append(f"{image_id!r} is not an image id (sha256:<64 hex>)")
+    elif named != {image_id}:
+        shown = ", ".join(sorted(named)) or "no image"
+        problems.append(f"the image job of run {run_id} verified {shown}, not {image_id}")
+    return problems
+
+
+def parse_record(value: str) -> dict[str, str]:
+    """The fields of a verified-digest record: "image=<id> run=<url> commit=<sha>"."""
+    out: dict[str, str] = {}
+    for part in value.split():
+        key, sep, val = part.partition("=")
+        if sep:
+            out[key] = val
+    return out
+
+
+def record_run_id(value: str, repo: str) -> str:
+    m = _RUN_URL.match(parse_record(value).get("run", ""))
+    if m is None or m.group(1).lower() != repo.lower():
+        raise Unreadable(f"the record names no CI run of {repo}")
+    return m.group(2)
+
+
+def _load(path: str) -> Any:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def write_private(path: str, doc: Any) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -276,6 +394,35 @@ def _main(argv: list[str]) -> int:
                 "Overwrite": True,
             },
         )
+    elif cmd == "repo-slug":
+        with open(args[0], encoding="utf-8") as f:
+            print(repo_slug(f.read()))
+    elif cmd == "image-job":
+        job = image_job(json.load(sys.stdin))
+        if job is None:
+            return 1
+        print(job.get("id", ""))
+    elif cmd == "verify-run":
+        run_path, jobs_path, ann_path, repo, run_id, sha, image_id = args
+        run = _load(run_path)
+        problems = run_problems(run, _load(jobs_path), _load(ann_path), repo, run_id, sha, image_id)
+        url = str(run.get("html_url", "")) if isinstance(run, dict) else ""
+        m = _RUN_URL.match(url)
+        if not problems and (m is None or m.group(1).lower() != repo.lower() or m.group(2) != run_id):
+            problems.append(f"run {run_id} has no URL of a {repo} run ({url!r})")
+        for p in problems:
+            print(f"deploy_lib: {p}", file=sys.stderr)
+        if problems:
+            return 1
+        print(url)
+    elif cmd == "record-field":
+        print(parse_record(sys.stdin.read()).get(args[0], ""))
+    elif cmd == "record-run-id":
+        try:
+            print(record_run_id(sys.stdin.read(), args[0]))
+        except Unreadable as exc:
+            print(f"deploy_lib: {exc}", file=sys.stderr)
+            return 1
     else:
         print(f"deploy_lib: unknown command {cmd!r}", file=sys.stderr)
         return 2

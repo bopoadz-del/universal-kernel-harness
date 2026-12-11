@@ -49,6 +49,79 @@ def test_every_pip_install_requires_hashes() -> None:
     assert all("--require-hashes" in a for a in installs)
 
 
+UNHASHED_SPELLINGS = [
+    "pip install x",
+    "pip --no-cache-dir install x",
+    "pip --cache-dir /tmp/c install x",
+    "pip -q --disable-pip-version-check install x",
+    "pip3 install x",
+    "pip3.12 install x",
+    "/usr/local/bin/pip install x",
+    "/usr/local/bin/pip3.12 --no-cache-dir install x",
+    "python -m pip install x",
+    "python3.12 -m pip --no-cache-dir install x",
+    "python -mpip install x",
+    "apt-get update && pip --isolated install x",
+    "echo y | pip install x",
+    'sh -c "pip --no-cache-dir install x"',
+    '["pip", "install", "x"]',
+    '["/usr/local/bin/pip3", "--no-cache-dir", "install", "x"]',
+    '["python3.12", "-m", "pip", "-q", "install", "x"]',
+    '["sh", "-c", "apt-get update && pip3 install x"]',
+    '--mount=type=cache,target=/root/.cache ["pip", "install", "x"]',
+    "--mount=type=cache,target=/root/.cache pip --no-cache-dir install x",
+]
+
+
+@pytest.mark.parametrize("run", UNHASHED_SPELLINGS)
+def test_every_spelling_of_an_unhashed_pip_install_is_caught(run: str) -> None:
+    assert ci.unhashed_pip_installs(run), run
+    hashed = run.replace("install x", "install --require-hashes -r r.lock").replace(
+        '"install", "x"]', '"install", "--require-hashes", "-r", "r.lock"]'
+    )
+    assert ci.unhashed_pip_installs(hashed) == [], hashed
+    df = f"FROM {PINNED_X}\nUSER 1\nRUN {run}\nHEALTHCHECK CMD curl http://l/api/health\n"
+    assert any("without --require-hashes" in p for p in ci.check_dockerfile(df)), run
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        "pip wheel --no-deps --wheel-dir /d .",
+        "python -m pip uninstall --yes pip setuptools wheel && rm -rf /usr/local/bin/pip*",
+        "apt-get install -y python3-pip",
+        "pip --log /tmp/l install --require-hashes -r r",
+        '["pip", "install", "--require-hashes", "-r", "r"]',
+    ],
+)
+def test_commands_that_are_not_unhashed_installs_pass(run: str) -> None:
+    assert ci.unhashed_pip_installs(run) == [], run
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "RUN pip --no-cache-dir install requests",
+        'RUN ["pip", "install", "requests"]',
+        "RUN /usr/local/bin/pip3.12 install requests",
+        "RUN python -m pip --no-cache-dir install requests",
+    ],
+)
+def test_an_extra_builder_step_with_an_unhashed_install_fails_the_check(extra: str, tmp_path: Path) -> None:
+    anchor = "COPY requirements.lock ./"
+    assert anchor in DOCKERFILE
+    patched = DOCKERFILE.replace(anchor, f"{extra}\n{anchor}", 1)
+    problems = ci.check_dockerfile(patched)
+    assert any("without --require-hashes" in p for p in problems), problems
+    bad = tmp_path / "Dockerfile"
+    bad.write_text(patched)
+    script = ROOT / "scripts" / "check_image.py"
+    r = subprocess.run(
+        [sys.executable, str(script), "--dockerfile", str(bad)], capture_output=True, text=True, check=False
+    )
+    assert r.returncode == 1 and "without --require-hashes" in r.stdout
+
+
 def test_healthcheck_targets_the_real_liveness_route(deployment: Path) -> None:
     (hc,) = [a for w, a in ci.instructions(DOCKERFILE) if w == "HEALTHCHECK"]
     assert ci.LIVENESS_PATH in hc

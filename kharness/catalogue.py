@@ -341,14 +341,8 @@ def is_percent_format(number_format: object) -> bool:
     return "%" in bare
 
 
-def header_marks_percent(header: str) -> bool:
-    """A column header with a "%" marker ("Margin %", "Growth (%)") labels values shown as a percent."""
-    return "%" in header
-
-
 def _table(sheet: str, rows: list[list], base: str, formats: list[list[bool]] | None = None) -> Table:
     header = [str(c) if c is not None else _col_letter(i) for i, c in enumerate(rows[0])]
-    pct_columns = [header_marks_percent(h) for h in header]
     out = []
     for r_i, row in enumerate(rows[1:], start=2):
         fmt_row = formats[r_i - 1] if formats is not None and r_i - 1 < len(formats) else []
@@ -356,7 +350,9 @@ def _table(sheet: str, rows: list[list], base: str, formats: list[list[bool]] | 
         for c_i in range(len(header)):
             v = _num(_fmt(row[c_i] if c_i < len(row) else None))
             numeric = isinstance(v, (int, float)) and not isinstance(v, bool)
-            shown_pct = numeric and (pct_columns[c_i] or (c_i < len(fmt_row) and fmt_row[c_i]))
+            # only an XLSX percent number format scales the stored value; a "%" in the column header labels the
+            # column's unit (percent units: 12.5 is 12.5%), read from the header by exitchecks.unit_kind
+            shown_pct = numeric and c_i < len(fmt_row) and fmt_row[c_i]
             cells.append(Cell(v, f"{base}:{sheet}!{_col_letter(c_i)}{r_i}", bool(shown_pct)))
         out.append(cells)
     return Table(sheet=sheet, columns=header, rows=out)

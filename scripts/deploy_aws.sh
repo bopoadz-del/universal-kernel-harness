@@ -6,7 +6,9 @@
 #   scripts/deploy_aws.sh validate         check tools, config, secrets and the template; touch nothing in AWS
 #   scripts/deploy_aws.sh plan             create a change set, print it (Replace/Remove marked DESTRUCTIVE),
 #                                          then delete it; change nothing. A stack that apply would delete and
-#                                          recreate is reported too, DESTRUCTIVE when it holds state
+#                                          recreate is reported too, DESTRUCTIVE when it holds state. It says
+#                                          which image apply would deploy: a tag not in ECR is pushed only by
+#                                          the CI run that verified it; outside CI, apply needs a CI-verified tag
 #   scripts/deploy_aws.sh apply            push the CI-verified image, deploy it by digest, wait, gate on /api/ready
 #   scripts/deploy_aws.sh rollback [TAG]   redeploy the previous image (recorded in SSM) or the image TAG in ECR;
 #                                          either must be a digest a CI run verified
@@ -17,22 +19,30 @@
 #
 # Image (apply): images are always deployed as repository@sha256:digest, never by a mutable tag, and only a digest
 # that a CI run verified. The record of verified digests is SSM: /$KHARNESS_STACK/deploy/verified/sha256-<hex>, one
-# String parameter per digest (value: the image id, the CI run and the commit). It is written only here, only inside
-# a GitHub Actions run (GITHUB_ACTIONS=true and GITHUB_RUN_ID set), and only for the image that run's image job
-# built twice, compared, checked and ran:
+# String parameter per digest (value: the image id, the CI run's URL and the commit). Environment variables prove
+# nothing (anyone can set GITHUB_ACTIONS and GITHUB_RUN_ID): every CI run is checked through the GitHub API
+# (api.github.com, with GITHUB_TOKEN or GH_TOKEN, read-only: actions and checks) against the repository the
+# committed pyproject.toml names ([project.urls] Repository). The run must exist in that repository (not a fork),
+# have been started by a push or a manual dispatch, be for the commit, not have failed, and its image job must have
+# succeeded and annotated (title kharness-verified-image, written by checks.yml) exactly the image id. If GitHub
+# cannot be asked or does not confirm all of it, nothing is recorded or deployed (fail closed).
 #   KHARNESS_IMAGE_ARCHIVE + KHARNESS_EXPECT_IMAGE_ID   (CI only) the `docker save` archive of the verified image and
-#                            its image id. The loaded image must have that id and pass scripts/check_image.py; it is
-#                            pushed as IMAGE_TAG, or, when IMAGE_TAG is already in ECR (tags are immutable), the image
-#                            ECR holds under it must have that same image id (its manifest's config digest). Then the
-#                            digest is recorded as verified.
+#                            its image id, with GITHUB_RUN_ID and GITHUB_SHA naming the run and commit to check. The
+#                            run is checked first; the loaded image must have that id and pass
+#                            scripts/check_image.py; it is pushed as IMAGE_TAG, or, when IMAGE_TAG is already in ECR
+#                            (tags are immutable), the image ECR holds under it must have that same image id (its
+#                            manifest's config digest). Then the digest is recorded as verified.
 #   neither                  IMAGE_TAG must already be in ECR, and its digest must be on the verified record (a CI
 #                            run verified it before). Nothing is built or pushed here.
-#   Any other digest is refused before the stack is touched. The ECR tag is IMAGE_TAG (default: 12-character git
-#   sha).
+#   Before any deploy or rollback the record is checked again: its CI run is re-verified through the GitHub API for
+#   the record's image id, and ECR's manifest for the digest must name that image id. Any other digest is refused
+#   before the stack is touched. The ECR tag is IMAGE_TAG (default: 12-character git sha).
 #
 # Environment:
 #   AWS_REGION (or AWS_DEFAULT_REGION)       required
 #   KHARNESS_ADMIN_TOKEN_SHA256              required except for rollback; 64 hex characters (`kharness token`)
+#   GITHUB_TOKEN (or GH_TOKEN)               apply and rollback: a token that can read this repository's Actions
+#                                            runs and check-run annotations (in CI: the workflow's own token)
 #   ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY   at least one, unless KHARNESS_ALLOW_NO_PROVIDER=1
 #                                            (then the load balancer and the gate check /api/health instead)
 #   KHARNESS_STACK (kernel-harness), KHARNESS_CPU (1024), KHARNESS_MEMORY (2048),
@@ -199,7 +209,65 @@ read_aws() { # OUT_FILE WHAT ARGS...: a read whose answer decides something; fai
   awsj "$@" > "$out" 2> "$out.err" || die "cannot read $what ($(tail -n 1 "$out.err")); stopping without changing anything"
 }
 verified_param() { echo "/$STACK/deploy/verified/${1/:/-}"; } # DIGEST -> its SSM record name
-is_verified() { [ -n "$(ssm_value "$(verified_param "$1")")" ]; }
+is_recorded() { [ -n "$(ssm_value "$(verified_param "$1")")" ]; } # plan only: apply re-verifies the record
+
+# ---------------------------------------------------------------- CI runs, checked through the GitHub API
+GITHUB_API="https://api.github.com"
+GH_REPO=""
+github_repo() { # GH_REPO: the repository the committed pyproject.toml names (never taken from the environment)
+  [ -z "$GH_REPO" ] || return 0
+  GH_REPO="$(python3 "$LIB" repo-slug "$ROOT/pyproject.toml")" \
+    || die "pyproject.toml names no GitHub repository ([project.urls] Repository); cannot check any CI run" 2
+  if [ -n "${GITHUB_REPOSITORY:-}" ] && [ "${GITHUB_REPOSITORY,,}" != "${GH_REPO,,}" ]; then
+    die "this run is in $GITHUB_REPOSITORY, but this checkout deploys only images verified by CI runs of $GH_REPO" 2
+  fi
+}
+gh_get() { # API_PATH OUT_FILE: a GitHub API read whose answer decides something; failing to read it stops the run
+  local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  [ -n "$token" ] || die "set GITHUB_TOKEN (or GH_TOKEN) to a token that can read $GH_REPO's Actions runs: a CI run is trusted only once the GitHub API confirms it" 2
+  # the token goes to curl in a private header file, never on the command line
+  [ -f "$TMP/gh-auth" ] || { (umask 077; printf 'Authorization: Bearer %s\n' "$token" > "$TMP/gh-auth"); }
+  curl -fsS --proto '=https' --max-time 30 -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" -H "@$TMP/gh-auth" -o "$2" "$GITHUB_API/$1" 2> "$2.err" \
+    || die "cannot read $GITHUB_API/$1 ($(tail -n 1 "$2.err")); a CI run that cannot be checked is not trusted; nothing was changed"
+}
+# verify_ci_run RUN_ID IMAGE_ID SHA: print the run's URL when GitHub confirms that run RUN_ID of GH_REPO built and
+# verified IMAGE_ID from commit SHA; otherwise stop
+verify_ci_run() {
+  local id="$1" image="$2" sha="$3" job
+  github_repo
+  [[ "$id" =~ ^[0-9]+$ ]] || die "'$id' is not a GitHub Actions run id" 2
+  gh_get "repos/$GH_REPO/actions/runs/$id" "$TMP/run-$id.json"
+  gh_get "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" "$TMP/jobs-$id.json"
+  job="$(python3 "$LIB" image-job < "$TMP/jobs-$id.json")" \
+    || die "CI run $id of $GH_REPO has no single image job; it verified no image"
+  [[ "$job" =~ ^[0-9]+$ ]] || die "CI run $id of $GH_REPO: the image job has no id"
+  gh_get "repos/$GH_REPO/check-runs/$job/annotations?per_page=100" "$TMP/annotations-$id.json"
+  python3 "$LIB" verify-run "$TMP/run-$id.json" "$TMP/jobs-$id.json" "$TMP/annotations-$id.json" \
+    "$GH_REPO" "$id" "$sha" "$image" \
+    || die "GitHub does not confirm that CI run $id of $GH_REPO verified image $image from commit $sha; refusing it"
+}
+# verified_by_ci DIGEST WHAT: the digest is on the verified record, the record's CI run is confirmed by the GitHub
+# API for the record's image id and commit, and ECR's manifest for the digest names that image id; otherwise stop
+verified_by_ci() {
+  local digest="$1" what="$2" record image run_id commit ecr_image
+  record="$(ssm_value "$(verified_param "$digest")")"
+  [ -n "$record" ] || die "refusing to $what $REPO_URI@$digest: no CI run verified that digest (no $(verified_param "$digest"))" 2
+  github_repo
+  image="$(python3 "$LIB" record-field image <<<"$record")"
+  commit="$(python3 "$LIB" record-field commit <<<"$record")"
+  run_id="$(python3 "$LIB" record-run-id "$GH_REPO" <<<"$record")" \
+    || die "refusing to $what $REPO_URI@$digest: its verified record names no CI run of $GH_REPO"
+  verify_ci_run "$run_id" "$image" "$commit" > "$TMP/run-url"
+  read_aws "$TMP/manifest-$run_id.json" "the manifest of $REPO_URI@$digest" ecr batch-get-image --repository-name "$STACK" \
+    --image-ids "imageDigest=$digest" --accepted-media-types application/vnd.docker.distribution.manifest.v2+json \
+    application/vnd.oci.image.manifest.v1+json
+  ecr_image="$(python3 "$LIB" manifest-config < "$TMP/manifest-$run_id.json")" \
+    || die "ECR returned no image manifest for $REPO_URI@$digest; cannot tell which image it is"
+  [ "$ecr_image" = "$image" ] \
+    || die "refusing to $what $REPO_URI@$digest: ECR holds image $ecr_image under it, not $image, the image CI run $run_id verified"
+  say "$digest: image $image, verified by CI run $(cat "$TMP/run-url") (confirmed by the GitHub API)"
+}
 stack_status() { describe_stack | jget Stacks.0.StackStatus; }
 digest_for_tag() { # print the digest of TAG in ECR, or nothing
   { awsj ecr describe-images --repository-name "$STACK" --image-ids "imageTag=$1" 2>/dev/null || echo '{}'; } \
@@ -393,17 +461,23 @@ if [ "$MODE" = plan ]; then
   DIGEST="$(digest_for_tag "$TAG")"
   if [ -n "$DIGEST" ]; then
     IMAGE_REF="$REPO_URI@$DIGEST"
-    if is_verified "$DIGEST"; then
-      say "image tag $TAG is already in ECR and a CI run verified it; apply deploys $IMAGE_REF"
+    if is_recorded "$DIGEST"; then
+      say "image tag $TAG is already in ECR and on the verified record; apply deploys $IMAGE_REF once the GitHub API confirms the CI run that verified it"
     else
       say "image tag $TAG is already in ECR but no CI run verified $DIGEST; apply deploys it only from the CI run whose verified image it is"
     fi
-  elif [ -n "$OLD_IMAGE" ]; then
-    IMAGE_REF="$OLD_IMAGE"
-    say "apply will push $REPO_URI:$TAG and deploy it by digest (a new task definition); the changes below are the rest"
   else
-    IMAGE_REF="$REPO_URI:$TAG"
-    say "apply will push $REPO_URI:$TAG and deploy it by digest"
+    if [ -n "${KHARNESS_IMAGE_ARCHIVE:-}" ]; then
+      say "image tag $TAG is not in ECR; apply will push this run's image archive as $REPO_URI:$TAG and deploy it by digest, only once the GitHub API confirms that CI run ${GITHUB_RUN_ID:-(none)} verified that image"
+    else
+      say "image tag $TAG is not in ECR; apply deploys only a CI-verified tag, so here it would refuse: run the deploy-aws workflow (mode apply) or CI on main, which pushes the image it verified, then apply with that IMAGE_TAG"
+    fi
+    if [ -n "$OLD_IMAGE" ]; then
+      IMAGE_REF="$OLD_IMAGE"
+      say "the changes below are those apply would make besides the image (a new task definition)"
+    else
+      IMAGE_REF="$REPO_URI:$TAG"
+    fi
   fi
   export IMAGE_REF STACK CPU MEMORY CONFIG_IN_IMAGE HEALTH_PATH CERTIFICATE_ARN DOMAIN_NAME EXISTING_FS_ID EXISTING_LOG_GROUP
   python3 "$LIB" params "$TMP/params.json"
@@ -442,8 +516,7 @@ if [ "$MODE" = rollback ]; then
   fi
   [ "$IMAGE_REF" != "$OLD_IMAGE" ] || die "the service already runs $IMAGE_REF" 2
   [[ "$IMAGE_REF" =~ @(sha256:[0-9a-f]{64})$ ]] || die "refusing to roll back to $IMAGE_REF: not a digest reference"
-  is_verified "${BASH_REMATCH[1]}" \
-    || die "refusing to roll back to $IMAGE_REF: no CI run verified that digest (no $(verified_param "${BASH_REMATCH[1]}"))" 2
+  verified_by_ci "${BASH_REMATCH[1]}" "roll back to"
   export IMAGE_REF
   describe_stack | python3 "$LIB" reuse-params "$TMP/params.json"
   HEALTH_PATH="$(describe_stack | python3 "$LIB" param HealthCheckPath)"
@@ -467,11 +540,18 @@ if [ "$MODE" = apply ]; then
   [ -z "$DIGEST" ] || [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
     || die "ECR reports $DIGEST for $REPO_URI:$TAG: not a digest reference (sha256:<64 hex>); refusing to deploy it"
   if [ -n "${KHARNESS_IMAGE_ARCHIVE:-}" ]; then
-    # the image a CI run verified: only that run may push it and record its digest as verified
-    { [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${GITHUB_RUN_ID:-}" ]; } \
-      || die "an image archive is deployed only by the CI run that verified it (GITHUB_ACTIONS, GITHUB_RUN_ID); outside CI, apply deploys an IMAGE_TAG a CI run already verified" 2
+    # the image a CI run verified: only that run may push it and record its digest as verified, and the GitHub API,
+    # not the environment, must confirm that run
+    { [ -n "${GITHUB_RUN_ID:-}" ] && [ -n "${GITHUB_SHA:-}" ]; } \
+      || die "an image archive is deployed only by the CI run that verified it (GITHUB_RUN_ID, GITHUB_SHA, confirmed through the GitHub API); outside CI, apply deploys an IMAGE_TAG a CI run already verified" 2
     [ -n "${KHARNESS_EXPECT_IMAGE_ID:-}" ] || die "KHARNESS_EXPECT_IMAGE_ID (the verified image id) is required with KHARNESS_IMAGE_ARCHIVE" 2
     [[ "$KHARNESS_EXPECT_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || die "KHARNESS_EXPECT_IMAGE_ID must be sha256:<64 hex>" 2
+    if HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
+      [ "$HEAD_SHA" = "$GITHUB_SHA" ] \
+        || die "this checkout is at $HEAD_SHA, not $GITHUB_SHA, the commit of CI run $GITHUB_RUN_ID" 2
+    fi
+    RUN_URL="$(verify_ci_run "$GITHUB_RUN_ID" "$KHARNESS_EXPECT_IMAGE_ID" "$GITHUB_SHA")"
+    say "the GitHub API confirms CI run $RUN_URL verified image $KHARNESS_EXPECT_IMAGE_ID"
     [ -f "$KHARNESS_IMAGE_ARCHIVE" ] || die "image archive $KHARNESS_IMAGE_ARCHIVE not found" 2
     LOCAL_IMAGE="$(docker load -i "$KHARNESS_IMAGE_ARCHIVE" | sed -n 's/^Loaded image\( ID\)\{0,1\}: //p' | tail -1)"
     [ -n "$LOCAL_IMAGE" ] || die "docker load printed no image name for $KHARNESS_IMAGE_ARCHIVE"
@@ -498,8 +578,7 @@ if [ "$MODE" = apply ]; then
         || die "pushed $REPO_URI:$TAG but ECR reports ${DIGEST:-no digest} for it: not a digest reference"
       say "pushed image $IMAGE_ID as $REPO_URI:$TAG ($DIGEST)"
     fi
-    RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/$GITHUB_RUN_ID"
-    put_record "$(verified_param "$DIGEST")" "image=$IMAGE_ID run=$RUN_URL commit=${GITHUB_SHA:-}"
+    put_record "$(verified_param "$DIGEST")" "image=$IMAGE_ID run=$RUN_URL commit=$GITHUB_SHA"
     say "recorded $DIGEST as verified by CI run $RUN_URL"
   else
     [ -n "$DIGEST" ] \
@@ -507,8 +586,7 @@ if [ "$MODE" = apply ]; then
     say "image tag $TAG is in ECR as $DIGEST; nothing built or pushed here"
   fi
   # the gate: only a digest on the verified record is deployed
-  is_verified "$DIGEST" \
-    || die "refusing to deploy $REPO_URI@$DIGEST: no CI run verified that digest (no $(verified_param "$DIGEST"))" 2
+  verified_by_ci "$DIGEST" "deploy"
   IMAGE_REF="$REPO_URI@$DIGEST"
   export IMAGE_REF STACK CPU MEMORY CONFIG_IN_IMAGE HEALTH_PATH CERTIFICATE_ARN DOMAIN_NAME
 

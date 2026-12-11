@@ -4,7 +4,10 @@
 1. the service must run as a non-root user: the final stage's USER, and the built image's Config.User, must be a
    numeric uid that is not 0 read as a number ("0", "00", "000", "0:0", "00:00" and "root" are all root; an empty
    or missing user is root; any other name could map to root and is refused),
-2. every `pip install` must check hashes (--require-hashes; nothing may turn hash checking off),
+2. every `pip install` must check hashes (--require-hashes; nothing may turn hash checking off), in every stage and
+   every spelling: pip found by its executable's base name (pip, pip3, pip3.12, /usr/local/bin/pip) or as
+   `python -m pip`, with any options before the `install` subcommand (`pip --no-cache-dir install`), in shell-form
+   RUN, exec-form RUN (a JSON array) and `sh -c "..."` scripts,
 3. the HEALTHCHECK must probe the real liveness route (the path of the API's liveness endpoint, /api/health),
 4. every FROM must name its image by digest (image@sha256:<64 hex>), after ARG defaults are substituted;
    a FROM that names an earlier build stage is not an image and needs none,
@@ -129,6 +132,128 @@ def from_problems(text: str) -> list[str]:
     return problems
 
 
+_PIP_EXE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$")  # pip, pip3, pip3.12 (by base name: /usr/local/bin/pip too)
+_SHELLS = re.compile(r"^(?:sh|bash|dash|ash|zsh|ksh)$")
+# pip's general options that take a value as the next word (`pip --cache-dir /x install ...`); `--opt=value` and
+# flags need no entry. An unknown option before the subcommand is skipped as a flag.
+_PIP_VALUE_OPTIONS = frozenset(
+    {
+        "--python",
+        "--log",
+        "--log-file",
+        "--proxy",
+        "--retries",
+        "--timeout",
+        "--exists-action",
+        "--trusted-host",
+        "--cert",
+        "--client-cert",
+        "--cache-dir",
+        "--use-feature",
+        "--use-deprecated",
+        "--keyring-provider",
+        "--resume-retries",
+    }
+)
+_SHELL_OPERATORS = frozenset({"&&", "||", ";", "|", "&", "(", ")", ";;", "\n"})
+
+
+def _base(word: str) -> str:
+    return word.rsplit("/", 1)[-1]
+
+
+def _shell_commands(script: str) -> list[list[str]]:
+    """The simple commands of a shell script, as word lists split at ;, &&, ||, |, & and newlines."""
+    lex = shlex.shlex(script.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        words = list(lex)
+    except ValueError:  # an unbalanced quote: fall back to plain words, still split at the operators
+        words = re.sub(r"(&&|\|\||;|\||&)", r" \1 ", script).split()
+    commands: list[list[str]] = [[]]
+    for w in words:
+        if w in _SHELL_OPERATORS or set(w) <= set("&|;()"):
+            commands.append([])
+        else:
+            commands[-1].append(w)
+    return [c for c in commands if c]
+
+
+def _pip_subcommand(args: list[str]) -> tuple[str | None, list[str]]:
+    """pip's subcommand and the words after it, skipping the general options written before it."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a.startswith("-"):
+            i += 2 if (a in _PIP_VALUE_OPTIONS and "=" not in a) else 1
+            continue
+        return a, args[i + 1 :]
+    return None, []
+
+
+def _pip_calls(argv: list[str]) -> list[tuple[str | None, list[str]]]:
+    """Every pip invocation in one command's words: (subcommand, all pip arguments)."""
+    calls: list[tuple[str | None, list[str]]] = []
+    for i, w in enumerate(argv):
+        pip_args: list[str] | None = None
+        if _PIP_EXE.match(_base(w)) and not (i > 0 and argv[i - 1] == "-m"):
+            pip_args = argv[i + 1 :]
+        elif w == "-m" and i + 1 < len(argv) and _PIP_EXE.match(argv[i + 1]):
+            pip_args = argv[i + 2 :]
+        elif re.fullmatch(r"-m(pip(?:\d+(?:\.\d+)*)?)", w):
+            pip_args = argv[i + 1 :]
+        if pip_args is not None:
+            sub, _ = _pip_subcommand(pip_args)
+            calls.append((sub, pip_args))
+    return calls
+
+
+def _command_installs(argv: list[str], depth: int = 0) -> list[tuple[str, bool]]:
+    """(command shown, hash-checked) for every `pip install` in one command, following `sh -c "script"`."""
+    out: list[tuple[str, bool]] = []
+    if depth < 5:
+        for i, w in enumerate(argv[:-1]):
+            if _SHELLS.match(_base(w)) and argv[i + 1] == "-c" and i + 2 < len(argv):
+                for cmd in _shell_commands(argv[i + 2]):
+                    out += _command_installs(cmd, depth + 1)
+                return out
+    for sub, pip_args in _pip_calls(argv):
+        if sub == "install":
+            out.append((" ".join(argv), "--require-hashes" in pip_args))
+    return out
+
+
+def unhashed_pip_installs(run_args: str) -> list[str]:
+    """Every `pip install` in a RUN instruction's arguments that does not pass --require-hashes.
+
+    Shell form is split into its commands; exec form (a JSON array, after any RUN flags such as --mount) is read as
+    the command's own words. pip is matched by the base name of the executable (pip, pip3, pip3.12, a full path) or
+    as `python -m pip`, and options written before the subcommand are skipped.
+    """
+    rest = run_args.strip()
+    while rest.startswith("--"):  # RUN flags: --mount=..., --network=..., --security=...
+        _, _, rest = rest.partition(" ")
+        rest = rest.strip()
+    commands: list[list[str]]
+    if rest.startswith("["):
+        try:
+            argv = json.loads(rest)
+        except ValueError:
+            argv = None
+        # not valid JSON (or not a list of words): Docker runs it with the shell
+        exec_form = isinstance(argv, list) and all(isinstance(a, str) for a in argv)
+        commands = [argv] if exec_form else _shell_commands(rest)
+    else:
+        commands = _shell_commands(rest)
+    found: list[str] = []
+    for cmd in commands:
+        found += [shown for shown, hashed in _command_installs(cmd) if not hashed]
+    return found
+
+
 def check_dockerfile(text: str) -> list[str]:
     problems: list[str] = from_problems(text)
     final_user: str | None = None
@@ -144,16 +269,7 @@ def check_dockerfile(text: str) -> list[str]:
         elif word in ("RUN", "ENV", "ARG") and _HASH_OFF.search(args):
             problems.append(f"{word} turns pip hash checking off: {args[:80]}")
         if word == "RUN":
-            for part in re.split(r"&&|;|\|\|", args):
-                try:
-                    tokens = shlex.split(part)
-                except ValueError:
-                    tokens = part.split()
-                for i, tok in enumerate(tokens):
-                    is_pip = tok in ("pip", "pip3") or (tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "pip")
-                    rest = tokens[i + 1 :] if tok != "-m" else tokens[i + 2 :]
-                    if is_pip and rest[:1] == ["install"] and "--require-hashes" not in rest:
-                        problems.append(f"pip install without --require-hashes: {part.strip()[:100]}")
+            problems += [f"pip install without --require-hashes: {cmd[:100]}" for cmd in unhashed_pip_installs(args)]
     if (p := _user_problem(final_user, "Dockerfile final stage")) is not None:
         problems.append(p)
     if not healthchecks:

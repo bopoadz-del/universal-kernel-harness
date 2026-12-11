@@ -1,14 +1,47 @@
 #!/usr/bin/env python3
-"""Stand-in for curl: records the arguments; fails (exit 22) when $STUB_CURL_FAIL is set."""
+"""Stand-in for curl: records the arguments; fails (exit 22) when $STUB_CURL_FAIL is set.
+
+GitHub API reads (https://api.github.com/...) are answered from st["github"] in $STUB_STATE, keyed by the path and
+query after the host ("repos/o/r/actions/runs/1"); a path that is not there answers 404 (exit 22), as does any
+GitHub read while st["github_unreachable"] is set. The answer goes to the -o file when one is given. The
+Authorization header must come from a header file (-H @file), never from the command line.
+"""
 
 import json
 import os
 import sys
 
+GITHUB_API = "https://api.github.com/"
+
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps({"curl": args}) + "\n")
-if os.environ.get("STUB_CURL_FAIL"):
-    print("curl: (22) The requested URL returned error: 503", file=sys.stderr)
-    sys.exit(22)
-print(json.dumps({"ready": True}))
+url = args[-1] if args else ""
+if url.startswith(GITHUB_API):
+    with open(os.environ["STUB_STATE"], encoding="utf-8") as f:
+        st = json.load(f)
+    headers = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-H"]
+    if any(h.lower().startswith("authorization") for h in headers):
+        print("curl stub: a token on the command line", file=sys.stderr)
+        sys.exit(2)
+    auth = [h for h in headers if h.startswith("@")]
+    with open(auth[0][1:], encoding="utf-8") if auth else open(os.devnull, encoding="utf-8") as f:
+        authorized = "Authorization: Bearer " in f.read()
+    if not authorized:
+        print("curl: (22) The requested URL returned error: 401", file=sys.stderr)
+        sys.exit(22)
+    answer = (st.get("github") or {}).get(url[len(GITHUB_API) :])
+    if answer is None or st.get("github_unreachable"):
+        print("curl: (22) The requested URL returned error: 404", file=sys.stderr)
+        sys.exit(22)
+    body = json.dumps(answer)
+else:
+    if os.environ.get("STUB_CURL_FAIL"):
+        print("curl: (22) The requested URL returned error: 503", file=sys.stderr)
+        sys.exit(22)
+    body = json.dumps({"ready": True})
+if "-o" in args:
+    with open(args[args.index("-o") + 1], "w", encoding="utf-8") as f:
+        f.write(body)
+else:
+    print(body)

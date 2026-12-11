@@ -149,7 +149,23 @@ def test_permissions_are_least_privilege(wf: str) -> None:
         perms = job.get("permissions", {})
         assert isinstance(perms, dict), (wf, jid, perms)
         assert set(perms.values()) <= {"read", "none"}, (wf, jid, perms)  # no write scope anywhere
-        assert set(perms) <= {"contents"}, (wf, jid, perms)
+        # a deploy job also reads its own run (actions) and the image job's annotation (checks) through the
+        # GitHub API, which is how deploy_aws.sh confirms the CI run; no other job reads either
+        allowed = {"contents", "actions", "checks"} if jid == "deploy" else {"contents"}
+        assert set(perms) <= allowed, (wf, jid, perms)
+
+
+def test_deploy_jobs_give_the_script_a_read_only_token_to_confirm_the_ci_run() -> None:
+    for wf in ("ci.yml", "deploy-aws.yml"):
+        job = jobs(wf)["deploy"]
+        assert job["permissions"] == {"contents": "read", "actions": "read", "checks": "read"}, wf
+        env = next(s for s in job["steps"] if s.get("id") == "deploy")["env"]
+        assert env["GITHUB_TOKEN"] == "${{ github.token }}", wf
+    # the image job annotates the image id it verified; deploy_aws.sh reads exactly that annotation back
+    run = step_with("checks.yml", "image", "image_id=")["run"]
+    assert 'echo "::notice title=kharness-verified-image::$a"' in run
+    lib = (ROOT / "scripts" / "deploy_lib.py").read_text()
+    assert 'IMAGE_ANNOTATION = "kharness-verified-image"' in lib
 
 
 @pytest.mark.parametrize("wf", sorted(WORKFLOWS))
@@ -328,7 +344,11 @@ def _dispatch(tmp_path: Path, mode: str, **env: str) -> tuple[subprocess.Complet
     work = tmp_path / f"w-{mode}-{len(list(tmp_path.iterdir()))}"
     (work / "scripts").mkdir(parents=True)
     called_log = work / "called"
-    stub(work / "scripts", "deploy_aws.sh", f'echo "$* image=${{KHARNESS_EXPECT_IMAGE_ID:-}}" >> "{called_log}"\n')
+    stub(
+        work / "scripts",
+        "deploy_aws.sh",
+        f'echo "$* image=${{KHARNESS_EXPECT_IMAGE_ID:-}} archive=${{KHARNESS_IMAGE_ARCHIVE:-}}" >> "{called_log}"\n',
+    )
     archive = work / "image.tar"
     archive.write_bytes(b"x")
     base = dict.fromkeys((*GATE_KEYS, "KHARNESS_ADMIN_TOKEN_SHA256"), "")
@@ -362,7 +382,7 @@ def test_dispatched_deploy_fails_without_secrets(tmp_path: Path, mode: str) -> N
 def test_dispatched_deploy_runs_with_secrets_and_applies_only_the_verified_image(tmp_path: Path) -> None:
     r, called_log = _dispatch(tmp_path, "plan", **ALL_SECRETS)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert called_log.read_text().startswith("plan")
+    assert called_log.read_text().strip() == "plan image= archive="
     r, called_log = _dispatch(tmp_path, "rollback", AWS_ACCESS_KEY_ID="a", AWS_SECRET_ACCESS_KEY="s")
     assert r.returncode == 0 and called_log.read_text().startswith("rollback")
     r, called_log = _dispatch(tmp_path, "apply", **ALL_SECRETS)  # no verified image id: refused
@@ -370,7 +390,22 @@ def test_dispatched_deploy_runs_with_secrets_and_applies_only_the_verified_image
     image_id = "sha256:" + "c" * 64
     r, called_log = _dispatch(tmp_path, "apply", VERIFIED_IMAGE_ID=image_id, **ALL_SECRETS)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert called_log.read_text().strip() == f"apply image={image_id}"
+    archive = called_log.parent / "image.tar"
+    # apply deploys this run's image: the archive the image job saved, with its id; never a previously verified tag
+    assert called_log.read_text().strip() == f"apply image={image_id} archive={archive}"
+
+
+def test_dispatched_apply_hands_the_script_this_runs_image_archive() -> None:
+    """Without KHARNESS_IMAGE_ARCHIVE the script would deploy whatever image a previous run verified under the tag:
+    the apply branch of deploy-aws.yml must pass this run's archive (and its verified id) to deploy_aws.sh."""
+    script = next(s for s in steps("deploy-aws.yml", "deploy") if s.get("id") == "deploy")["run"]
+    apply_branch = re.search(r"^\s*apply\)(.*?);;", script, re.S | re.M)
+    assert apply_branch is not None, script
+    body = apply_branch.group(1)
+    assert 'KHARNESS_IMAGE_ARCHIVE="$IMAGE_ARCHIVE"' in body
+    assert 'KHARNESS_EXPECT_IMAGE_ID="$VERIFIED_IMAGE_ID"' in body
+    assert "./scripts/deploy_aws.sh apply" in body
+    assert '[ -f "$IMAGE_ARCHIVE" ]' in body  # a missing archive fails the step before the script runs
 
 
 def test_deploy_steps_verify_the_image_id() -> None:
@@ -439,7 +474,15 @@ def test_image_job_saves_the_image_the_deploy_jobs_consume() -> None:
 def test_apply_deploys_only_ci_verified_digests() -> None:
     """The deploy steps hand deploy_aws.sh the verified image id; the script records and checks verified digests."""
     script = (ROOT / "scripts" / "deploy_aws.sh").read_text()
-    for needle in ("verified_param", "is_verified", "manifest-config", "GITHUB_RUN_ID", "no CI run verified"):
+    for needle in (
+        "verified_param",
+        "verified_by_ci",
+        "verify_ci_run",
+        "verify-run",
+        "manifest-config",
+        "GITHUB_RUN_ID",
+        "no CI run verified",
+    ):
         assert needle in script, needle
     assert "KHARNESS_LOCAL_IMAGE" not in script and "buildx build" not in script  # nothing unverified is built
     dispatch = next(s for s in steps("deploy-aws.yml", "deploy") if s.get("id") == "deploy")["run"]

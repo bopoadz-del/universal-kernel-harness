@@ -27,6 +27,73 @@ def digest(n: int) -> str:
     return "sha256:" + f"{n:x}" * 64
 
 
+def _load_lib() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("deploy_lib", LIB)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+deploy_lib = _load_lib()
+# the repository the committed pyproject.toml names: the only one whose CI runs may vouch for an image
+SLUG = deploy_lib.repo_slug((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+_head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+# the commit the CI run is for: deploy_aws.sh requires the checkout to be at it when the checkout is a git one
+HEAD_SHA = _head.stdout.strip() if _head.returncode == 0 else "c0ffee" * 6 + "abcd"
+GH_TOKEN = "ghs-test-token-not-real"
+CI_RUN = 4242
+
+
+def ci_run(
+    run_id: int,
+    image_id: str,
+    sha: str = HEAD_SHA,
+    *,
+    repo: str = SLUG,
+    head_repo: str | None = None,
+    event: str = "push",
+    conclusion: str | None = None,
+    job_conclusion: str = "success",
+    job_name: str = "checks / image",
+    annotated: str | None = None,
+) -> dict[str, Any]:
+    """The GitHub API answers for one CI run (curl stub, st["github"]): the run, its jobs, the image job's annotations."""
+    job_id = run_id * 10
+    run = {
+        "id": run_id,
+        "html_url": f"https://github.com/{repo}/actions/runs/{run_id}",
+        "repository": {"full_name": repo},
+        "head_repository": {"full_name": head_repo or repo},
+        "event": event,
+        "head_sha": sha,
+        "status": "in_progress" if conclusion is None else "completed",
+        "conclusion": conclusion,
+    }
+    jobs = {
+        "total_count": 2,
+        "jobs": [
+            {"id": job_id - 1, "run_id": run_id, "name": "checks / test", "conclusion": "success", "head_sha": sha},
+            {"id": job_id, "run_id": run_id, "name": job_name, "conclusion": job_conclusion, "head_sha": sha},
+        ],
+    }
+    notes = [
+        {"title": "kharness-verified-image", "message": annotated or image_id, "annotation_level": "notice"},
+        {"title": "other", "message": "sha256:" + "f" * 64, "annotation_level": "notice"},
+    ]
+    return {
+        f"repos/{SLUG}/actions/runs/{run_id}": run,
+        f"repos/{SLUG}/actions/runs/{run_id}/jobs?per_page=100": jobs,
+        f"repos/{SLUG}/check-runs/{job_id}/annotations?per_page=100": notes,
+    }
+
+
+def record_of(image_id: str, run_id: int, sha: str = HEAD_SHA) -> str:
+    return f"image={image_id} run=https://github.com/{SLUG}/actions/runs/{run_id} commit={sha}"
+
+
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
 
@@ -55,8 +122,16 @@ class Env:
                 "params": {},
                 "stack": None,
                 "archive": {"name": "kharness:repro1", "id": ARCHIVE_ID},
+                # the CI run the default environment names: GitHub confirms it verified the archive's image
+                "github": ci_run(CI_RUN, ARCHIVE_ID),
             }
         )
+
+    def add_runs(self, *runs: dict[str, Any]) -> None:
+        st = self.get_state()
+        for r in runs:
+            st.setdefault("github", {}).update(r)
+        self.set_state(st)
 
     def set_state(self, st: dict[str, Any]) -> None:
         self.state.write_text(json.dumps(st))
@@ -87,7 +162,11 @@ class Env:
         ]
 
     def curls(self) -> list[list[str]]:
-        return [c["curl"] for c in self.calls() if "curl" in c]
+        """curl calls other than GitHub API reads (the readiness gate)."""
+        return [c["curl"] for c in self.calls() if "curl" in c and not c["curl"][-1].startswith("https://api.github")]
+
+    def github_reads(self) -> list[str]:
+        return [c["curl"][-1] for c in self.calls() if "curl" in c and c["curl"][-1].startswith("https://api.github")]
 
     def run(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         base = {
@@ -101,12 +180,14 @@ class Env:
             "IMAGE_TAG": "abc123",
             "KHARNESS_IMAGE_ARCHIVE": str(self.archive),
             "KHARNESS_EXPECT_IMAGE_ID": ARCHIVE_ID,
-            # the CI run that verified the archive (deploy_aws.sh records verified digests only inside one)
+            # the CI run that verified the archive: deploy_aws.sh trusts it only once the GitHub API (curl stub)
+            # confirms it
             "GITHUB_ACTIONS": "true",
-            "GITHUB_RUN_ID": "4242",
+            "GITHUB_RUN_ID": str(CI_RUN),
             "GITHUB_SERVER_URL": "https://github.com",
-            "GITHUB_REPOSITORY": "owner/universal-kernel-harness",
-            "GITHUB_SHA": "abc123def4567890",
+            "GITHUB_REPOSITORY": SLUG,
+            "GITHUB_SHA": HEAD_SHA,
+            "GITHUB_TOKEN": GH_TOKEN,
             "KHARNESS_POLL_SECONDS": "0",
             "KHARNESS_STATE_DIR": str(self.tmp / "kstate"),
         }
@@ -153,15 +234,19 @@ def deployed(
     }
     base.update(params)
     ok = tags if verified is None else {t: tags[t] for t in verified}
+    image_ids = {
+        d: ARCHIVE_ID if t == "abc123" else "sha256:" + f"{n + 1:x}" * 64 for n, (t, d) in enumerate(tags.items())
+    }
+    # each verified digest was verified by its own CI run (5000 + n), which GitHub confirms
+    runs = {d: 5000 + n for n, d in enumerate(ok.values())}
     env.update_state(
         repos=["kernel-harness"],
         images={"kernel-harness": tags},
-        image_ids={
-            d: ARCHIVE_ID if t == "abc123" else "sha256:" + f"{n + 1:x}" * 64 for n, (t, d) in enumerate(tags.items())
-        },
-        params={verified_record(d): {"Type": "String", "Value": "image=x run=y commit=z"} for d in ok.values()},
+        image_ids=image_ids,
+        params={verified_record(d): {"Type": "String", "Value": record_of(image_ids[d], runs[d])} for d in ok.values()},
         stack={"StackStatus": "UPDATE_COMPLETE", "Parameters": base},
     )
+    env.add_runs(*(ci_run(runs[d], image_ids[d], conclusion="success") for d in ok.values()))
 
 
 # ---------------------------------------------------------------- apply
@@ -201,6 +286,13 @@ def test_create_from_nothing_deploys_the_archive_by_digest(env: Env) -> None:
 
 
 def test_apply_refuses_an_archive_that_is_not_the_verified_image(env: Env) -> None:
+    # the CI run verified another image than the one claimed: GitHub's answer refuses it before anything is loaded
+    r = env.run("apply", KHARNESS_EXPECT_IMAGE_ID="sha256:" + "b" * 64)
+    assert r.returncode == 1
+    assert "GitHub does not confirm" in r.stderr and "verified sha256:" + "a" * 64 in r.stderr
+    assert "load" not in env.docker_ops()
+    # the run did verify the claimed image, but the archive holds another one
+    env.add_runs(ci_run(CI_RUN, "sha256:" + "b" * 64))
     r = env.run("apply", KHARNESS_EXPECT_IMAGE_ID="sha256:" + "b" * 64)
     assert r.returncode == 1
     assert "not the verified image" in r.stderr
@@ -222,7 +314,9 @@ def test_apply_records_the_digest_it_pushed_as_verified_by_the_ci_run(env: Env) 
     st = env.get_state()
     pushed = st["images"]["kernel-harness"]["abc123"]
     record = st["params"][verified_record(pushed)]["Value"]
-    assert ARCHIVE_ID in record and "/actions/runs/4242" in record and "abc123def4567890" in record
+    assert record == record_of(ARCHIVE_ID, CI_RUN)
+    # the run URL comes from the GitHub API's answer, not from the environment
+    assert f"repos/{SLUG}/actions/runs/{CI_RUN}" in " ".join(env.github_reads())
     puts = [c["argv"] for c in env.calls() if c.get("argv", [])[:2] == ["ssm", "put-parameter"]]
     record_put = next(i for i, a in enumerate(puts) if verified_record(pushed) in a)
     changes = [c["argv"] for c in env.calls() if c.get("argv", [])[:2] == ["cloudformation", "create-change-set"]]
@@ -1109,3 +1203,182 @@ def test_template_retains_and_reattaches_state() -> None:
     assert "!If [CreateFileSystem, !Ref FileSystem, !Ref ExistingFileSystemId]" in text
     assert "!If [CreateLogGroup, !Ref LogGroup, !Ref ExistingLogGroupName]" in text
     assert "!Ref FileSystem\n" not in text and "!Ref LogGroup\n" not in text  # every use goes through the !If
+
+
+# ---------------------------------------------------------------- CI runs are confirmed by GitHub, not by env vars
+
+
+def _nothing_recorded_or_deployed(env: Env) -> None:
+    st = env.get_state()
+    assert not [k for k in st["params"] if "/deploy/verified/" in k]
+    assert "push" not in env.docker_ops() and "load" not in env.docker_ops()
+    assert "cloudformation create-change-set" not in env.aws_ops()
+
+
+def test_fake_ci_environment_outside_ci_cannot_record_a_local_image(env: Env) -> None:
+    """GITHUB_ACTIONS=true and an invented GITHUB_RUN_ID on a workstation: GitHub knows no such run, so the local
+    archive is neither pushed nor recorded as verified, and nothing is deployed."""
+    r = env.run("apply", GITHUB_ACTIONS="true", GITHUB_RUN_ID="987654321")
+    assert r.returncode == 1
+    assert "cannot read https://api.github.com/repos/" in r.stderr and "not trusted" in r.stderr
+    _nothing_recorded_or_deployed(env)
+    assert env.get_state()["stack"] is None
+
+
+@pytest.mark.parametrize(
+    ("run", "message"),
+    [
+        ({"repo": "someone/fork"}, "belongs to someone/fork"),
+        ({"head_repo": "someone/fork"}, "built code from someone/fork"),
+        ({"event": "pull_request"}, "not by a push or a manual dispatch"),
+        ({"sha": "0" * 40}, "is for commit"),
+        ({"conclusion": "failure"}, "concluded failure"),
+        ({"conclusion": "cancelled"}, "concluded cancelled"),
+        ({"job_conclusion": "failure"}, "the image job of run 4242 concluded 'failure'"),
+        ({"job_name": "checks / test-image"}, "has no single image job"),
+        ({"annotated": "sha256:" + "d" * 64}, "verified sha256:" + "d" * 64),
+    ],
+)
+def test_a_ci_run_github_does_not_confirm_is_refused(env: Env, run: dict[str, Any], message: str) -> None:
+    sha = run.pop("sha", HEAD_SHA)
+    env.update_state(github=ci_run(CI_RUN, ARCHIVE_ID, sha, **run))
+    r = env.run("apply")
+    assert r.returncode != 0
+    assert message in r.stderr, r.stderr
+    assert "no single image job" in r.stderr or "GitHub does not confirm" in r.stderr
+    _nothing_recorded_or_deployed(env)
+
+
+def test_the_run_must_be_for_the_checked_out_commit(env: Env) -> None:
+    # git as the script runs it (this test's HOME): a checkout git will not read is not checked
+    seen = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+        env={"PATH": "/usr/bin:/bin", "HOME": str(env.tmp)},
+        capture_output=True,
+        check=False,
+    )
+    if seen.returncode != 0:
+        pytest.skip("git does not read this checkout here")
+    r = env.run("apply", GITHUB_SHA="1" * 40)
+    assert r.returncode == 2 and "this checkout is at" in r.stderr
+    _nothing_recorded_or_deployed(env)
+
+
+def test_without_a_token_or_with_github_unreachable_nothing_is_trusted(env: Env) -> None:
+    r = env.run("apply", GITHUB_TOKEN="<unset>")
+    assert r.returncode == 2 and "set GITHUB_TOKEN" in r.stderr
+    _nothing_recorded_or_deployed(env)
+    env.update_state(github_unreachable=True)
+    r = env.run("apply")
+    assert r.returncode == 1 and "cannot read https://api.github.com/" in r.stderr
+    _nothing_recorded_or_deployed(env)
+
+
+def test_a_run_of_another_repository_than_the_committed_one_is_refused(env: Env) -> None:
+    r = env.run("apply", GITHUB_REPOSITORY="someone/fork")
+    assert r.returncode == 2 and f"only images verified by CI runs of {SLUG}" in r.stderr
+    _nothing_recorded_or_deployed(env)
+
+
+def test_the_github_token_is_never_on_a_command_line(env: Env) -> None:
+    r = env.run("apply")
+    assert r.returncode == 0, r.stderr
+    reads = env.github_reads()
+    assert f"https://api.github.com/repos/{SLUG}/actions/runs/{CI_RUN}" in reads
+    assert f"https://api.github.com/repos/{SLUG}/check-runs/{CI_RUN * 10}/annotations?per_page=100" in reads
+    for c in env.calls():
+        assert GH_TOKEN not in json.dumps(c)
+
+
+def test_a_forged_record_is_not_deployed(env: Env) -> None:
+    """A record written by hand (or by an earlier, env-trusting version) names a run GitHub does not confirm."""
+    deployed(env, {"old1": digest(1), "abc123": digest(2)}, current="old1")
+    no_archive = {"KHARNESS_IMAGE_ARCHIVE": "<unset>", "KHARNESS_EXPECT_IMAGE_ID": "<unset>"}
+    st = env.get_state()
+    st["params"][verified_record(digest(2))]["Value"] = record_of(ARCHIVE_ID, 31337)  # no such run
+    env.set_state(st)
+    r = env.run("apply", **no_archive)
+    assert r.returncode == 1 and "not trusted" in r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+    # a record naming a run of another repository
+    st["params"][verified_record(digest(2))]["Value"] = (
+        f"image={ARCHIVE_ID} run=https://github.com/someone/fork/actions/runs/{CI_RUN} commit={HEAD_SHA}"
+    )
+    env.set_state(st)
+    r = env.run("apply", **no_archive)
+    assert r.returncode == 1 and f"names no CI run of {SLUG}" in r.stderr
+    # a real run that verified another image than the one ECR holds under the digest
+    st["params"][verified_record(digest(2))]["Value"] = record_of("sha256:" + "9" * 64, CI_RUN)
+    st["github"].update(ci_run(CI_RUN, "sha256:" + "9" * 64))
+    env.set_state(st)
+    r = env.run("apply", **no_archive)
+    assert r.returncode == 1 and "ECR holds image" in r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+    assert "cloudformation create-change-set" not in env.aws_ops()
+
+
+def test_rollback_re_verifies_the_ci_run(env: Env) -> None:
+    deployed(env, {"v1": digest(1), "v2": digest(2)}, current="v2")
+    st = env.get_state()
+    st["github"] = {}  # GitHub confirms no run at all
+    env.set_state(st)
+    r = env.run("rollback", "v1")
+    assert r.returncode == 1 and "not trusted" in r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}".replace(digest(1), digest(2))
+    r = env.run("rollback", "v1", GITHUB_TOKEN="<unset>")
+    assert r.returncode == 2 and "set GITHUB_TOKEN" in r.stderr
+
+
+def test_plan_outside_ci_says_apply_needs_a_ci_verified_tag(env: Env) -> None:
+    deployed(env, {"old1": digest(1)}, current="old1")
+    outside = {
+        "KHARNESS_IMAGE_ARCHIVE": "<unset>",
+        "KHARNESS_EXPECT_IMAGE_ID": "<unset>",
+        "GITHUB_ACTIONS": "<unset>",
+        "GITHUB_RUN_ID": "<unset>",
+        "GITHUB_TOKEN": "<unset>",
+    }
+    r = env.run("plan", **outside)
+    assert r.returncode == 0, r.stderr
+    assert "apply will push" not in r.stdout
+    assert "apply deploys only a CI-verified tag, so here it would refuse" in r.stdout
+    # and apply does refuse, as plan said
+    r = env.run("apply", **outside)
+    assert r.returncode == 2 and "apply deploys only an image a CI run verified" in r.stderr
+    # inside the CI run that holds the verified archive, plan says apply pushes it once GitHub confirms the run
+    r = env.run("plan")
+    assert r.returncode == 0, r.stderr
+    assert f"apply will push this run's image archive as {REPO}:abc123" in r.stdout
+    assert f"once the GitHub API confirms that CI run {CI_RUN} verified that image" in r.stdout
+
+
+def test_deploy_lib_run_checks() -> None:
+    answers = ci_run(CI_RUN, ARCHIVE_ID)
+    run = answers[f"repos/{SLUG}/actions/runs/{CI_RUN}"]
+    jobs = answers[f"repos/{SLUG}/actions/runs/{CI_RUN}/jobs?per_page=100"]
+    notes = answers[f"repos/{SLUG}/check-runs/{CI_RUN * 10}/annotations?per_page=100"]
+    ok = deploy_lib.run_problems(run, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
+    assert ok == []
+    assert (
+        deploy_lib.run_problems({**run, "conclusion": "success"}, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
+        == []
+    )
+    assert deploy_lib.run_problems(run, jobs, notes, SLUG, "1", HEAD_SHA, ARCHIVE_ID)  # another run id
+    assert deploy_lib.run_problems(run, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, "sha256:" + "b" * 64)
+    assert deploy_lib.run_problems(run, jobs, [], SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)  # no annotation
+    two = [*notes, {"title": "kharness-verified-image", "message": "sha256:" + "b" * 64, "annotation_level": "notice"}]
+    assert deploy_lib.run_problems(run, jobs, two, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)  # ambiguous
+    warn = [{**notes[0], "annotation_level": "warning"}]
+    assert deploy_lib.run_problems(run, jobs, warn, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
+    assert deploy_lib.run_problems(None, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
+    assert deploy_lib.run_problems(run, {}, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
+    assert deploy_lib.image_job({"jobs": [{"id": 1, "name": "image"}]}) == {"id": 1, "name": "image"}
+    assert deploy_lib.image_job({"jobs": [{"id": 1, "name": "image"}, {"id": 2, "name": "x / image"}]}) is None
+    rec = record_of(ARCHIVE_ID, CI_RUN)
+    assert deploy_lib.parse_record(rec)["image"] == ARCHIVE_ID
+    assert deploy_lib.record_run_id(rec, SLUG) == str(CI_RUN)
+    with pytest.raises(deploy_lib.Unreadable):
+        deploy_lib.record_run_id("image=x run=y commit=z", SLUG)
+    with pytest.raises(deploy_lib.Unreadable):
+        deploy_lib.repo_slug('[project]\nname = "x"\n')
+    assert deploy_lib.repo_slug('[project.urls]\nRepository = "https://github.com/a/b.git"\n') == "a/b"

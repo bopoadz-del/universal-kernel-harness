@@ -116,6 +116,9 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      # read-only: deploy_aws.sh checks the CI run (its image job and that job's annotation) through the GitHub API
+      actions: read
+      checks: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +145,8 @@ jobs:
           KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
           KHARNESS_CERTIFICATE_ARN: ${{ vars.KHARNESS_CERTIFICATE_ARN }}
           KHARNESS_DOMAIN_NAME: ${{ vars.KHARNESS_DOMAIN_NAME }}
+          # read-only token: the deploy trusts a CI run only once the GitHub API confirms it
+          GITHUB_TOKEN: ${{ github.token }}
           # the image the image job built twice, compared, checked and ran: pushed and deployed by digest
           KHARNESS_IMAGE_ARCHIVE: ${{ runner.temp }}/image/kharness-image.tar
           KHARNESS_EXPECT_IMAGE_ID: ${{ needs.checks.outputs.image_id }}

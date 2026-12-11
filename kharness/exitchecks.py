@@ -22,9 +22,10 @@ removed.
 
 Ratios and percents. A value whose unit (a formula's output unit, or the header of a cell's column) is a ratio is
 stated as a percent only at value * 100 and as a bare figure only at the value: 0.25 is "25%" or "0.25", never
-"0.25%". A spreadsheet cell displayed as a percent (an XLSX number format with an unquoted %, or a "%" in its column
-header) stores the fraction and is read the same way: 0.25 is "25%" (or "0.25"), never "0.25%". A value in percent
-units (a formula unit or a header naming percent, pct or %, with no percent display) holds 25 for 25%: "25%".
+"0.25%". A spreadsheet cell displayed as a percent (an XLSX number format with an unquoted %) stores the fraction and
+is read the same way: 0.25 is "25%" (or "0.25"), never "0.25%". A value in percent units (a formula unit, or a column
+header with a "%" sign or naming percent or pct, and no percent number format) holds 25 for 25% and is shown as
+written: a CSV "Margin %" column holding 12.5 is "12.5%", never "1250%".
 See figure_matches.
 
 Each figure must be followed, within a short gap that holds no other figure, by a [[src:POINTER]] or
@@ -645,8 +646,9 @@ def figure_matches(fig: Figure, value: object, unit: str | None = None, percent_
     "0.25%" never matches 0.25. A percent figure of a value in any other named unit never matches; a value of
     unknown unit is matched as written. Only one reading is ever accepted.
 
-    `percent_format` marks a spreadsheet cell displayed as a percent (an XLSX number format with %, or a "%" in its
-    column header): the cell stores the fraction (0.25) and shows 25%, so it is read exactly like a ratio.
+    `percent_format` marks a spreadsheet cell displayed as a percent (an XLSX number format with an unquoted %): the
+    cell stores the fraction (0.25) and shows 25%, so it is read exactly like a ratio. A "%" in a column header is not
+    a display format: it names percent units, so the value is the percent as shown (12.5 is 12.5%).
 
     Text values are compared figure by figure (never by substring), so "5" does not match "1500" and "-5" does not
     match "5".
