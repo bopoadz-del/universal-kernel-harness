@@ -1,0 +1,51 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .[test]
+      - run: pytest -q
+  image:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t kharness:ci .
+      - name: container serves health and UI
+        run: |
+          H=$(python3 -c "import hashlib;print(hashlib.sha256(b'ci-token').hexdigest())")
+          docker run -d --name kh -p 8080:8080 -e KHARNESS_ADMIN_TOKEN_SHA256=$H kharness:ci
+          for i in $(seq 1 30); do curl -fs localhost:8080/api/health && break; sleep 1; done
+          curl -fs localhost:8080/api/health
+          curl -fs -H "Authorization: Bearer ci-token" localhost:8080/api/me
+          curl -fs localhost:8080/ | grep -q "<html"
+  live-smoke:
+    # one real question through the real model providers; runs when at least one provider key is set
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: keys
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY" ]; then echo "have=1" >> "$GITHUB_OUTPUT"; else echo "No provider key secret set; live smoke skipped."; fi
+      - if: steps.keys.outputs.have == '1'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: steps.keys.outputs.have == '1'
+        run: |
+          pip install -e .
+          export KHARNESS_ADMIN_TOKEN_SHA256=$(python3 -c "import hashlib;print(hashlib.sha256(b'smoke').hexdigest())")
+          kharness smoke --config deploy/harness.json --question "What was total revenue in the sales file, and what was the net margin for the first region listed?"

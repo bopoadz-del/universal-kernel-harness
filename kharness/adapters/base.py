@@ -1,0 +1,105 @@
+"""The adapter contract: one standard request and response for every provider."""
+from __future__ import annotations
+
+import os
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+
+import httpx
+
+from ..types import Message, ModelResponse, ProviderError, ToolSpec, Usage
+
+
+@dataclass
+class ProviderConfig:
+    name: str
+    kind: str  # "openai_compat" | "anthropic" | "gemini"
+    base_url: str
+    api_key_env: str | None = None  # env var holding the key; None for keyless local servers
+    timeout: float = 120.0
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+    def available(self) -> bool:
+        """True when the provider can be called: keyless, or its key is set in the environment."""
+        return not self.api_key_env or bool(os.environ.get(self.api_key_env))
+
+    def api_key(self) -> str | None:
+        if not self.api_key_env:
+            return None
+        key = os.environ.get(self.api_key_env)
+        if not key:
+            raise ProviderError("auth", f"environment variable {self.api_key_env} is not set for provider {self.name}")
+        return key
+
+
+class ModelAdapter(ABC):
+    def __init__(self, config: ProviderConfig, client: httpx.Client | None = None):
+        self.config = config
+        self.client = client or httpx.Client(timeout=config.timeout)
+
+    def available(self) -> bool:
+        return self.config.available()
+
+    @abstractmethod
+    def _build_request(self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int) -> tuple[str, dict, dict]:
+        """Return (url, headers, json body)."""
+
+    @abstractmethod
+    def _parse_response(self, model: str, data: dict) -> ModelResponse:
+        ...
+
+    def complete(self, model: str, messages: list[Message], tools: list[ToolSpec] | None = None, max_tokens: int = 4096) -> ModelResponse:
+        url, headers, body = self._build_request(model, messages, tools or [], max_tokens)
+        headers = {**headers, **self.config.extra_headers}
+        started = time.monotonic()
+        try:
+            resp = self.client.post(url, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            raise ProviderError("timeout", str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError("network", str(exc)) from exc
+        if resp.status_code >= 400:
+            raise _error_from_status(resp)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ProviderError("server", f"non-JSON response: {resp.text[:200]}") from exc
+        result = self._parse_response(model, data)
+        result.usage.seconds = time.monotonic() - started
+        return result
+
+
+def _error_from_status(resp: httpx.Response) -> ProviderError:
+    status = resp.status_code
+    text = resp.text[:500]
+    retry_after = None
+    if "retry-after" in resp.headers:
+        try:
+            retry_after = float(resp.headers["retry-after"])
+        except ValueError:
+            retry_after = None
+    if status == 429:
+        return ProviderError("rate_limit", text, status, retry_after)
+    if status in (401, 403):
+        return ProviderError("auth", text, status)
+    if status in (408, 504):
+        return ProviderError("timeout", text, status)
+    if status >= 500:
+        return ProviderError("server", text, status, retry_after)
+    return ProviderError("bad_request", text, status)
+
+
+def build_adapter(config: ProviderConfig, client: httpx.Client | None = None) -> ModelAdapter:
+    from .anthropic import AnthropicAdapter
+    from .gemini import GeminiAdapter
+    from .openai_compat import OpenAICompatAdapter
+
+    kinds = {"openai_compat": OpenAICompatAdapter, "anthropic": AnthropicAdapter, "gemini": GeminiAdapter}
+    if config.kind not in kinds:
+        raise ValueError(f"unknown provider kind {config.kind!r}; expected one of {sorted(kinds)}")
+    return kinds[config.kind](config, client)
+
+
+def empty_usage() -> Usage:
+    return Usage()

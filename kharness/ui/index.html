@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kernel Harness</title>
+<style>
+:root{--bg:#f6f7f9;--panel:#fff;--ink:#1d2330;--muted:#667085;--line:#e3e6eb;--accent:#2f6fed;--accent-soft:#e8efff;--bad:#c4321f;--bad-soft:#fdecea;--ok:#1a7f4b}
+@media (prefers-color-scheme:dark){:root{--bg:#121418;--panel:#1b1e24;--ink:#e7e9ee;--muted:#9aa3b2;--line:#2c313a;--accent:#6c9bff;--accent-soft:#1f2a44;--bad:#ff7b6b;--bad-soft:#3a1f1c;--ok:#5bd49a}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:15px;margin:0}header .who{margin-left:auto;color:var(--muted)}
+main{flex:1;display:grid;grid-template-columns:300px 1fr 340px;min-height:0}
+aside,section{min-height:0;overflow:auto;background:var(--panel)}aside.left{border-right:1px solid var(--line)}aside.right{border-left:1px solid var(--line)}
+.block{padding:14px 16px;border-bottom:1px solid var(--line)}.block h2{font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
+.item{padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;font-size:13px}.item small{color:var(--muted);display:block}
+.tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:10px;background:var(--accent-soft);color:var(--accent);margin-left:4px}
+.drop{border:1.5px dashed var(--line);border-radius:8px;padding:14px;text-align:center;color:var(--muted);cursor:pointer}.drop.over{border-color:var(--accent);color:var(--accent)}
+label{display:block;font-size:12px;color:var(--muted);margin:8px 0 2px}input,select,textarea{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
+button{padding:7px 12px;border:0;border-radius:6px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}button.ghost{background:transparent;color:var(--accent);border:1px solid var(--line)}button:disabled{opacity:.5}
+section.chat{display:flex;flex-direction:column;background:var(--bg)}#log{flex:1;overflow:auto;padding:20px}
+.msg{max-width:760px;margin:0 auto 14px;padding:12px 14px;border-radius:10px;background:var(--panel);border:1px solid var(--line);white-space:pre-wrap}
+.msg.user{background:var(--accent-soft);border-color:transparent}.msg.sel{outline:2px solid var(--accent)}.msg .meta{font-size:12px;color:var(--muted);margin-top:8px}
+.msg .ref{color:var(--accent);font-weight:600;cursor:pointer}.removed{color:var(--bad);background:var(--bad-soft);border-radius:4px;padding:0 3px}
+form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line);background:var(--panel)}form.ask textarea{height:46px;resize:vertical}
+.src{font-size:12.5px}.src b{color:var(--accent)}code{font-size:11.5px;word-break:break-all;color:var(--muted)}
+.trace{font-size:12px;font-family:ui-monospace,Menlo,monospace}.trace .bad{color:var(--bad)}.empty{color:var(--muted);font-size:13px}
+#login{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center}#login .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px;width:340px}
+@media (max-width:1000px){main{grid-template-columns:1fr}aside{max-height:none}}
+</style>
+</head>
+<body>
+<header><h1 id="ent">Kernel Harness</h1><span class="who" id="who"></span><button class="ghost" id="logout">Sign out</button></header>
+<main>
+  <aside class="left">
+    <div class="block"><h2>Upload documents</h2>
+      <div class="drop" id="drop">Drop files here or click to choose<br><small>CSV, XLSX, PDF, TXT, MD, JSON</small></div>
+      <input type="file" id="fileInput" multiple hidden>
+      <label>Data class</label><select id="dataClass"><option>internal</option><option>public</option><option>confidential</option><option>restricted</option></select>
+      <label>Share with my groups (comma separated, optional)</label><input id="shareGroups" placeholder="">
+      <div id="uploadStatus" class="empty" style="margin-top:8px"></div>
+    </div>
+    <div class="block"><h2>Files I can read</h2><div id="files"></div></div>
+    <div class="block"><h2>Kernels</h2><div id="kernels"></div></div>
+    <div class="block"><h2>Formulas</h2><div id="formulas"></div></div>
+  </aside>
+  <section class="chat">
+    <div id="log"><div class="msg empty">Ask a work question. Every figure in an answer links to the cell, page or formula behind it.</div></div>
+    <form class="ask" id="askForm"><textarea id="q" placeholder="Ask about your company's files and formulas"></textarea><button id="send">Ask</button></form>
+  </section>
+  <aside class="right">
+    <div class="block"><h2>Sources</h2><div id="sources" class="empty">Select an answer to see its sources.</div></div>
+    <div class="block"><h2>Removed figures</h2><div id="removed" class="empty">None.</div></div>
+    <div class="block"><h2>How it was answered</h2><div id="trace" class="trace empty">Nothing yet.</div></div>
+    <div class="block"><h2>Audit trail</h2><div id="audit"></div></div>
+  </aside>
+</main>
+<div id="login"><div class="card"><h2 style="margin-top:0">Sign in</h2><label>Access token</label><input id="token" type="password"><div style="margin-top:12px"><button id="signin">Sign in</button></div><div id="loginErr" class="removed" style="margin-top:8px;display:none"></div></div></div>
+<script>
+const $=id=>document.getElementById(id);let token=sessionStorage.getItem('kh_token')||'';const answers=[];const conv='c'+Date.now();
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(path,opts={}){opts.headers=Object.assign({},opts.headers||{},{Authorization:'Bearer '+token});const r=await fetch(path,opts);if(r.status===401){showLogin();throw new Error('signed out')}const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||r.statusText);return d}
+function showLogin(){$('login').style.display='flex'}
+$('signin').onclick=async()=>{token=$('token').value.trim();try{await boot();sessionStorage.setItem('kh_token',token)}catch(e){$('loginErr').style.display='block';$('loginErr').textContent=e.message}};
+$('logout').onclick=()=>{sessionStorage.removeItem('kh_token');token='';showLogin()};
+async function boot(){const me=await api('/api/me');$('login').style.display='none';$('who').textContent=me.name+(me.admin?' · admin':'');$('ent').textContent=me.enterprise+' · Kernel Harness';await Promise.all([loadFiles(),loadKernels(),loadFormulas(),loadAudit()])}
+async function loadFiles(){const f=await api('/api/files');$('files').innerHTML=f.length?f.map(e=>`<div class="item">${esc(e.path)}<span class="tag">${esc(e.data_class)}</span><small>${esc(e.sheets.map(s=>s.sheet+' ('+s.rows+' rows)').join(', ')||e.kind)}</small></div>`).join(''):'<div class="empty">No files yet.</div>'}
+async function loadKernels(){const k=await api('/api/kernels');let h=k.kernels.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.layer}</span><small>${esc(x.purpose)} · used ${x.uses}</small></div>`).join('');
+h+=k.drafts.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.status}</span><small>${esc(x.purpose)}${x.note?' · '+esc(x.note):''}</small><button class="ghost" onclick="approveKernel('${esc(x.name)}')">Approve</button></div>`).join('');
+h+=k.merge_candidates.map(m=>`<div class="item"><small>Overlapping: ${esc(m[0])} and ${esc(m[1])}</small></div>`).join('');
+h+=k.retire_candidates.map(n=>`<div class="item"><small>Unused for 90 days: ${esc(n)}</small><button class="ghost" onclick="retireKernel('${esc(n)}')">Retire</button></div>`).join('');$('kernels').innerHTML=h||'<div class="empty">No kernels yet.</div>'}
+async function loadFormulas(){const f=await api('/api/formulas');let h=f.formulas.map(x=>`<div class="item">${esc(x.name)}${x.status!=='active'?`<span class="tag">${x.status}</span>`:''}<small>${esc(x.quantity)} (${esc(x.unit)}) from ${esc(x.inputs.map(i=>i.name).join(', '))}</small></div>`).join('');
+h+=f.drafts.map(d=>`<div class="item">${esc(d.name)}<span class="tag">draft</span><small>${esc(d.expression)}</small><button class="ghost" onclick="approveFormula('${d.draft_id}')">Approve</button></div>`).join('');$('formulas').innerHTML=h||'<div class="empty">No formulas yet.</div>'}
+async function loadAudit(){const a=await api('/api/audit');$('audit').innerHTML=a.slice().reverse().slice(0,15).map(e=>`<div class="item"><b>${esc(e.kind)}</b><small>${new Date(e.ts*1000).toLocaleString()} · ${esc((e.record.question||e.record.kernel||e.record.formula||e.record.path||'').toString().slice(0,60))}</small><code>${e.hash.slice(0,16)}</code></div>`).join('')||'<div class="empty">No records yet.</div>'}
+window.approveKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/approve`,{method:'POST'});loadKernels();loadAudit()}catch(e){alert(e.message)}};
+window.retireKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/retire`,{method:'POST'});loadKernels()}catch(e){alert(e.message)}};
+window.approveFormula=async d=>{try{const r=await api(`/api/formulas/drafts/${d}/approve`,{method:'POST'});if(r.status!=='active')alert('Saved, waiting for review: '+r.review_note);loadFormulas();loadAudit()}catch(e){alert(e.message)}};
+async function upload(files){for(const f of files){$('uploadStatus').textContent='Uploading '+f.name+'…';const fd=new FormData();fd.append('file',f);fd.append('data_class',$('dataClass').value);fd.append('share_groups',$('shareGroups').value);try{const r=await api('/api/files',{method:'POST',body:fd});$('uploadStatus').textContent='Added '+r.path}catch(e){$('uploadStatus').innerHTML='<span class="removed">'+esc(f.name)+': '+esc(e.message)+'</span>'}}loadFiles();loadAudit()}
+const drop=$('drop');drop.onclick=()=>$('fileInput').click();$('fileInput').onchange=e=>upload(e.target.files);
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');upload(e.dataTransfer.files)};
+function addMsg(cls,html){const d=document.createElement('div');d.className='msg '+cls;d.innerHTML=html;$('log').appendChild(d);$('log').scrollTop=1e9;return d}
+function render(a){return esc(a.answer).replace(/\[figure removed\]/g,'<span class="removed">[figure removed]</span>').replace(/\[(\d+)\]/g,'<span class="ref" data-n="$1">[$1]</span>')}
+function select(i,el){document.querySelectorAll('.msg.sel').forEach(x=>x.classList.remove('sel'));el.classList.add('sel');const a=answers[i];
+$('sources').innerHTML=a.sources.length?a.sources.map(s=>s.kind==='file'?`<div class="item src"><b>[${s.n}]</b> ${esc(s.path)}<small>file version ${esc(s.version)}</small><code>${esc(s.pointer)}</code></div>`:`<div class="item src"><b>[${s.n}]</b> ${esc(s.formula)} v${s.version}<small>= ${esc(s.output)} ${esc(s.unit)}</small><code>${esc(JSON.stringify(s.inputs))}</code></div>`).join(''):'<div class="empty">No figures in this answer.</div>';
+$('removed').innerHTML=a.removed.length?a.removed.map(r=>`<div class="item"><span class="removed">${esc(r.figure)}</span><small>${esc(r.reason)}</small></div>`).join(''):'<div class="empty">None.</div>';
+$('trace').innerHTML=a.trace.map(t=>`<div class="${t.ok?'':'bad'}">${esc(t.tool)} ${esc(JSON.stringify(t.arguments)).slice(0,140)}</div>`).join('')+`<div class="empty" style="margin-top:6px">${esc(a.models.join(', '))} · ${a.usage.tokens_in+a.usage.tokens_out} tokens · ${a.usage.seconds}s</div>`}
+$('askForm').onsubmit=async e=>{e.preventDefault();const q=$('q').value.trim();if(!q)return;$('q').value='';addMsg('user',esc(q));$('send').disabled=true;const wait=addMsg('','Working…');
+try{const a=await api('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,conversation_id:conv})});const i=answers.push(a)-1;
+wait.innerHTML=render(a)+(a.suggest_kernel?'<div class="meta">This looks like a job you may repeat. Ask me to save it as a kernel.</div>':'')+`<div class="meta">${a.sources.length} source(s) · ${a.removed.length} removed</div>`;wait.onclick=()=>select(i,wait);select(i,wait);loadAudit();loadKernels();loadFormulas()}
+catch(err){wait.innerHTML='<span class="removed">'+esc(err.message)+'</span>'}finally{$('send').disabled=false}};
+$('q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('askForm').requestSubmit()}});
+if(token)boot().catch(showLogin);else showLogin();
+</script>
+</body>
+</html>

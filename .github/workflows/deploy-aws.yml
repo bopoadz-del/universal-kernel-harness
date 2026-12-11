@@ -1,0 +1,32 @@
+name: deploy-aws
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+concurrency: deploy-aws
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
+      KHARNESS_ADMIN_TOKEN_SHA256: ${{ secrets.KHARNESS_ADMIN_TOKEN_SHA256 }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - id: creds
+        run: |
+          if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ] && [ -n "$KHARNESS_ADMIN_TOKEN_SHA256" ]; then echo "ok=1" >> "$GITHUB_OUTPUT"; else echo "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY or KHARNESS_ADMIN_TOKEN_SHA256 secret missing; deploy skipped."; fi
+      - if: steps.creds.outputs.ok == '1'
+        id: deploy
+        run: IMAGE_TAG=${GITHUB_SHA::12} ./scripts/deploy_aws.sh
+      - if: steps.creds.outputs.ok == '1'
+        run: echo "Deployed at ${{ steps.deploy.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"

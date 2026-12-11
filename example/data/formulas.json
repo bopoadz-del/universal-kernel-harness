@@ -1,0 +1,4 @@
+[{"name": "net_margin", "namespace": "enterprise", "quantity": "net_margin", "unit": "ratio",
+  "inputs": [{"name": "revenue", "unit": "SAR", "min": 0}, {"name": "cost", "unit": "SAR", "min": 0}],
+  "expression": "(revenue - cost) / revenue",
+  "tests": [{"inputs": {"revenue": 100, "cost": 75}, "expected": 0.25}], "author": "finance"}]

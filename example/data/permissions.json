@@ -1,0 +1,1 @@
+{"finance/*": {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"}}

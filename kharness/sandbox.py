@@ -1,0 +1,116 @@
+"""Per-user session sandbox: read-only tools over the files that user may read, every value returned with its pointer."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from .catalogue import Catalogue
+
+MAX_ROWS = 200
+MAX_HITS = 100
+
+
+class SandboxError(Exception):
+    pass
+
+
+@dataclass
+class Evidence:
+    """Every value the model was shown, keyed by pointer. Exit checks verify figures against this."""
+    values: dict[str, object] = field(default_factory=dict)
+    files: set[str] = field(default_factory=set)
+
+    def record(self, pointer: str, value: object, file_id: str) -> None:
+        self.values[pointer] = value
+        self.files.add(file_id)
+
+
+class Sandbox:
+    def __init__(self, catalogue: Catalogue, user_id: str, groups: set[str]):
+        self.catalogue = catalogue
+        self.user_id = user_id
+        self.groups = groups
+        self.permitted = catalogue.permitted(user_id, groups)
+        self.evidence = Evidence()
+        self.data_classes: set[str] = set()
+
+    def _file(self, file_id: str):
+        # a file the user may not read does not exist from the model's point of view
+        if file_id not in self.permitted:
+            raise SandboxError(f"no such file {file_id!r}")
+        self.data_classes.add(self.catalogue.entries[file_id].data_class)
+        return self.catalogue.parsed[file_id]
+
+    def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
+        hits = self.catalogue.query(text, self.permitted, limit)
+        for h in hits:
+            self.data_classes.add(self.catalogue.entries[h["file_id"]].data_class)
+        return hits
+
+    def list_files(self) -> list[dict]:
+        return [{"file_id": fid, "path": self.catalogue.entries[fid].path, "kind": self.catalogue.entries[fid].kind}
+                for fid in sorted(self.permitted, key=lambda f: self.catalogue.entries[f].path)]
+
+    def grep(self, pattern: str, file_ids: list[str] | None = None, ignore_case: bool = True) -> list[dict]:
+        try:
+            rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+        except re.error as exc:
+            raise SandboxError(f"bad pattern: {exc}") from exc
+        out = []
+        for fid in (file_ids or sorted(self.permitted)):
+            pf = self._file(fid)
+            for t in pf.tables:
+                for row in t.rows:
+                    for col, c in zip(t.columns, row):
+                        if c.value is not None and rx.search(str(c.value)):
+                            out.append({"file_id": fid, "sheet": t.sheet, "column": col, "value": c.value, "pointer": c.pointer})
+                            self.evidence.record(c.pointer, c.value, fid)
+                            if len(out) >= MAX_HITS:
+                                return out
+            for p in pf.paragraphs:
+                if rx.search(p.text):
+                    out.append({"file_id": fid, "text": p.text[:500], "pointer": p.pointer, "confidence": p.confidence})
+                    self.evidence.record(p.pointer, p.text, fid)
+                    if len(out) >= MAX_HITS:
+                        return out
+        return out
+
+    def read_rows(self, file_id: str, sheet: str | None = None, where: dict | None = None,
+                  columns: list[str] | None = None, limit: int = 50, offset: int = 0) -> dict:
+        pf = self._file(file_id)
+        tables = [t for t in pf.tables if sheet in (None, t.sheet)]
+        if not tables:
+            raise SandboxError(f"no sheet {sheet!r} in {file_id}")
+        t = tables[0]
+        cols = columns or t.columns
+        bad = [c for c in cols + list((where or {}).keys()) if c not in t.columns]
+        if bad:
+            raise SandboxError(f"unknown columns {bad}; available: {t.columns}")
+        idx = {c: t.columns.index(c) for c in t.columns}
+        rows = []
+        matched = 0
+        for row in t.rows:
+            if where and any(str(row[idx[k]].value).strip().lower() != str(v).strip().lower() for k, v in where.items()):
+                continue
+            matched += 1
+            if matched <= offset:
+                continue
+            if len(rows) >= min(limit, MAX_ROWS):
+                continue
+            rec = {}
+            for c in cols:
+                cell = row[idx[c]]
+                rec[c] = {"value": cell.value, "pointer": cell.pointer}
+                self.evidence.record(cell.pointer, cell.value, file_id)
+            rows.append(rec)
+        return {"file_id": file_id, "sheet": t.sheet, "columns": cols, "rows": rows, "matched": matched}
+
+    def read_span(self, file_id: str, start: int = 1, count: int = 5) -> dict:
+        pf = self._file(file_id)
+        if not pf.paragraphs:
+            raise SandboxError(f"{file_id} has no text paragraphs; use read_rows")
+        sel = pf.paragraphs[max(start - 1, 0): max(start - 1, 0) + min(count, 50)]
+        for p in sel:
+            self.evidence.record(p.pointer, p.text, file_id)
+        return {"file_id": file_id, "total_paragraphs": len(pf.paragraphs),
+                "paragraphs": [{"text": p.text, "pointer": p.pointer, "confidence": p.confidence} for p in sel]}

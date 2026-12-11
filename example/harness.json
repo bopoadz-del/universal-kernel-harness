@@ -1,0 +1,87 @@
+{
+  "enterprise_name": "Example Co",
+  "scope": "Finance, project controls and operations questions about Example Co's own files.",
+  "data_dir": "data",
+  "providers": [
+    {
+      "name": "anthropic",
+      "kind": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "api_key_env": "ANTHROPIC_API_KEY"
+    },
+    {
+      "name": "openai",
+      "kind": "openai_compat",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY"
+    },
+    {
+      "name": "gemini",
+      "kind": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "api_key_env": "GEMINI_API_KEY"
+    },
+    {
+      "name": "local",
+      "kind": "openai_compat",
+      "base_url": "http://localhost:11434/v1"
+    }
+  ],
+  "allowed_providers": [
+    "openai",
+    "local"
+  ],
+  "models": [
+    {
+      "name": "cloud-main",
+      "provider": "openai",
+      "model": "gpt-4.1",
+      "context_tokens": 1000000,
+      "data_classes": [
+        "public",
+        "internal"
+      ],
+      "input_cost_per_mtok": 2.0,
+      "output_cost_per_mtok": 8.0
+    },
+    {
+      "name": "local-main",
+      "provider": "local",
+      "model": "qwen2.5:14b",
+      "context_tokens": 32000,
+      "data_classes": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
+    }
+  ],
+  "roles": {
+    "orchestrator": [
+      "cloud-main",
+      "local-main"
+    ],
+    "worker": [
+      "local-main"
+    ]
+  },
+  "users": [
+    {
+      "id": "demo",
+      "name": "Demo user",
+      "groups": [
+        "finance"
+      ],
+      "admin": true,
+      "token_sha256_env": "KHARNESS_ADMIN_TOKEN_SHA256"
+    }
+  ],
+  "budgets": {
+    "max_rounds": 12,
+    "max_tokens": 200000,
+    "max_seconds": 300,
+    "worker_rounds": 6,
+    "max_workers": 4
+  }
+}
