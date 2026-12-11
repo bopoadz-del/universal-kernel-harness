@@ -145,6 +145,7 @@ TOOL_SPECS = {
                 "when_to_use": {"type": "string"},
                 "steps": {"type": "array", "items": {"type": "string"}},
                 "examples": {"type": "array", "items": {"type": "object"}},
+                "source": {"type": "string"},
             },
             ["name", "purpose", "when_to_use", "steps", "examples"],
         ),
@@ -152,7 +153,7 @@ TOOL_SPECS = {
     "propose_formula": ToolSpec(
         "propose_formula",
         "Draft a user formula for the user to approve: name, quantity, unit, inputs [{name, unit, min, max}], "
-        "expression, tests [{inputs, expected}].",
+        "expression, tests [{inputs, expected}], and source (where the definition comes from).",
         _schema(
             {
                 "name": {"type": "string"},
@@ -161,6 +162,7 @@ TOOL_SPECS = {
                 "inputs": {"type": "array", "items": {"type": "object"}},
                 "expression": {"type": "string"},
                 "tests": {"type": "array", "items": {"type": "object"}},
+                "source": {"type": "string"},
             },
             ["name", "quantity", "unit", "inputs", "expression", "tests"],
         ),
@@ -351,6 +353,7 @@ class Session:
             "when_to_use": k.when_to_use,
             "steps": k.steps,
             "examples": [asdict(e) for e in k.examples],
+            "source": k.source,
         }
 
     def _t_propose_kernel(self, **draft: Any) -> dict:

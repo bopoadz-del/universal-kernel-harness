@@ -1,0 +1,394 @@
+"""What the GitHub workflows do: parsed from the YAML, and their shell steps run here against stub tools.
+
+Each property below is one the pipeline relies on; removing it from a workflow fails a test here.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+yaml = pytest.importorskip("yaml")
+
+ROOT = Path(__file__).resolve().parents[1]
+WF_DIR = ROOT / ".github" / "workflows"
+WORKFLOWS = {p.name: p for p in sorted(WF_DIR.glob("*.yml"))}
+SHA_PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+
+
+def load(name: str) -> dict[str, Any]:
+    doc = yaml.safe_load(WORKFLOWS[name].read_text(encoding="utf-8"))
+    if True in doc:  # YAML 1.1 reads the key `on` as true
+        doc["on"] = doc.pop(True)
+    return doc
+
+
+def jobs(name: str) -> dict[str, dict[str, Any]]:
+    return load(name)["jobs"]
+
+
+def called(job: dict[str, Any]) -> str | None:
+    """The workflow file a job calls (uses: ./.github/workflows/X.yml), if it is a reusable-workflow call."""
+    uses = job.get("uses")
+    if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
+        return uses.rsplit("/", 1)[1]
+    return None
+
+
+def needs(job: dict[str, Any]) -> list[str]:
+    n = job.get("needs", [])
+    return [n] if isinstance(n, str) else list(n)
+
+
+def upstream(name: str, job_id: str) -> set[str]:
+    """Every job that must succeed before `job_id` starts, reusable-workflow calls expanded into their jobs."""
+    all_jobs = jobs(name)
+    seen: set[str] = set()
+    todo = needs(all_jobs[job_id])
+    while todo:
+        j = todo.pop()
+        if j in seen:
+            continue
+        seen.add(j)
+        target = called(all_jobs[j])
+        if target:
+            seen |= set(jobs(target))
+        todo += needs(all_jobs[j])
+    return seen
+
+
+def steps(name: str, job_id: str) -> list[dict[str, Any]]:
+    return jobs(name)[job_id].get("steps", [])
+
+
+def step_with(name: str, job_id: str, needle: str) -> dict[str, Any]:
+    found = [s for s in steps(name, job_id) if needle in str(s.get("run", "")) or needle == s.get("name")]
+    assert found, f"{name}:{job_id} has no step with {needle!r}"
+    return found[0]
+
+
+def deploy_jobs() -> list[tuple[str, str]]:
+    out = []
+    for wf in WORKFLOWS:
+        for jid, job in jobs(wf).items():
+            if any("./scripts/deploy_aws.sh" in str(s.get("run", "")) for s in job.get("steps", [])):
+                out.append((wf, jid))
+    return out
+
+
+def run_step(script: str, env: dict[str, str], cwd: Path, path_dirs: list[Path] = ()) -> subprocess.CompletedProcess:
+    """Run a step's shell the way the runner does (bash -e -o pipefail), with stub tools first on PATH."""
+    path = ":".join([*map(str, path_dirs), "/usr/bin", "/bin"])
+    full = {"PATH": path, "HOME": str(cwd), **env}
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=cwd,
+        env=full,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def stub(bin_dir: Path, name: str, body: str) -> None:
+    bin_dir.mkdir(exist_ok=True)
+    p = bin_dir / name
+    p.write_text("#!/bin/bash\n" + body)
+    p.chmod(0o755)
+
+
+# ---------------------------------------------------------------- structure
+
+
+def test_expected_workflows_exist() -> None:
+    assert {"ci.yml", "deploy-aws.yml", "checks.yml"} <= set(WORKFLOWS)
+    assert "workflow_call" in load("checks.yml")["on"]
+    assert {"lint", "test", "image"} <= set(jobs("checks.yml"))
+
+
+@pytest.mark.parametrize("wf", sorted(WORKFLOWS))
+def test_every_job_has_a_timeout(wf: str) -> None:
+    for jid, job in jobs(wf).items():
+        if called(job):
+            continue  # a reusable-workflow call takes no timeout; the called jobs carry their own (checked here too)
+        t = job.get("timeout-minutes")
+        assert isinstance(t, int) and 0 < t <= 60, (wf, jid, t)
+
+
+def test_deploy_jobs_need_lint_test_and_image() -> None:
+    found = deploy_jobs()
+    assert {wf for wf, _ in found} == {"ci.yml", "deploy-aws.yml"}, found
+    for wf, jid in found:
+        assert {"lint", "test", "image"} <= upstream(wf, jid), (wf, jid, upstream(wf, jid))
+    assert {"gate"} <= upstream("ci.yml", "deploy")
+
+
+def test_ci_deploys_only_on_push_to_main_with_secrets() -> None:
+    cond = jobs("ci.yml")["deploy"]["if"]
+    for part in (
+        "github.event_name == 'push'",
+        "github.ref == 'refs/heads/main'",
+        "needs.gate.outputs.have_aws == 'true'",
+    ):
+        assert part in cond, part
+    assert "needs.gate.outputs.have_provider_keys == 'true'" in jobs("ci.yml")["live-smoke"]["if"]
+
+
+@pytest.mark.parametrize("wf", sorted(WORKFLOWS))
+def test_permissions_are_least_privilege(wf: str) -> None:
+    doc = load(wf)
+    assert doc.get("permissions") == {}, f"{wf}: top-level permissions must be empty"
+    for jid, job in doc["jobs"].items():
+        perms = job.get("permissions", {})
+        assert isinstance(perms, dict), (wf, jid, perms)
+        assert set(perms.values()) <= {"read", "none"}, (wf, jid, perms)  # no write scope anywhere
+        assert set(perms) <= {"contents"}, (wf, jid, perms)
+
+
+@pytest.mark.parametrize("wf", sorted(WORKFLOWS))
+def test_actions_are_pinned_by_commit_sha(wf: str) -> None:
+    for jid, job in jobs(wf).items():
+        if called(job):
+            assert (WF_DIR / called(job)).is_file()  # type: ignore[operator]
+            continue
+        for s in job.get("steps", []):
+            if "uses" in s:
+                assert SHA_PIN.match(s["uses"]), (wf, jid, s["uses"])
+            if s.get("uses", "").startswith("actions/checkout@"):
+                assert s.get("with", {}).get("persist-credentials") is False, (wf, jid)
+
+
+def test_lint_job_runs_every_static_gate() -> None:
+    runs = " ".join(str(s.get("run", "")) for s in steps("checks.yml", "lint"))
+    for gate in (
+        "ruff check",
+        "ruff format --check",
+        "mypy",
+        "zizmor",
+        "shellcheck scripts/deploy_aws.sh",
+        "cfn-lint deploy/cloudformation.yaml",
+        "python scripts/check_image.py",
+    ):
+        assert gate in runs, gate
+
+
+def test_pip_audit_checks_every_lock_file() -> None:
+    audit = step_with("checks.yml", "lint", "pip-audit")["run"]
+    assert "--require-hashes" in audit
+    for lock in ("requirements.lock", "requirements-dev.lock", "requirements-build.lock"):
+        assert f"-r {lock}" in audit, lock
+
+
+def test_test_job_runs_pytest_and_the_licence_check() -> None:
+    runs = " ".join(str(s.get("run", "")) for s in steps("checks.yml", "test"))
+    assert "python -m pytest" in runs and "scripts/check_licenses.py" in runs and "pip check" in runs
+
+
+def test_installs_are_hash_checked() -> None:
+    for wf in WORKFLOWS:
+        for jid, job in jobs(wf).items():
+            for s in job.get("steps", []):
+                for line in str(s.get("run", "")).splitlines():
+                    if "pip install" in line and " -r " in line:
+                        assert "--require-hashes" in line, (wf, jid, line)
+
+
+# ---------------------------------------------------------------- the image job: reproducible, checked, run
+
+
+def test_image_job_checks_the_built_image() -> None:
+    check = step_with("checks.yml", "image", "scripts/check_image.py --image kharness:repro1")
+    assert "--image kharness:repro1" in check["run"]
+    outs = jobs("checks.yml")["image"]["outputs"]
+    assert outs["image_id"] == "${{ steps.build.outputs.image_id }}"
+    assert (
+        load("checks.yml")["on"]["workflow_call"]["outputs"]["image_id"]["value"]
+        == "${{ jobs.image.outputs.image_id }}"
+    )
+
+
+def _build_step_env(tmp_path: Path, ids: tuple[str, str]) -> tuple[dict[str, str], Path]:
+    bin_dir = tmp_path / "bin"
+    log = tmp_path / "docker.log"
+    # docker: buildx build records its args; image inspect answers the id of repro1 / repro2
+    stub(
+        bin_dir,
+        "docker",
+        f'echo "$*" >> "{log}"\n'
+        'case "$1 $2" in\n'
+        '  "buildx build") exit 0 ;;\n'
+        f'  "image inspect") case "${{@: -1}}" in *repro1) echo "{ids[0]}" ;; *) echo "{ids[1]}" ;; esac ;;\n'
+        "esac\n",
+    )
+    stub(bin_dir, "git", "echo 1700000000\n")
+    env = {"GITHUB_OUTPUT": str(tmp_path / "out"), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
+    return env, bin_dir
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_image_job_builds_twice_from_scratch_and_compares_ids(tmp_path: Path) -> None:
+    script = jobs("checks.yml")["image"]["steps"][[s.get("id") for s in steps("checks.yml", "image")].index("build")][
+        "run"
+    ]
+    same = "sha256:" + "1" * 64
+    env, bin_dir = _build_step_env(tmp_path, (same, same))
+    r = run_step(script, env, tmp_path, [bin_dir])
+    assert r.returncode == 0, r.stdout + r.stderr
+    builds = [ln for ln in (tmp_path / "docker.log").read_text().splitlines() if ln.startswith("buildx build")]
+    assert len(builds) == 2
+    for b in builds:
+        assert "--no-cache" in b and "--provenance=false" in b and "rewrite-timestamp=true" in b
+        assert "SOURCE_DATE_EPOCH=1700000000" in b
+    assert {"name=kharness:repro1" in builds[0], "name=kharness:repro2" in builds[1]} == {True}
+    assert f"image_id={same}" in (tmp_path / "out").read_text()
+
+    other = tmp_path / "differ"
+    other.mkdir()
+    env, bin_dir = _build_step_env(other, (same, "sha256:" + "2" * 64))
+    r = run_step(script, env, other, [bin_dir])
+    assert r.returncode != 0 and "differ" in r.stdout
+    assert "image_id=" not in (other / "out").read_text() if (other / "out").exists() else True
+
+
+def _smoke_env(tmp_path: Path, ready_code: str) -> tuple[dict[str, str], Path]:
+    bin_dir = tmp_path / "bin"
+    stub(bin_dir, "docker", 'case "$1" in run) echo cid ;; logs) echo \'{"msg": "started"}\' ;; esac\n')
+    stub(
+        bin_dir,
+        "curl",
+        'for a in "$@"; do last="$a"; done\n'
+        'if [[ " $* " == *" -w "* ]]; then printf %s "$STUB_READY"; exit 0; fi\n'
+        'case "$last" in */) echo "<html><body></body></html>" ;; *) echo "{}" ;; esac\n',
+    )
+    real = shutil.which("python3") or "/usr/bin/python3"
+    stub(bin_dir, "python3", f'exec "{real}" "$@"\n')
+    return {"STUB_READY": ready_code}, bin_dir
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_image_job_asserts_readiness_is_503_without_provider_keys(tmp_path: Path) -> None:
+    step = step_with("checks.yml", "image", "/api/ready")
+    script = step["run"]
+    assert "/api/health" in script
+    env, bin_dir = _smoke_env(tmp_path, "503")
+    r = run_step(script, env, tmp_path, [bin_dir])
+    assert r.returncode == 0, r.stdout + r.stderr
+    env, bin_dir = _smoke_env(tmp_path, "200")
+    r = run_step(script, env, tmp_path, [bin_dir])
+    assert r.returncode != 0 and "expected 503" in r.stdout
+
+
+# ---------------------------------------------------------------- secrets: gate and dispatched deploy
+
+
+GATE_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+
+
+def _gate(tmp_path: Path, **env: str) -> tuple[subprocess.CompletedProcess, str]:
+    script = step_with("ci.yml", "gate", "have_provider_keys")["run"]
+    out = tmp_path / "gate-out"
+    out.write_text("")
+    base = dict.fromkeys((*GATE_KEYS, "KHARNESS_ADMIN_TOKEN_SHA256"), "")
+    base.update(GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(tmp_path / "summary"), REQUIRE_LIVE="false")
+    base.update(env)
+    r = run_step(script, base, tmp_path)
+    return r, out.read_text()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_gate_reports_missing_secrets_and_fails_a_manual_run_without_keys(tmp_path: Path) -> None:
+    r, out = _gate(tmp_path)
+    assert r.returncode == 0 and "have_provider_keys=false" in out and "have_aws=false" in out
+    r, out = _gate(tmp_path, REQUIRE_LIVE="true")  # a manual run that asked for the live smoke
+    assert r.returncode == 1 and "::error::" in r.stdout
+    r, out = _gate(tmp_path, ANTHROPIC_API_KEY="k", REQUIRE_LIVE="true")
+    assert r.returncode == 0 and "have_provider_keys=true" in out and "have_aws=false" in out
+    r, out = _gate(
+        tmp_path,
+        ANTHROPIC_API_KEY="k",
+        AWS_ACCESS_KEY_ID="a",
+        AWS_SECRET_ACCESS_KEY="s",
+        KHARNESS_ADMIN_TOKEN_SHA256="h",
+    )
+    assert r.returncode == 0 and "have_aws=true" in out
+    r, out = _gate(tmp_path, AWS_ACCESS_KEY_ID="a", AWS_SECRET_ACCESS_KEY="s", KHARNESS_ADMIN_TOKEN_SHA256="h")
+    assert "have_aws=false" in out  # no provider key: nothing worth deploying
+    assert "inputs.require_live" in jobs("ci.yml")["gate"]["steps"][0]["env"]["REQUIRE_LIVE"]
+
+
+def _dispatch(tmp_path: Path, mode: str, **env: str) -> tuple[subprocess.CompletedProcess, Path]:
+    script = next(s for s in steps("deploy-aws.yml", "deploy") if s.get("id") == "deploy")["run"]
+    work = tmp_path / f"w-{mode}-{len(list(tmp_path.iterdir()))}"
+    (work / "scripts").mkdir(parents=True)
+    called_log = work / "called"
+    stub(work / "scripts", "deploy_aws.sh", f'echo "$* image=${{KHARNESS_EXPECT_IMAGE_ID:-}}" >> "{called_log}"\n')
+    archive = work / "image.tar"
+    archive.write_bytes(b"x")
+    base = dict.fromkeys((*GATE_KEYS, "KHARNESS_ADMIN_TOKEN_SHA256"), "")
+    base.update(MODE=mode, TAG_INPUT="", GITHUB_SHA="a" * 40, VERIFIED_IMAGE_ID="", IMAGE_ARCHIVE=str(archive))
+    base.update(env)
+    return run_step(script, base, work), called_log
+
+
+ALL_SECRETS = {
+    "AWS_ACCESS_KEY_ID": "a",
+    "AWS_SECRET_ACCESS_KEY": "s",
+    "KHARNESS_ADMIN_TOKEN_SHA256": "h",
+    "OPENAI_API_KEY": "k",
+}
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("mode", ["plan", "apply", "rollback"])
+def test_dispatched_deploy_fails_without_secrets(tmp_path: Path, mode: str) -> None:
+    r, called_log = _dispatch(tmp_path, mode)
+    assert r.returncode == 1 and "::error::missing secrets" in r.stdout
+    assert "AWS_ACCESS_KEY_ID" in r.stdout and "AWS_SECRET_ACCESS_KEY" in r.stdout
+    assert not called_log.exists()  # the deploy script never ran
+    if mode != "rollback":
+        r, called_log = _dispatch(tmp_path, mode, AWS_ACCESS_KEY_ID="a", AWS_SECRET_ACCESS_KEY="s")
+        assert r.returncode == 1 and "KHARNESS_ADMIN_TOKEN_SHA256" in r.stdout and "a provider key" in r.stdout
+        assert not called_log.exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_dispatched_deploy_runs_with_secrets_and_applies_only_the_verified_image(tmp_path: Path) -> None:
+    r, called_log = _dispatch(tmp_path, "plan", **ALL_SECRETS)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert called_log.read_text().startswith("plan")
+    r, called_log = _dispatch(tmp_path, "rollback", AWS_ACCESS_KEY_ID="a", AWS_SECRET_ACCESS_KEY="s")
+    assert r.returncode == 0 and called_log.read_text().startswith("rollback")
+    r, called_log = _dispatch(tmp_path, "apply", **ALL_SECRETS)  # no verified image id: refused
+    assert r.returncode == 1 and "no verified image" in r.stdout and not called_log.exists()
+    image_id = "sha256:" + "c" * 64
+    r, called_log = _dispatch(tmp_path, "apply", VERIFIED_IMAGE_ID=image_id, **ALL_SECRETS)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert called_log.read_text().strip() == f"apply image={image_id}"
+
+
+def test_deploy_steps_verify_the_image_id() -> None:
+    ci_env = next(s for s in steps("ci.yml", "deploy") if s.get("id") == "deploy")["env"]
+    assert ci_env["KHARNESS_EXPECT_IMAGE_ID"] == "${{ needs.checks.outputs.image_id }}"
+    assert ci_env["KHARNESS_IMAGE_ARCHIVE"].endswith("kharness-image.tar")
+    dispatch_env = next(s for s in steps("deploy-aws.yml", "deploy") if s.get("id") == "deploy")["env"]
+    assert dispatch_env["VERIFIED_IMAGE_ID"] == "${{ needs.checks.outputs.image_id }}"
+    # the archive the deploy job downloads is the one the image job saved
+    for wf in ("ci.yml", "deploy-aws.yml"):
+        dl = [s for s in steps(wf, "deploy") if str(s.get("uses", "")).startswith("actions/download-artifact@")]
+        assert dl and dl[0]["with"]["name"] == "kharness-image", wf
+    up = [s for s in steps("checks.yml", "image") if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    assert up and up[0]["with"]["name"] == "kharness-image" and up[0]["if"] == "inputs.save_image"
+    # and deploy_aws.sh refuses an archive whose id differs (tests/test_deploy_script.py exercises it)
+    assert "KHARNESS_EXPECT_IMAGE_ID" in (ROOT / "scripts" / "deploy_aws.sh").read_text()
+
+
+def test_workflow_tests_run_in_the_normal_suite() -> None:
+    assert os.path.basename(__file__).startswith("test_")
+    assert "python -m pytest" in step_with("checks.yml", "test", "python -m pytest")["run"]

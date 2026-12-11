@@ -48,7 +48,8 @@ def test_most_specific_rule_wins():
     assert readers(rules, "hr/public/sub/slides.pdf") == ["group:finance"]  # file-name glob beats folder rule
     assert readers(rules, "hr/public/handbook.pdf") == ["group:hr"]  # exact path beats everything
     assert readers(rules, "sales/reports/q3/r.csv") == ["group:finance"]
-    assert readers(rules, "hr/reports/r.csv") == ["group:finance"]  # two folders deep beats one
+    # a literal folder prefix (hr/) beats a wildcard folder rule (*/reports/) however deep the wildcard reaches
+    assert readers(rules, "hr/reports/r.csv") == ["group:hr"]
 
 
 def test_equal_rank_rules_intersect_and_take_the_stricter_class():
@@ -153,8 +154,115 @@ def test_missing_manifest_fails_loudly_unless_allowed(tmp_path, deployment):
     users = {"omar": User("omar", "Omar", set(), hash_token("t"), admin=True), "sara": User("sara", "S", set(), "h")}
     h0, _, _ = make_harness(deployment, [])  # only for its router
     with pytest.raises(ConfigError, match=r"permissions manifest .* does not exist"):
-        Harness(Settings("Acme", "s", data, users), h0.router)
-    h = Harness(Settings("Acme", "s", data, users, allow_missing_permissions=True), h0.router)
+        Harness(Settings("Acme", "s", data, data.parent / "state", users), h0.router)
+    h = Harness(Settings("Acme", "s", data, data.parent / "state", users, allow_missing_permissions=True), h0.router)
     fid = h.catalogue.file_id_for("x.csv")
     assert not h.catalogue.can_read(fid, "sara", set())
     assert h.catalogue.can_read(fid, "omar", set(), admin=True)
+
+
+RESTRICTED_HR = {"owner": "hrd", "readers": ["group:hr"], "data_class": "restricted"}
+REPORTS = {"owner": "ops", "readers": ["*"], "data_class": "internal"}
+
+
+@pytest.mark.parametrize(
+    "wildcard", ["*/reports/", "*/reports/*", "**/reports/", "*/*/reports/", "*/reports/*.csv", "**/*.csv", "*"]
+)
+@pytest.mark.parametrize("path", ["hr/reports/pay.csv", "hr/2026/reports/pay.csv", "hr/a/b/reports/pay.csv"])
+def test_literal_department_folder_beats_any_wildcard_rule(wildcard, path):
+    covering = [
+        w
+        for w in ("*/reports/", "*/reports/*", "**/reports/", "*/*/reports/", "*/reports/*.csv", "**/*.csv", "*")
+        if PermissionsManifest({w: REPORTS}).access_for(path) is not None
+    ]
+    assert "**/*.csv" in covering and "*" in covering  # every path has wildcard rules competing with hr/
+    rules = {wildcard: REPORTS, "hr/": RESTRICTED_HR}
+    a = PermissionsManifest(rules).access_for(path)
+    # whether or not the wildcard also covers the path, the literal hr/ rule decides
+    assert a is not None and a.readers == ["group:hr"] and a.data_class == "restricted", (wildcard, path, a)
+
+
+def test_longer_literal_prefix_wins_then_depth():
+    rules = {
+        "hr/": RESTRICTED_HR,
+        "hr/*/reports/": FIN,  # literal prefix "hr", deeper than hr/
+        "hr/public/": EVERYONE,  # literal prefix "hr/public"
+        "*/*/*/deep/": REPORTS,  # deep, but no literal prefix
+    }
+    assert readers(rules, "hr/x/reports/r.csv") == ["group:finance"]  # same prefix as hr/, deeper
+    assert readers(rules, "hr/public/reports/r.csv") == ["*"]  # longer literal prefix beats the deeper wildcard
+    assert readers(rules, "hr/a/b/deep/r.csv") == ["group:hr"]  # any literal prefix beats a pure wildcard
+    assert readers(rules, "ops/a/b/deep/r.csv") == ["*"]
+    assert readers(rules, "hr/public/a.csv") == ["*"]
+
+
+def test_ties_resolve_to_the_more_restrictive_rule():
+    open_rule = {"owner": "a", "readers": ["*"], "data_class": "public"}
+    tight = {"owner": "b", "readers": ["group:x"], "data_class": "restricted"}
+    # same rank: two wildcard rules with the same shape
+    for order in ((open_rule, tight), (tight, open_rule)):
+        a = PermissionsManifest({"*/rep*/": order[0], "*/re*s/": order[1]}).access_for("d/reports/f.csv")
+        assert a is not None and a.readers == ["group:x"] and a.data_class == "restricted" and a.owner == "b"
+    # two limited reader lists keep only the readers both allow, at the higher class
+    a = PermissionsManifest(
+        {
+            "d/*.csv": {"owner": "a", "readers": ["group:x", "sara"], "data_class": "internal"},
+            "d/repo*": {"owner": "b", "readers": ["sara", "omar"], "data_class": "confidential"},
+        }
+    ).access_for("d/report.csv")
+    assert a is not None and a.readers == ["sara"] and a.data_class == "confidential"
+
+
+def test_readme_documents_the_precedence_order():
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    for phrase in (
+        "An exact file path beats every other rule",
+        "longer literal folder prefix wins",
+        "the deeper rule wins",
+        "most restrictive outcome",
+    ):
+        assert phrase in readme, phrase
+
+
+def _readme_permission_examples() -> dict:
+    """The JSON example block in the README's File permissions section."""
+    import re
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme[readme.index("### File permissions") :]
+    section = section[: section.index("\n### ", 1)]
+    blocks = re.findall(r"```json\n(.*?)```", section, re.S)
+    assert len(blocks) == 1, "the File permissions section holds exactly one JSON example"
+    return json.loads(blocks[0])
+
+
+def test_readme_permission_keys_are_relative_to_files_and_match_the_example_data():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "example" / "data"
+    files = sorted(str(p.relative_to(root / "files")) for p in (root / "files").rglob("*") if p.is_file())
+    assert files, "the example ships files"
+    examples = _readme_permission_examples()
+    shipped = json.loads((root / "permissions.json").read_text())
+    for key in [*examples, *shipped]:
+        assert not key.startswith("files/"), f"{key!r}: keys are relative to files/"
+        one = PermissionsManifest({key: examples.get(key) or shipped[key]})
+        covered = [f for f in files if one.access_for(f) is not None]
+        assert covered, f"README/example permission key {key!r} covers no file in example/data/files"
+
+
+def test_readme_inline_permission_keys_cover_the_example_file():
+    """Every backticked key in the README's key sentence covers example/data/files/finance/sales.csv."""
+    import re
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    sentence = readme[readme.index("A key is a file") : readme.index("Absolute paths, `..`")]
+    keys = re.findall(r"`([^`]+)`", sentence)
+    assert {"finance/sales.csv", "finance/", "finance/**", "finance/*.csv"} <= set(keys)
+    for key in keys:
+        m = PermissionsManifest({key: {"owner": "o", "readers": ["*"], "data_class": "internal"}})
+        assert m.access_for("finance/sales.csv") is not None, key

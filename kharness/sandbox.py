@@ -28,10 +28,14 @@ class Evidence:
 
     values: dict[str, object] = field(default_factory=dict)
     files: set[str] = field(default_factory=set)
+    # the column header of each table cell the model was shown: the exit check reads a ratio or percent unit from it
+    labels: dict[str, str] = field(default_factory=dict)
 
-    def record(self, pointer: str, value: object, file_id: str) -> None:
+    def record(self, pointer: str, value: object, file_id: str, label: str | None = None) -> None:
         self.values[pointer] = value
         self.files.add(file_id)
+        if label is not None:
+            self.labels[pointer] = label
 
 
 class Sandbox:
@@ -109,7 +113,7 @@ class Sandbox:
                                     "pointer": c.pointer,
                                 }
                             )
-                            self.evidence.record(c.pointer, c.value, fid)
+                            self.evidence.record(c.pointer, c.value, fid, col)
                             if len(out) >= MAX_HITS:
                                 return out
             for p in pf.paragraphs:
@@ -155,7 +159,7 @@ class Sandbox:
             for c in cols:
                 cell = row[idx[c]]
                 rec[c] = {"value": cell.value, "pointer": cell.pointer}
-                self.evidence.record(cell.pointer, cell.value, file_id)
+                self.evidence.record(cell.pointer, cell.value, file_id, c)
             rows.append(rec)
         return {"file_id": file_id, "sheet": t.sheet, "columns": cols, "rows": rows, "matched": matched}
 

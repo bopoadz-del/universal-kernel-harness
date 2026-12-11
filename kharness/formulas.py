@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, Valid
 ENTERPRISE = "enterprise"
 MAX_MAGNITUDE = 1e18  # every input, constant and intermediate result must stay within +/- this bound
 MAX_EXPONENT = 64
+MAX_EXPRESSION_CHARS = 2000  # longest expression accepted, in characters
 log = logging.getLogger("kharness.formulas")
 
 
@@ -63,6 +64,7 @@ class Formula:
     version: int = 1
     status: str = "active"  # active | pending_review | suspended
     review_note: str = ""
+    source: str = ""  # where the definition comes from (a standard, a publisher's definition, a policy)
 
     @property
     def qualified(self) -> str:
@@ -114,8 +116,9 @@ class FormulaSpec(_Spec):
     quantity: Identifier
     unit: Annotated[str, Field(min_length=1, max_length=40)]
     inputs: Annotated[list[FormulaInputSpec], Field(max_length=32)]
-    expression: Annotated[str, Field(min_length=1, max_length=2000)]
+    expression: Annotated[str, Field(min_length=1, max_length=MAX_EXPRESSION_CHARS)]
     tests: Annotated[list[FormulaTestSpec], Field(min_length=1, max_length=50)]
+    source: Annotated[str, Field(max_length=500)] = ""
 
     @model_validator(mode="after")
     def _unique_inputs(self) -> FormulaSpec:
@@ -134,6 +137,7 @@ class FormulaSpec(_Spec):
             expression=self.expression,
             tests=[FormulaTest(dict(t.inputs), t.expected, t.tolerance) for t in self.tests],
             author=author,
+            source=self.source.strip(),
         )
 
 
@@ -247,8 +251,8 @@ def _nesting(expr: str) -> int:
 def validate_expression(expr: str) -> ast.Expression:
     if not isinstance(expr, str) or not expr.strip():
         raise FormulaError("expression must be a non-empty string")
-    if len(expr) > 2000:
-        raise FormulaError("expression is longer than 2000 characters")
+    if len(expr) > MAX_EXPRESSION_CHARS:
+        raise FormulaError(f"expression is longer than {MAX_EXPRESSION_CHARS} characters")
     if _nesting(expr) > MAX_EXPRESSION_DEPTH:
         raise FormulaError(f"expression nests deeper than {MAX_EXPRESSION_DEPTH} levels")
     try:
@@ -359,6 +363,7 @@ class FormulaRegistry:
                 "unit": f.unit,
                 "inputs": [{"name": i.name, "unit": i.unit} for i in f.inputs],
                 "status": f.status,
+                "source": f.source,
             }
             for f in self.visible(user_id)
         ]

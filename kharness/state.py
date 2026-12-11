@@ -1,10 +1,12 @@
 """Saved state on disk: atomic writes, a schema version on every state file, migrations, and corrupt-file quarantine.
 
 Every state file is a JSON envelope ``{"schema_version": N, "kind": "...", "items": ...}``.
-Version 1 (releases up to 0.1.x) was the bare ``items`` value with no envelope; ``migrate`` upgrades it in memory and
+Version 1 (release 0.1.0, commit c8bb64c, which wrote no ``schema_version`` at all) was the bare ``items`` value with
+no envelope. Version 2 was introduced by commit 083b5c7 (never released; there is no 0.2 release) and is what 0.3.0
+reads and writes. ``migrate`` upgrades a version-1 file in memory and
 ``read_state`` first copies the version-1 file to ``<name>.v1.bak``, so the upgrade can be undone.
 
-Going back: a 0.1.x release cannot read a version-2 file. ``downgrade_state_dir`` (``kharness migrate-state --down``)
+Going back: release 0.1.0 cannot read a version-2 file. ``downgrade_state_dir`` (``kharness migrate-state --down``)
 rewrites every state file as version 1 (bare items, only the fields version 1 knew), or restores the ``.v1.bak``
 copies, keeping the version-2 files as ``<name>.v2.bak``. A file from a newer schema than this release knows is
 still loaded (unknown fields are ignored, with a warning).
@@ -140,7 +142,7 @@ def read_state(path: Path, kind: str, parse: Callable[[Any], Any]) -> Any | None
 
 # ---------------------------------------------------------------- going back to schema version 1
 STATE_FILES = {"formulas.json": "formulas", "kernels.json": "kernels", "permissions.json": "permissions"}
-# the record fields schema version 1 (kharness 0.1.x) knew; a 0.1.x release fails on any other field
+# the record fields schema version 1 (kharness 0.1.0) knew; release 0.1.0 fails on any other field
 V1_FORMULA: tuple[str, ...] = ("name", "namespace", "quantity", "unit", "inputs", "expression", "tests", "author")
 V1_FORMULA += ("version", "status", "review_note")
 V1_FORMULA_INPUT = ("name", "unit", "min", "max")

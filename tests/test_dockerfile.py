@@ -26,6 +26,8 @@ def _load() -> ModuleType:
 
 
 ci = _load()
+PINNED_X = "x@sha256:" + "0" * 64
+PINNED_Y = "y@sha256:" + "1" * 64
 
 
 def test_shipped_dockerfile_passes() -> None:
@@ -65,33 +67,33 @@ def test_healthcheck_targets_the_real_liveness_route(deployment: Path) -> None:
 @pytest.mark.parametrize(
     ("dockerfile", "message"),
     [
-        ("FROM x\nUSER 10001\nHEALTHCHECK CMD curl -f http://l/api/health\n", None),
-        ("FROM x\nHEALTHCHECK CMD curl -f http://l/api/health\n", "no USER"),
-        ("FROM x\nUSER root\nHEALTHCHECK CMD curl http://l/api/health\n", "runs as root"),
-        ("FROM x\nUSER 0:0\nHEALTHCHECK CMD curl http://l/api/health\n", "runs as root"),
-        ("FROM x\nUSER app\nHEALTHCHECK CMD curl http://l/api/health\n", "not a numeric uid"),
+        ("FROM {X}\nUSER 10001\nHEALTHCHECK CMD curl -f http://l/api/health\n", None),
+        ("FROM {X}\nHEALTHCHECK CMD curl -f http://l/api/health\n", "no USER"),
+        ("FROM {X}\nUSER root\nHEALTHCHECK CMD curl http://l/api/health\n", "runs as root"),
+        ("FROM {X}\nUSER 0:0\nHEALTHCHECK CMD curl http://l/api/health\n", "runs as root"),
+        ("FROM {X}\nUSER app\nHEALTHCHECK CMD curl http://l/api/health\n", "not a numeric uid"),
         # a later stage starts as root again even if an earlier one set USER
-        ("FROM x AS b\nUSER 10001\nFROM y\nHEALTHCHECK CMD curl http://l/api/health\n", "no USER"),
+        ("FROM {X} AS b\nUSER 10001\nFROM {Y}\nHEALTHCHECK CMD curl http://l/api/health\n", "no USER"),
         (
-            "FROM x\nUSER 1\nRUN pip install -r r.txt\nHEALTHCHECK CMD curl http://l/api/health\n",
+            "FROM {X}\nUSER 1\nRUN pip install -r r.txt\nHEALTHCHECK CMD curl http://l/api/health\n",
             "without --require-hashes",
         ),
         (
-            "FROM x\nUSER 1\nRUN apt-get update && \\\n  python -m pip install foo\nHEALTHCHECK CMD curl http://l/api/health\n",
+            "FROM {X}\nUSER 1\nRUN apt-get update && \\\n  python -m pip install foo\nHEALTHCHECK CMD curl http://l/api/health\n",
             "without --require-hashes",
         ),
-        ("FROM x\nUSER 1\nENV PIP_REQUIRE_HASHES=0\nHEALTHCHECK CMD curl http://l/api/health\n", "hash checking off"),
+        ("FROM {X}\nUSER 1\nENV PIP_REQUIRE_HASHES=0\nHEALTHCHECK CMD curl http://l/api/health\n", "hash checking off"),
         (
-            "FROM x\nUSER 1\nRUN pip install --require-hashes --no-require-hashes -r r\nHEALTHCHECK CMD x /api/health\n",
+            "FROM {X}\nUSER 1\nRUN pip install --require-hashes --no-require-hashes -r r\nHEALTHCHECK CMD x /api/health\n",
             "hash checking off",
         ),
-        ("FROM x\nUSER 1\nHEALTHCHECK CMD curl http://l/api/ready\n", "expected the liveness route"),
-        ("FROM x\nUSER 1\nHEALTHCHECK CMD curl http://l/\n", "expected the liveness route"),
-        ("FROM x\nUSER 1\n", "no HEALTHCHECK"),
+        ("FROM {X}\nUSER 1\nHEALTHCHECK CMD curl http://l/api/ready\n", "expected the liveness route"),
+        ("FROM {X}\nUSER 1\nHEALTHCHECK CMD curl http://l/\n", "expected the liveness route"),
+        ("FROM {X}\nUSER 1\n", "no HEALTHCHECK"),
     ],
 )
 def test_checker_catches_each_fault(dockerfile: str, message: str | None) -> None:
-    problems = ci.check_dockerfile(dockerfile)
+    problems = ci.check_dockerfile(dockerfile.replace("{X}", PINNED_X).replace("{Y}", PINNED_Y))
     if message is None:
         assert problems == []
     else:
@@ -117,7 +119,7 @@ def test_cli_exit_codes(tmp_path: Path) -> None:
         [sys.executable, str(script), "--dockerfile", str(bad)], capture_output=True, text=True, check=False
     )
     assert r.returncode == 1
-    assert r.stdout.count("FAIL:") == 3
+    assert r.stdout.count("FAIL:") == 4  # unpinned FROM, unhashed pip install, no USER, no HEALTHCHECK
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
@@ -132,3 +134,90 @@ def test_built_image_if_present() -> None:
     if out.returncode != 0:
         pytest.skip("no kharness:repro1 image built here")
     assert ci.check_image_config(json.loads(out.stdout)) == []
+
+
+DIGEST = "@sha256:" + "a" * 64
+TAIL = "USER 10001\nHEALTHCHECK CMD curl http://l/api/health\n"
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "ok"),
+    [
+        (f"FROM python:3.12-slim{DIGEST}\n", True),
+        (f"FROM python{DIGEST} AS base\n", True),
+        (f"FROM --platform=linux/amd64 python:3.12{DIGEST}\n", True),
+        (f"ARG IMG=python:3.12-slim{DIGEST}\nFROM ${{IMG}} AS b\nFROM ${{IMG}}\n", True),
+        (f"ARG IMG=python:3.12-slim{DIGEST}\nFROM $IMG\n", True),
+        (f"FROM python{DIGEST} AS builder\nFROM builder\n", True),  # an earlier stage, not an image
+        ("FROM scratch\n", True),
+        ("FROM python:3.12-slim\n", False),  # a tag only
+        ("FROM python\n", False),
+        ("FROM python@sha256:abc\n", False),  # not a full digest
+        (f"FROM python:3.12{DIGEST.upper()}\n", False),
+        ("ARG IMG=python:3.12-slim\nFROM ${IMG}\n", False),  # the ARG default is a tag
+        ("FROM ${IMG}\n", False),  # no default: nothing pinned
+        (f"FROM python{DIGEST} AS b\nFROM node:20\n", False),  # every FROM, not just the first
+        (f"FROM python{DIGEST}\nARG IMG=x{DIGEST}\nFROM ${{IMG}}\n", False),  # an ARG after FROM is not global
+    ],
+)
+def test_every_from_must_be_pinned_by_digest(dockerfile: str, ok: bool) -> None:
+    problems = [p for p in ci.check_dockerfile(dockerfile + TAIL) if "pinned by @sha256" in p]
+    assert (problems == []) is ok, problems
+
+
+def test_shipped_dockerfile_pins_every_from() -> None:
+    assert ci.from_problems(DOCKERFILE) == []
+    unpinned = DOCKERFILE.replace("@sha256:", "#sha256-removed:")
+    assert ci.from_problems(unpinned), "removing the digest must fail the check"
+
+
+def test_probe_report_checks() -> None:
+    clean = {"site": ["/usr/local/lib/python3.12/site-packages"], "found": [], "on_path": []}
+    assert ci.probe_problems(clean) == []
+    pip_left = dict(clean, found=["/usr/local/lib/python3.12/site-packages/pip"])
+    assert any("pip" in p for p in ci.probe_problems(pip_left))
+    st = dict(clean, found=["/usr/local/lib/python3.12/site-packages/setuptools-70.0.0.dist-info"])
+    assert any("setuptools" in p for p in ci.probe_problems(st))
+    assert ci.probe_problems(dict(clean, on_path=["/usr/local/bin/pip3"]))
+    assert ci.probe_problems({"site": [], "found": [], "on_path": []})  # nothing inspected is not a pass
+
+
+def _docker_ok() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    return subprocess.run(["docker", "info"], capture_output=True, check=False).returncode == 0
+
+
+def _build(tmp_path: Path, dockerfile: str, tag: str) -> bool:
+    (tmp_path / "Dockerfile").write_text(dockerfile)
+    r = subprocess.run(["docker", "build", "-q", "-t", tag, str(tmp_path)], capture_output=True, text=True, check=False)
+    return r.returncode == 0
+
+
+@pytest.mark.skipif(not _docker_ok(), reason="needs a docker daemon")
+def test_image_contents_probe_on_real_images(tmp_path: Path) -> None:
+    """The probe runs in the image: a base python image (pip inside) fails, the same image with pip removed passes."""
+    base = next(a for w, a in ci.instructions(DOCKERFILE) if w == "ARG" and a.startswith("PYTHON_IMAGE=")).split(
+        "=", 1
+    )[1]
+    if subprocess.run(["docker", "image", "inspect", base], capture_output=True, check=False).returncode != 0:
+        pytest.skip("base image not present locally (no registry pull in tests)")
+    with_pip = "kharness-checker-test:with-pip"
+    without = "kharness-checker-test:without-pip"
+    try:
+        assert _build(tmp_path, f"FROM {base}\n", with_pip)
+        problems = ci.check_image_contents(with_pip)
+        assert any("site-packages" in p and "pip" in p for p in problems), problems
+        cleaned = f"FROM {base}\nRUN python -m pip uninstall --yes pip setuptools wheel; rm -f /usr/local/bin/pip*\n"
+        assert _build(tmp_path, cleaned, without)
+        assert ci.check_image_contents(without) == []
+    finally:
+        subprocess.run(["docker", "rmi", "-f", with_pip, without], capture_output=True, check=False)
+
+
+@pytest.mark.skipif(not _docker_ok(), reason="needs a docker daemon")
+def test_built_image_holds_no_packaging_tool() -> None:
+    """When CI's image (kharness:repro1) is around, it passes the full --image check, contents included."""
+    if subprocess.run(["docker", "image", "inspect", "kharness:repro1"], capture_output=True, check=False).returncode:
+        pytest.skip("no kharness:repro1 image built here")
+    assert ci.check_image_contents("kharness:repro1") == []

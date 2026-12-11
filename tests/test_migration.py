@@ -1,5 +1,5 @@
 """State migration both ways: v1 files are backed up before the upgrade, and `migrate-state --down` gives a
-0.1.x release files it can load."""
+release 0.1.0 files it can load."""
 
 import json
 from dataclasses import dataclass, field
@@ -7,7 +7,14 @@ from dataclasses import dataclass, field
 import pytest
 
 from kharness import cli
-from kharness.state import SCHEMA_VERSION, StateError, downgrade_state_dir, upgrade_state_dir
+from kharness.state import (
+    SCHEMA_VERSION,
+    STATE_FILES,
+    StateError,
+    downgrade_state_dir,
+    to_v1,
+    upgrade_state_dir,
+)
 
 from .conftest import make_harness
 from .test_hardening import write_cfg
@@ -15,7 +22,7 @@ from .test_hardening import write_cfg
 NAMES = ("formulas.json", "kernels.json", "permissions.json")
 
 
-# The record shapes release 0.1.x loaded with Formula(**d) / Kernel(**d): any field it did not know was a TypeError.
+# The record shapes release 0.1.0 loaded with Formula(**d) / Kernel(**d): any field it did not know was a TypeError.
 @dataclass
 class V1Input:
     name: str
@@ -74,7 +81,7 @@ class V1Kernel:
 
 
 def load_like_release_0_1(state_dir):
-    """What kharness 0.1.x did with each state file: json.loads and build its records, strictly."""
+    """What kharness 0.1.0 did with each state file: json.loads and build its records, strictly."""
     formulas = json.loads((state_dir / "formulas.json").read_text())
     for d in formulas:
         d = dict(d)
@@ -92,9 +99,10 @@ def load_like_release_0_1(state_dir):
 
 
 def make_v1(h):
+    """Write each state file the way release 0.1.0 did: the bare items, with only the fields it knew."""
     for name in NAMES:
         p = h.state_dir / name
-        p.write_text(json.dumps(json.loads(p.read_text())["items"]))
+        p.write_text(json.dumps(to_v1(STATE_FILES[name], json.loads(p.read_text())["items"])))
 
 
 def test_current_state_crashes_the_old_loader_and_down_fixes_it(deployment):

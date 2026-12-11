@@ -1,4 +1,5 @@
 [{"name": "net_margin", "namespace": "enterprise", "quantity": "net_margin", "unit": "ratio",
   "inputs": [{"name": "revenue", "unit": "SAR", "min": 0}, {"name": "cost", "unit": "SAR", "min": 0}],
   "expression": "(revenue - cost) / revenue",
-  "tests": [{"inputs": {"revenue": 100, "cost": 75}, "expected": 0.25}], "author": "finance"}]
+  "tests": [{"inputs": {"revenue": 100, "cost": 75}, "expected": 0.25}], "author": "finance",
+  "source": "Synthetic test data: the example's sales file is an invented two-row demo, not a published dataset. The definition is the standard net margin, (revenue - cost) / revenue; the test case is arithmetic, not a published figure."}]

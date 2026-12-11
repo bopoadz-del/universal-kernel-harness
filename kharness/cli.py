@@ -58,7 +58,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     v.add_argument("--config", default="harness.json")
     m = sub.add_parser("migrate-state", help="upgrade the state files to this release's schema, or --down to v1")
     m.add_argument("--config", default="harness.json")
-    m.add_argument("--down", action="store_true", help="rewrite the state as schema version 1 (kharness 0.1.x)")
+    m.add_argument("--down", action="store_true", help="rewrite the state as schema version 1 (kharness 0.1.0)")
     m.add_argument("--from-backup", action="store_true", help="with --down: restore the .v1.bak copies instead")
     args = p.parse_args(argv)
     try:

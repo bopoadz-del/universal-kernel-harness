@@ -122,3 +122,106 @@ def test_orchestrator_ready_follows_keys(monkeypatch):
     assert orchestrator_ready(cfg) == ["l"]
     monkeypatch.setenv("KH_T_KEY", "k")
     assert orchestrator_ready(cfg) == ["c", "l"]
+
+
+@pytest.mark.parametrize("field", ["enterprise_name", "scope", "data_dir"])
+@pytest.mark.parametrize("value", [" ", "   ", "\t\n", ""])
+def test_blank_names_are_rejected(field, value):
+    with pytest.raises(ConfigError, match=rf"{field}: .*(empty|at least 1)"):
+        parse_config(dict(GOOD, **{field: value}))
+
+
+@pytest.mark.parametrize(
+    ("data_dir", "state_dir"),
+    [
+        ("data", "data"),
+        ("data", "data/state"),
+        ("data", "./data/runtime/"),
+        ("data", "other/../data/state"),
+        (".", "state"),
+        ("/srv/kh/data", "/srv/kh/data/state"),
+        ("/srv/kh/data/", "/srv/kh/data"),
+    ],
+)
+def test_state_dir_inside_data_dir_is_rejected_by_the_schema(data_dir, state_dir):
+    with pytest.raises(ConfigError, match=r"state_dir .* is inside data_dir"):
+        parse_config(dict(GOOD, data_dir=data_dir, state_dir=state_dir))
+
+
+@pytest.mark.parametrize(("data_dir", "state_dir"), [("data", "state"), ("data", "data-state"), ("data", "../state")])
+def test_state_dir_beside_data_dir_is_accepted(data_dir, state_dir):
+    assert parse_config(dict(GOOD, data_dir=data_dir, state_dir=state_dir)).state_dir == state_dir
+
+
+def test_state_dir_inside_data_dir_is_rejected_at_load(tmp_path, deployment, monkeypatch):
+    # absolute data_dir with a relative state_dir: only the resolved paths can tell; KHARNESS_STATE_DIR too
+    monkeypatch.delenv("KHARNESS_STATE_DIR", raising=False)
+    cfg = dict(GOOD, data_dir=str(deployment), state_dir=str(Path(deployment.name) / "state"))
+    (deployment.parent / "h.json").write_text(json.dumps(cfg))
+    with pytest.raises(ConfigError, match="inside the read-only data_dir"):
+        load_config(deployment.parent / "h.json")
+    monkeypatch.setenv("KHARNESS_STATE_DIR", str(deployment / "files"))
+    (tmp_path / "h2.json").write_text(json.dumps(dict(GOOD, data_dir=str(deployment))))
+    with pytest.raises(ConfigError, match="inside the read-only data_dir"):
+        load_config(tmp_path / "h2.json")
+    # a symlink that leads into data_dir is caught too
+    link = tmp_path / "sneaky"
+    link.symlink_to(deployment / "kernels")
+    monkeypatch.setenv("KHARNESS_STATE_DIR", str(link))
+    with pytest.raises(ConfigError, match="inside the read-only data_dir"):
+        load_config(tmp_path / "h2.json")
+    assert not (deployment / "files" / "audit.jsonl").exists()
+
+
+def test_harness_refuses_a_state_dir_inside_data_dir(deployment):
+    from kharness.harness import Harness, Settings
+
+    from .conftest import make_harness
+
+    h0, _, _ = make_harness(deployment, [])
+    for inside in (deployment, deployment / "state", deployment / "files" / "x"):
+        with pytest.raises(ConfigError, match="inside the read-only data_dir"):
+            Harness(Settings("Acme", "s", deployment, inside), h0.router)
+    assert not (deployment / "state").exists() and not (deployment / "files" / "x").exists()
+
+
+def test_a_full_session_never_writes_into_data_dir(deployment):
+    """Boot, upload, approve a formula, answer, restart: the data_dir tree is byte-for-byte unchanged."""
+    import hashlib
+
+    from fastapi.testclient import TestClient
+
+    from kharness.api import create_app
+
+    from .conftest import make_harness
+    from .test_end_to_end import SCOPE_OK
+
+    def snapshot() -> dict[str, str]:
+        return {
+            str(p.relative_to(deployment)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(deployment.rglob("*"))
+            if p.is_file()
+        } | {str(p.relative_to(deployment)) + "/": "dir" for p in deployment.rglob("*") if p.is_dir()}
+
+    before = snapshot()
+    draft = {
+        "name": "cost_ratio",
+        "quantity": "cost_ratio",
+        "unit": "ratio",
+        "inputs": [{"name": "spend", "unit": "SAR"}, {"name": "budget", "unit": "SAR"}],
+        "expression": "spend / budget",
+        "tests": [{"inputs": {"spend": 50, "budget": 100}, "expected": 0.5}],
+    }
+    h, _, _ = make_harness(deployment, [SCOPE_OK, [("propose_formula", draft)], "Staged."])
+    c = TestClient(create_app(h))
+    auth = {"Authorization": "Bearer sara-token"}
+    r = c.post("/api/files", headers=auth, files={"file": ("b.csv", b"a,b\n1,2\n", "text/csv")})
+    assert r.status_code == 200, r.text
+    assert c.post("/api/ask", headers=auth, json={"question": "Make a formula"}).status_code == 200
+    (d,) = c.get("/api/formulas", headers=auth).json()["drafts"]
+    assert c.post(f"/api/formulas/drafts/{d['draft_id']}/approve", headers=auth).status_code == 200
+    h.save_state()
+    h2, _, _ = make_harness(deployment, [])  # restart on the same dirs
+    assert h2.registry.get("user.sara.cost_ratio").expression == "spend / budget"
+    assert (deployment.parent / "state" / "uploads" / "sara" / "b.csv").exists()
+    assert snapshot() == before

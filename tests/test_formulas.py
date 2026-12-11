@@ -222,3 +222,26 @@ def test_saved_user_formula_failing_recheck_is_suspended_not_fatal():
     r2 = FormulaRegistry()
     r2.load(dumped)
     assert r2.get("user.u1.pct").status == "suspended" and "re-check" in r2.get("user.u1.pct").review_note
+
+
+def test_expression_length_limit_is_exactly_2000_characters():
+    from kharness.formulas import MAX_EXPRESSION_CHARS, FormulaSpec, validate_expression
+
+    assert MAX_EXPRESSION_CHARS == 2000
+    at_limit = "max(" + ",".join(["1"] * 998) + ")"  # 2000 characters, shallow, parses
+    assert len(at_limit) == 2000
+    validate_expression(at_limit)
+    over = at_limit + " "
+    assert len(over) == 2001
+    with pytest.raises(FormulaError, match="longer than 2000 characters"):
+        validate_expression(over)
+    spec = {
+        "name": "long",
+        "quantity": "long",
+        "unit": "count",
+        "inputs": [],
+        "tests": [{"inputs": {}, "expected": 1}],
+    }
+    assert FormulaSpec.model_validate({**spec, "expression": at_limit}).expression == at_limit
+    with pytest.raises(ValueError, match="2000"):
+        FormulaSpec.model_validate({**spec, "expression": over})

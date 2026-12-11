@@ -66,6 +66,20 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: '"true" when /<stack>/GEMINI_API_KEY exists in SSM and should be injected.'
+  ExistingFileSystemId:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(fs-[0-9a-f]{8,40})?$'
+    Description: >-
+      Empty: the stack creates the state file system. Set: the stack mounts this retained file system instead (the
+      one an earlier, deleted stack left behind); scripts/deploy_aws.sh fills it when it recreates a stack.
+  ExistingLogGroupName:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(/[A-Za-z0-9_./#-]{1,510})?$'
+    Description: >-
+      Empty: the stack creates the log group. Set: the stack logs to this retained log group instead;
+      scripts/deploy_aws.sh fills it when it recreates a stack.
 
 Conditions:
   HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
@@ -73,10 +87,16 @@ Conditions:
   UseAnthropic: !Equals [!Ref AnthropicKey, "true"]
   UseOpenAI: !Equals [!Ref OpenAIKey, "true"]
   UseGemini: !Equals [!Ref GeminiKey, "true"]
+  CreateFileSystem: !Equals [!Ref ExistingFileSystemId, ""]
+  CreateLogGroup: !Equals [!Ref ExistingLogGroupName, ""]
 
 Resources:
   LogGroup:
     Type: AWS::Logs::LogGroup
+    Condition: CreateLogGroup
+    # the log history outlives the stack: deleting or replacing the stack keeps the group (reattached on recreate)
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: !Sub /ecs/${AWS::StackName}
       RetentionInDays: !Ref LogRetentionDays
@@ -128,7 +148,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
-                Resource: !GetAtt FileSystem.Arn
+                Resource: !If
+                  - CreateFileSystem
+                  - !GetAtt FileSystem.Arn
+                  - !Sub arn:${AWS::Partition}:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/${ExistingFileSystemId}
                 Condition:
                   StringEquals:
                     elasticfilesystem:AccessPointArn: !GetAtt AccessPoint.Arn
@@ -171,6 +194,7 @@ Resources:
 
   FileSystem:
     Type: AWS::EFS::FileSystem
+    Condition: CreateFileSystem
     # the audit log, uploads, approved formulas and kernels live here: never deleted or replaced by a stack change
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
@@ -186,21 +210,21 @@ Resources:
   MountTargetA:
     Type: AWS::EFS::MountTarget
     Properties:
-      FileSystemId: !Ref FileSystem
+      FileSystemId: !If [CreateFileSystem, !Ref FileSystem, !Ref ExistingFileSystemId]
       SubnetId: !Select [0, !Ref SubnetIds]
       SecurityGroups: [!Ref FileSystemSecurityGroup]
 
   MountTargetB:
     Type: AWS::EFS::MountTarget
     Properties:
-      FileSystemId: !Ref FileSystem
+      FileSystemId: !If [CreateFileSystem, !Ref FileSystem, !Ref ExistingFileSystemId]
       SubnetId: !Select [1, !Ref SubnetIds]
       SecurityGroups: [!Ref FileSystemSecurityGroup]
 
   AccessPoint:
     Type: AWS::EFS::AccessPoint
     Properties:
-      FileSystemId: !Ref FileSystem
+      FileSystemId: !If [CreateFileSystem, !Ref FileSystem, !Ref ExistingFileSystemId]
       # the image runs as 10001:10001; the access point forces that identity and owns the state root
       PosixUser:
         Uid: "10001"
@@ -292,7 +316,7 @@ Resources:
       Volumes:
         - Name: state
           EFSVolumeConfiguration:
-            FilesystemId: !Ref FileSystem
+            FilesystemId: !If [CreateFileSystem, !Ref FileSystem, !Ref ExistingFileSystemId]
             TransitEncryption: ENABLED
             AuthorizationConfig:
               AccessPointId: !Ref AccessPoint
@@ -336,7 +360,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options:
-              awslogs-group: !Ref LogGroup
+              awslogs-group: !If [CreateLogGroup, !Ref LogGroup, !Ref ExistingLogGroupName]
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: kharness
 
@@ -390,6 +414,7 @@ Outputs:
     Value: !GetAtt Service.Name
   FileSystemId:
     Description: State file system (retained if the stack is deleted)
-    Value: !Ref FileSystem
+    Value: !If [CreateFileSystem, !Ref FileSystem, !Ref ExistingFileSystemId]
   LogGroupName:
-    Value: !Ref LogGroup
+    Description: Log group (retained if the stack is deleted)
+    Value: !If [CreateLogGroup, !Ref LogGroup, !Ref ExistingLogGroupName]

@@ -1,4 +1,5 @@
 {"name": "regional_margin", "purpose": "Net margin for one region and month", "when_to_use": "Any question about a region's margin",
  "steps": ["Find the sales file with the catalogue", "Read revenue_sar and cost_sar for the region and month", "Call enterprise.net_margin"],
  "examples": [{"formula": "enterprise.net_margin", "inputs": {"revenue": 1200000, "cost": 900000}, "expected": 0.25}],
- "author": "finance"}
+ "author": "finance",
+ "source": "Synthetic test data: the worked example uses the Riyadh row of the invented demo file finance/sales.csv (revenue 1,200,000, cost 900,000); the expected 0.25 is computed, not taken from a publication."}

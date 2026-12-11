@@ -163,7 +163,8 @@ def test_create_from_nothing_deploys_the_archive_by_digest(env: Env) -> None:
     assert st["params"]["/kernel-harness/deploy/current-image"]["Value"] == p["ImageUri"]
     assert "/kernel-harness/deploy/previous-image" not in st["params"]
     # the archive was loaded, checked, tagged and pushed; nothing was built here
-    assert env.docker_ops() == ["version", "load", "image", "image", "login", "tag", "push"]
+    # (image inspect: id, then config; run: the image-contents probe of scripts/check_image.py)
+    assert env.docker_ops() == ["version", "load", "image", "image", "run", "login", "tag", "push"]
     ops = env.aws_ops()
     assert ops.index("cloudformation create-change-set") < ops.index("cloudformation execute-change-set")
     assert "cloudformation wait stack-create-complete" in ops
@@ -681,3 +682,254 @@ def test_deploy_lib_reuse_params(tmp_path: Path) -> None:
         {"ParameterKey": "ImageUri", "ParameterValue": "new@sha256:1"},
     ]
     assert oct(out.stat().st_mode & 0o777) == "0o600"
+
+
+# ---------------------------------------------------------------- recreate: never silently lose state
+
+FS_OLD = "fs-0000000a"
+LG = "/ecs/kernel-harness"
+
+
+def failed_stack(env: Env, status: str, *, deployed_before: bool, holds_state: bool) -> None:
+    """A stack in `status`; deployed_before: it once reached CREATE/UPDATE_COMPLETE; holds_state: its file system
+    and log group exist (created by it, kept by DeletionPolicy Retain)."""
+    resources = []
+    if holds_state:
+        resources = [
+            {
+                "LogicalResourceId": "FileSystem",
+                "ResourceType": "AWS::EFS::FileSystem",
+                "PhysicalResourceId": FS_OLD,
+                "ResourceStatus": "DELETE_SKIPPED" if status.startswith("ROLLBACK") else "CREATE_COMPLETE",
+            },
+            {
+                "LogicalResourceId": "LogGroup",
+                "ResourceType": "AWS::Logs::LogGroup",
+                "PhysicalResourceId": LG,
+                "ResourceStatus": "DELETE_SKIPPED" if status.startswith("ROLLBACK") else "CREATE_COMPLETE",
+            },
+            {
+                "LogicalResourceId": "Service",
+                "ResourceType": "AWS::ECS::Service",
+                "PhysicalResourceId": "svc",
+                "ResourceStatus": "DELETE_FAILED",
+            },
+        ]
+    events = ["CREATE_IN_PROGRESS"] + (["CREATE_COMPLETE", "UPDATE_COMPLETE"] if deployed_before else []) + [status]
+    params = {"ImageUri": f"{REPO}@{digest(1)}"} if deployed_before else {}
+    env.update_state(
+        repos=["kernel-harness"],
+        images={"kernel-harness": {"old1": digest(1)}},
+        stack={"StackStatus": status, "Parameters": params, "resources": resources, "events": events},
+        file_systems=[{"FileSystemId": FS_OLD, "Name": "kernel-harness-state"}] if holds_state else [],
+        log_groups=[LG] if holds_state else [],
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "deployed_before", "holds_state"),
+    [
+        ("DELETE_FAILED", True, True),
+        ("DELETE_FAILED", True, False),
+        ("ROLLBACK_COMPLETE", False, True),  # a failed first create that already made the (retained) state
+        ("ROLLBACK_FAILED", False, True),
+    ],
+)
+def test_recreating_a_stack_that_holds_state_is_destructive(env: Env, status, deployed_before, holds_state) -> None:
+    failed_stack(env, status, deployed_before=deployed_before, holds_state=holds_state)
+    plan = env.run("plan")
+    assert plan.returncode == 0, plan.stderr
+    assert "DESTRUCTIVE Delete and recreate stack kernel-harness" in plan.stdout
+    assert "creation failed" not in plan.stdout  # not called a failed creation
+    if deployed_before:
+        assert "it was deployed before" in plan.stdout
+    if holds_state:
+        assert f"it holds state file system {FS_OLD}" in plan.stdout and f"log group {LG}" in plan.stdout
+        assert f"kept: the state file system {FS_OLD} and log group {LG} are retained and reattached" in plan.stdout
+    assert "apply will refuse unless KHARNESS_ALLOW_DESTRUCTIVE=1" in plan.stdout
+    assert "cloudformation delete-stack" not in env.aws_ops()
+
+    r = env.run("apply")
+    assert r.returncode == 1
+    assert "DESTRUCTIVE" in r.stderr and "KHARNESS_ALLOW_DESTRUCTIVE=1" in r.stderr
+    assert "cloudformation delete-stack" not in env.aws_ops()
+    assert "push" not in env.docker_ops()  # refused before anything was pushed or written
+    assert env.get_state()["stack"]["StackStatus"] == status
+
+    r = env.run("apply", KHARNESS_ALLOW_DESTRUCTIVE="1")
+    assert r.returncode == 0, r.stderr
+    st = env.get_state()
+    assert st["stack"]["StackStatus"] == "CREATE_COMPLETE"
+    deletes = [c["argv"] for c in env.calls() if c.get("argv", [])[:2] == ["cloudformation", "delete-stack"]]
+    assert len(deletes) == 1
+    if status == "DELETE_FAILED" and holds_state:
+        assert deletes[0][deletes[0].index("--retain-resources") + 1 :][:2] == ["FileSystem", "LogGroup"]
+    p = env.stack_params()
+    if holds_state:
+        # the retained file system and log group are reattached: no new, empty file system
+        assert p["ExistingFileSystemId"] == FS_OLD and p["ExistingLogGroupName"] == LG
+        assert st["file_systems"] == [{"FileSystemId": FS_OLD, "Name": "kernel-harness-state"}]
+        assert st["log_groups"] == [LG]
+        assert f"mounts the retained state file system {FS_OLD}" in r.stdout
+
+
+def test_delete_failed_stack_keeps_state_even_without_a_retain_policy(env: Env) -> None:
+    """An old stack whose template had no Retain policy: --retain-resources still keeps both."""
+    failed_stack(env, "DELETE_FAILED", deployed_before=True, holds_state=True)
+    env.update_state(no_retain_policy=["FileSystem", "LogGroup"])
+    r = env.run("apply", KHARNESS_ALLOW_DESTRUCTIVE="1")
+    assert r.returncode == 0, r.stderr
+    st = env.get_state()
+    assert [f["FileSystemId"] for f in st["file_systems"]] == [FS_OLD] and st["log_groups"] == [LG]
+    assert env.stack_params()["ExistingFileSystemId"] == FS_OLD
+
+
+def test_failed_first_create_without_state_is_not_destructive(env: Env) -> None:
+    failed_stack(env, "ROLLBACK_COMPLETE", deployed_before=False, holds_state=False)
+    plan = env.run("plan")
+    assert "DESTRUCTIVE" not in plan.stdout and "holds no state" in plan.stdout
+    r = env.run("apply")
+    assert r.returncode == 0, r.stderr
+    p = env.stack_params()
+    assert p["ExistingFileSystemId"] == "" and p["ExistingLogGroupName"] == ""  # the stack makes its own
+
+
+def test_create_reattaches_state_a_deleted_stack_left_behind(env: Env) -> None:
+    env.update_state(file_systems=[{"FileSystemId": FS_OLD, "Name": "kernel-harness-state"}], log_groups=[LG])
+    plan = env.run("plan")
+    assert plan.returncode == 0, plan.stderr
+    assert f"mounts the retained state file system {FS_OLD}" in plan.stdout
+    r = env.run("apply")
+    assert r.returncode == 0, r.stderr  # the retained log group name does not collide with a new one
+    p = env.stack_params()
+    assert p["ExistingFileSystemId"] == FS_OLD and p["ExistingLogGroupName"] == LG
+    assert len(env.get_state()["file_systems"]) == 1
+
+
+def test_create_refuses_two_candidate_file_systems(env: Env) -> None:
+    env.update_state(
+        file_systems=[
+            {"FileSystemId": FS_OLD, "Name": "kernel-harness-state"},
+            {"FileSystemId": "fs-0000000b", "Name": "kernel-harness-state"},
+        ]
+    )
+    r = env.run("apply")
+    assert r.returncode == 2 and "KHARNESS_EXISTING_FILE_SYSTEM_ID" in r.stderr
+    r = env.run("apply", KHARNESS_EXISTING_FILE_SYSTEM_ID="fs-0000000b")
+    assert r.returncode == 0, r.stderr
+    assert env.stack_params()["ExistingFileSystemId"] == "fs-0000000b"
+
+
+def test_create_refuses_a_missing_retained_file_system(env: Env) -> None:
+    r = env.run("apply", KHARNESS_EXISTING_FILE_SYSTEM_ID="fs-0000dead")
+    assert r.returncode == 2 and "does not exist" in r.stderr
+    assert "cloudformation create-change-set" not in env.aws_ops()
+
+
+def test_update_keeps_the_reattached_file_system(env: Env) -> None:
+    deployed(
+        env,
+        {"old1": digest(1), "abc123": digest(2)},
+        current="old1",
+        ExistingFileSystemId=FS_OLD,
+        ExistingLogGroupName=LG,
+    )
+    r = env.run("apply")
+    assert r.returncode == 0, r.stderr
+    p = env.stack_params()
+    assert p["ExistingFileSystemId"] == FS_OLD and p["ExistingLogGroupName"] == LG
+
+
+# ---------------------------------------------------------------- digest-only deploys
+
+
+def test_apply_refuses_a_non_digest_image_reference(env: Env) -> None:
+    """If ECR ever reports something that is not a sha256 digest, apply must not deploy it."""
+    for bad in ("latest", "sha256:abc", "sha256:" + "Z" * 64):
+        env.update_state(repos=["kernel-harness"], images={"kernel-harness": {"abc123": bad}}, stack=None)
+        r = env.run("apply")
+        assert r.returncode == 1, (bad, r.stdout)
+        assert "not a digest reference" in r.stderr
+        assert "cloudformation create-change-set" not in env.aws_ops()
+
+
+def test_rollback_refuses_a_tag_only_image_reference(env: Env) -> None:
+    deployed(env, {"v1": digest(1), "v2": digest(2)}, current="v2")
+    env.update_state(params={"/kernel-harness/deploy/previous-image": {"Type": "String", "Value": f"{REPO}:v1"}})
+    r = env.run("rollback")
+    assert r.returncode == 1 and "not a digest reference" in r.stderr
+    assert "cloudformation create-change-set" not in env.aws_ops()
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(2)}"
+
+
+# ---------------------------------------------------------------- deploy_lib: state helpers
+
+
+def test_deploy_lib_state_helpers() -> None:
+    res = {
+        "StackResources": [
+            {"ResourceType": "AWS::EFS::FileSystem", "PhysicalResourceId": "fs-1", "ResourceStatus": "DELETE_SKIPPED"},
+            {
+                "ResourceType": "AWS::Logs::LogGroup",
+                "PhysicalResourceId": "/ecs/x",
+                "ResourceStatus": "DELETE_COMPLETE",
+            },
+            {"ResourceType": "AWS::ECS::Service", "PhysicalResourceId": "s", "ResourceStatus": "CREATE_COMPLETE"},
+        ]
+    }
+    assert lib("owned-state", stdin=json.dumps(res)).stdout == "FileSystem fs-1\n"
+    ev = {"StackEvents": [{"ResourceType": "AWS::CloudFormation::Stack", "ResourceStatus": "ROLLBACK_COMPLETE"}]}
+    assert lib("ever-deployed", stdin=json.dumps(ev)).returncode == 1
+    ev["StackEvents"].append({"ResourceType": "AWS::ECS::Service", "ResourceStatus": "CREATE_COMPLETE"})
+    assert lib("ever-deployed", stdin=json.dumps(ev)).returncode == 1  # a resource's event is not the stack's
+    ev["StackEvents"].append({"ResourceType": "AWS::CloudFormation::Stack", "ResourceStatus": "UPDATE_COMPLETE"})
+    assert lib("ever-deployed", stdin=json.dumps(ev)).returncode == 0
+    fs = {
+        "FileSystems": [
+            {"FileSystemId": "fs-1", "LifeCycleState": "available", "Tags": [{"Key": "Name", "Value": "k-state"}]}
+        ]
+    }
+    assert lib("retained-fs", "k-state", stdin=json.dumps(fs)).stdout.strip() == "fs-1"
+    assert lib("retained-fs", "other", stdin=json.dumps(fs)).stdout.strip() == ""
+    fs["FileSystems"].append({"FileSystemId": "fs-2", "Tags": [{"Key": "Name", "Value": "k-state"}]})
+    assert lib("retained-fs", "k-state", stdin=json.dumps(fs)).returncode == 1
+    groups = {"logGroups": [{"logGroupName": "/ecs/k-2"}, {"logGroupName": "/ecs/k"}]}
+    assert lib("retained-log-group", "/ecs/k", stdin=json.dumps(groups)).stdout.strip() == "/ecs/k"
+    assert lib("retained-log-group", "/ecs/q", stdin=json.dumps(groups)).stdout.strip() == ""
+    add_fs = {
+        "Changes": [
+            {
+                "ResourceChange": {
+                    "Action": "Add",
+                    "LogicalResourceId": "FileSystem",
+                    "ResourceType": "AWS::EFS::FileSystem",
+                }
+            }
+        ]
+    }
+    assert lib("changes", stdin=json.dumps(add_fs)).returncode == 0  # a create adds its file system
+    r = lib("changes", "--update", stdin=json.dumps(add_fs))
+    assert r.returncode == 3 and "DESTRUCTIVE" in r.stdout and "empty state file system" in r.stdout
+
+
+def _resource_block(text: str, name: str) -> str:
+    import re
+
+    m = re.search(rf"^  {name}:\n(.*?)(?=^  [A-Za-z]+:\n|^[A-Za-z]+:)", text, re.MULTILINE | re.DOTALL)
+    assert m, name
+    return m.group(1)
+
+
+def test_template_retains_and_reattaches_state() -> None:
+    text = (ROOT / "deploy" / "cloudformation.yaml").read_text()
+    resources = text[text.index("\nResources:\n") : text.index("\nOutputs:\n")]
+    for name in ("FileSystem", "LogGroup"):
+        block = _resource_block(resources + "\nX:\n", name)
+        assert "DeletionPolicy: Retain" in block and "UpdateReplacePolicy: Retain" in block, name
+    assert "Condition: CreateFileSystem" in _resource_block(resources + "\nX:\n", "FileSystem")
+    assert "Condition: CreateLogGroup" in _resource_block(resources + "\nX:\n", "LogGroup")
+    for p in ("ExistingFileSystemId:", "ExistingLogGroupName:"):
+        assert f"\n  {p}" in text
+    assert "!If [CreateFileSystem, !Ref FileSystem, !Ref ExistingFileSystemId]" in text
+    assert "!If [CreateLogGroup, !Ref LogGroup, !Ref ExistingLogGroupName]" in text
+    assert "!Ref FileSystem\n" not in text and "!Ref LogGroup\n" not in text  # every use goes through the !If

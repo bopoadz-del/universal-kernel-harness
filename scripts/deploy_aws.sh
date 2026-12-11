@@ -5,7 +5,8 @@
 # Usage:
 #   scripts/deploy_aws.sh validate         check tools, config, secrets and the template; touch nothing in AWS
 #   scripts/deploy_aws.sh plan             create a change set, print it (Replace/Remove marked DESTRUCTIVE),
-#                                          then delete it; change nothing
+#                                          then delete it; change nothing. A stack that apply would delete and
+#                                          recreate is reported too, DESTRUCTIVE when it holds state
 #   scripts/deploy_aws.sh apply            push the image, deploy it by digest, wait, then gate on /api/ready
 #   scripts/deploy_aws.sh rollback [TAG]   redeploy the previous image (recorded in SSM) or the image TAG in ECR
 #
@@ -30,7 +31,17 @@
 #   KHARNESS_VPC_ID + KHARNESS_SUBNET_IDS (two comma-separated public subnets in two zones; default: the
 #     default VPC and its default subnets), KHARNESS_CERTIFICATE_ARN + KHARNESS_DOMAIN_NAME (HTTPS; both or
 #     neither), KHARNESS_CONFIG_FILE (deploy/harness.json, validated locally), KHARNESS_ALLOW_DESTRUCTIVE=1
-#     (let apply replace or remove the state file system or log group), KHARNESS_WAIT_SECONDS (1800)
+#     (let apply replace or remove the state file system or log group, or delete and recreate a stack that was
+#     deployed before or holds state), KHARNESS_EXISTING_FILE_SYSTEM_ID (a retained file system to mount when the
+#     stack is created; default: the one the old stack held, or the one tagged Name=<stack>-state),
+#     KHARNESS_WAIT_SECONDS (1800)
+#
+# Deleting and recreating a stack (ROLLBACK_COMPLETE, ROLLBACK_FAILED, DELETE_FAILED: it cannot be updated) never
+# loses state: the EFS file system and the log group have DeletionPolicy Retain (a DELETE_FAILED stack is deleted
+# with --retain-resources for them), and the new stack mounts the retained file system and logs to the retained
+# group (template parameters ExistingFileSystemId / ExistingLogGroupName, filled here). When the old stack was
+# deployed before or holds that state, the recreate is DESTRUCTIVE for everything else in it (load balancer and its
+# DNS name, service, roles): plan says so and apply refuses unless KHARNESS_ALLOW_DESTRUCTIVE=1.
 #
 # Secret values are never put on a command line: each goes to `aws ssm put-parameter` through a 0600 temp
 # file (--cli-input-json file://...) in a 0700 temp dir that is removed on exit.
@@ -222,8 +233,10 @@ show_change_set() {
   fi
   say "change set $CS:"
   local rc=0
+  local flag=()
+  [ "$CS_TYPE" != UPDATE ] || flag=(--update)
   awsj cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$CS" \
-    | python3 "$LIB" changes || rc=$?
+    | python3 "$LIB" changes ${flag[@]+"${flag[@]}"} || rc=$?
   return "$rc"
 }
 
@@ -263,13 +276,74 @@ esac
 OLD_IMAGE=""
 [ "$CS_TYPE" != UPDATE ] || OLD_IMAGE="$(describe_stack | python3 "$LIB" param ImageUri)"
 
+# ---------------------------------------------------------------- state: the file system and log group to keep
+EXISTING_FS_ID="${KHARNESS_EXISTING_FILE_SYSTEM_ID:-}"
+EXISTING_LOG_GROUP=""
+RECREATE_DESTRUCTIVE=0
+RECREATE_WHY=""
+OWNED=""
+if [ "$CS_TYPE" = UPDATE ]; then
+  # keep what the stack mounts now; a different value would move the service to another file system
+  [ -n "$EXISTING_FS_ID" ] || EXISTING_FS_ID="$(describe_stack | python3 "$LIB" param ExistingFileSystemId)"
+  EXISTING_LOG_GROUP="$(describe_stack | python3 "$LIB" param ExistingLogGroupName)"
+elif [ "$CS_TYPE" = RECREATE ]; then
+  OWNED="$({ awsj cloudformation describe-stack-resources --stack-name "$STACK" 2>/dev/null || echo '{}'; } \
+    | python3 "$LIB" owned-state)"
+  OLD_FS="$(sed -n 's/^FileSystem //p' <<<"$OWNED")"
+  OLD_LG="$(sed -n 's/^LogGroup //p' <<<"$OWNED")"
+  [ -n "$OLD_FS" ] || OLD_FS="$(describe_stack | python3 "$LIB" param ExistingFileSystemId)"
+  [ -n "$OLD_LG" ] || OLD_LG="$(describe_stack | python3 "$LIB" param ExistingLogGroupName)"
+  if { awsj cloudformation describe-stack-events --stack-name "$STACK" 2>/dev/null || echo '{}'; } \
+    | python3 "$LIB" ever-deployed; then
+    RECREATE_WHY="it was deployed before"
+  fi
+  [ -z "$OLD_FS" ] || RECREATE_WHY="${RECREATE_WHY:+$RECREATE_WHY; }it holds state file system $OLD_FS"
+  [ -z "$OLD_LG" ] || RECREATE_WHY="${RECREATE_WHY:+$RECREATE_WHY; }it holds log group $OLD_LG"
+  [ -z "$RECREATE_WHY" ] || RECREATE_DESTRUCTIVE=1
+  [ -n "$EXISTING_FS_ID" ] || EXISTING_FS_ID="$OLD_FS"
+  EXISTING_LOG_GROUP="$OLD_LG"
+fi
+
+find_retained() { # fill EXISTING_FS_ID / EXISTING_LOG_GROUP from what a deleted stack left behind (Retain)
+  if [ -z "$EXISTING_FS_ID" ]; then
+    EXISTING_FS_ID="$(awsj efs describe-file-systems | python3 "$LIB" retained-fs "$STACK-state")" \
+      || die "several file systems are tagged Name=$STACK-state; set KHARNESS_EXISTING_FILE_SYSTEM_ID to the one that holds the state" 2
+  fi
+  if [ -z "$EXISTING_LOG_GROUP" ]; then
+    EXISTING_LOG_GROUP="$({ awsj logs describe-log-groups --log-group-name-prefix "/ecs/$STACK" 2>/dev/null || echo '{}'; } \
+      | python3 "$LIB" retained-log-group "/ecs/$STACK")"
+  fi
+}
+
+check_retained_fs() { # a file system the new stack is to mount must exist
+  [ -z "$EXISTING_FS_ID" ] || awsj efs describe-file-systems --file-system-id "$EXISTING_FS_ID" >/dev/null 2>&1 \
+    || die "the retained state file system $EXISTING_FS_ID does not exist; restore it from AWS Backup (see README, Recovery) or set KHARNESS_EXISTING_FILE_SYSTEM_ID" 2
+}
+
+say_retained() {
+  if [ -n "$EXISTING_FS_ID" ]; then
+    say "the new stack mounts the retained state file system $EXISTING_FS_ID (its files are kept)"
+  else
+    say "the new stack creates a new, empty state file system"
+  fi
+  [ -z "$EXISTING_LOG_GROUP" ] || say "the new stack logs to the retained log group $EXISTING_LOG_GROUP"
+}
+
 # ---------------------------------------------------------------- plan (read-only: the change set is deleted)
 if [ "$MODE" = plan ]; then
   if [ "$CS_TYPE" = RECREATE ]; then
-    say "stack $STACK is $STATUS (its creation failed); apply will delete it and create it again (the state file system is retained)"
+    if [ "$RECREATE_DESTRUCTIVE" = 1 ]; then
+      say "DESTRUCTIVE Delete and recreate stack $STACK (status $STATUS; $RECREATE_WHY)"
+      say "  deleted and created again: the load balancer (a new DNS name), service, task definition, roles, security groups, mount targets and access point"
+      say "  kept: the state file system ${EXISTING_FS_ID:-(none)} and log group ${EXISTING_LOG_GROUP:-(none)} are retained and reattached to the new stack"
+      say "apply will refuse unless KHARNESS_ALLOW_DESTRUCTIVE=1"
+    else
+      say "stack $STACK is $STATUS: its creation failed and it holds no state; apply will delete it and create it again"
+    fi
     say "plan only: nothing was changed"
     exit 0
   fi
+  [ "$CS_TYPE" != CREATE ] || find_retained
   discover_network
   DIGEST="$(digest_for_tag "$TAG")"
   if [ -n "$DIGEST" ]; then
@@ -282,9 +356,14 @@ if [ "$MODE" = plan ]; then
     IMAGE_REF="$REPO_URI:$TAG"
     say "apply will push $REPO_URI:$TAG and deploy it by digest"
   fi
-  export IMAGE_REF STACK CPU MEMORY CONFIG_IN_IMAGE HEALTH_PATH CERTIFICATE_ARN DOMAIN_NAME
+  export IMAGE_REF STACK CPU MEMORY CONFIG_IN_IMAGE HEALTH_PATH CERTIFICATE_ARN DOMAIN_NAME EXISTING_FS_ID EXISTING_LOG_GROUP
   python3 "$LIB" params "$TMP/params.json"
-  if [ "$CS_TYPE" = CREATE ]; then say "stack $STACK does not exist; apply will create it:"; else say "stack $STACK exists; changes on apply:"; fi
+  if [ "$CS_TYPE" = CREATE ]; then
+    say "stack $STACK does not exist; apply will create it:"
+    say_retained
+  else
+    say "stack $STACK exists; changes on apply:"
+  fi
   create_change_set "$CS_TYPE" "$TMP/params.json"
   rc=0
   show_change_set || rc=$?
@@ -323,6 +402,9 @@ fi
 
 # ---------------------------------------------------------------- apply: image, pushed and deployed by digest
 if [ "$MODE" = apply ]; then
+  if [ "$RECREATE_DESTRUCTIVE" = 1 ] && [ "${KHARNESS_ALLOW_DESTRUCTIVE:-0}" != 1 ]; then
+    die "DESTRUCTIVE: stack $STACK is $STATUS and cannot be updated; recreating it deletes the load balancer, service and roles ($RECREATE_WHY). The state file system and log group would be retained and reattached. Nothing was changed; run plan to see it, and set KHARNESS_ALLOW_DESTRUCTIVE=1 to allow it"
+  fi
   discover_network
   if ! awsj ecr describe-repositories --repository-names "$STACK" >/dev/null 2>&1; then
     awsj ecr create-repository --repository-name "$STACK" --image-scanning-configuration scanOnPush=true \
@@ -368,18 +450,33 @@ if [ "$MODE" = apply ]; then
     awsj ssm put-parameter --cli-input-json "file://$TMP/secret.json" >/dev/null
     rm -f "$TMP/secret.json"
   done
-  python3 "$LIB" params "$TMP/params.json"
-
   if [ "$CS_TYPE" = RECREATE ]; then
-    say "stack $STACK is $STATUS (its creation failed); deleting it so it can be created again"
-    awsj cloudformation delete-stack --stack-name "$STACK" >/dev/null
+    RETAIN=()
+    if [ "$STATUS" = DELETE_FAILED ]; then # only a DELETE_FAILED stack takes --retain-resources
+      grep -q '^FileSystem ' <<<"$OWNED" && RETAIN+=(FileSystem)
+      grep -q '^LogGroup ' <<<"$OWNED" && RETAIN+=(LogGroup)
+    fi
+    if [ "$RECREATE_DESTRUCTIVE" = 1 ]; then
+      say "DESTRUCTIVE (allowed by KHARNESS_ALLOW_DESTRUCTIVE=1): deleting stack $STACK ($STATUS; $RECREATE_WHY) to create it again; its state file system and log group are retained"
+    else
+      say "stack $STACK is $STATUS (its creation failed, it holds no state); deleting it so it can be created again"
+    fi
+    awsj cloudformation delete-stack --stack-name "$STACK" ${RETAIN[@]+--retain-resources "${RETAIN[@]}"} >/dev/null
     aws cloudformation wait stack-delete-complete --stack-name "$STACK" || die "stack $STACK could not be deleted"
     CS_TYPE=CREATE
   fi
+  if [ "$CS_TYPE" = CREATE ]; then
+    find_retained
+    check_retained_fs
+    say_retained
+  fi
+  export EXISTING_FS_ID EXISTING_LOG_GROUP
+  python3 "$LIB" params "$TMP/params.json"
 fi
 
 # ---------------------------------------------------------------- apply / rollback: change set, execute, wait
-[[ "$IMAGE_REF" == *@sha256:* ]] || die "refusing to deploy $IMAGE_REF: not a digest reference"
+# deploy by digest only: a tag can be moved, a digest names exactly the image that was checked
+[[ "$IMAGE_REF" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] || die "refusing to deploy $IMAGE_REF: not a digest reference (repository@sha256:<64 hex>)"
 create_change_set "$CS_TYPE" "$TMP/params.json"
 rc=0
 show_change_set || rc=$?

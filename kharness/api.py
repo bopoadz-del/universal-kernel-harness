@@ -190,6 +190,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
                 "layer": k.layer,
                 "version": k.version,
                 "purpose": k.purpose,
+                "source": k.source,
                 "uses": k.uses,
                 "status": "approved",
             }

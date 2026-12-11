@@ -17,7 +17,7 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 | `kharness/catalogue.py` | Ingest CSV, TSV, XLSX, PDF, TXT, MD and JSON once, with a pointer on every cell and paragraph; permissions from the company's manifest; unknown data classes rejected; parse failures listed. |
 | `kharness/sandbox.py` | Per-session read-only tools over the user's permitted files only; records every value shown to the model. `grep` patterns are capped at 300 characters and each search at 2 seconds, so a pathological regex returns a tool error instead of stalling the server. |
 | `kharness/orchestrator.py` | The model loop, tools (arguments validated against their schemas), workers in parallel, round/token/time budgets, a scope check that fails closed (one retry, then the question is declined). |
-| `kharness/exitchecks.py` | Verifies the figures in the answer (digits, thousands separators, k/M/bn and word scales at full magnitude, number words, negatives, currency and unit adjacency, tables) against the values the session actually read, and that the user may still read the cited file; exemptions are listed below. |
+| `kharness/exitchecks.py` | Verifies the figures in the answer (digits, thousands separators, scale words and letters at full magnitude, number words, negatives, currency and unit adjacency, ratios stated as percents, tables) against the values the session actually read, and that the user may still read the cited file; an unknown word next to a figure makes it unverifiable. Details in [What the exit check verifies](#what-the-exit-check-verifies). |
 | `kharness/history.py` | Bounded conversation history: turns per conversation, conversations per user (least recently used evicted), idle expiry. |
 | `kharness/audit.py` | Append-only, hash-chained audit log with a head anchor; what it does and does not detect is listed below. |
 | `kharness/config.py` | The config schema (pydantic, strict). |
@@ -63,7 +63,7 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 | `kharness smoke --question ...` | one real question through the configured models; fails if the exit check removed any figure or the answer cites no source |
 | `kharness eval --questions example/questions.json [--model M] [--min-score 0.75] [--report r.json]` | runs a scored question set (below) |
 | `kharness verify-audit` | checks the audit hash chain and its anchor, read-only (exit 1 on a break) |
-| `kharness migrate-state [--down [--from-backup]]` | upgrades the state files to this release's schema; `--down` rewrites them for 0.1.x (see [Rolling back a release](#rolling-back-a-release)) |
+| `kharness migrate-state [--down [--from-backup]]` | upgrades the state files to this release's schema; `--down` rewrites them for release 0.1.0 (see [Rolling back a release](#rolling-back-a-release)) |
 
 A bad config, a bad question-set file or a broken seed file makes any command print one line, `kharness <command>: error: <what and where>`, and exit 2; no traceback.
 
@@ -78,7 +78,7 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 ]}
 ```
 
-`example/questions.json` is the set for the example data; CI's live-smoke job runs it.
+`example/questions.json` is the set for the example data; CI's live-smoke job runs it. The example data (`example/data/`) is synthetic test data, not a published dataset: `example/data/SOURCE.md` and the `source` field of every shipped formula and kernel say so. Formulas and kernels carry an optional `source` (where the definition comes from), shown in `/api/formulas` and `/api/kernels` and, for a kernel, in the model's `load_kernel` result.
 
 ## Configuration
 
@@ -86,9 +86,9 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 
 | Key | |
 | --- | --- |
-| `enterprise_name`, `scope` | required; the scope is what the scope check compares questions with |
-| `data_dir` | required, relative to the config file: shipped files, `permissions.json`, seed `formulas.json` and `kernels/` |
-| `state_dir` | optional; see below |
+| `enterprise_name`, `scope` | required and not blank (a value of only spaces is rejected); the scope is what the scope check compares questions with |
+| `data_dir` | required, relative to the config file: shipped files, `permissions.json`, seed `formulas.json` and `kernels/`. Read-only to the harness |
+| `state_dir` | optional, relative to the config file; must not be blank and must not be inside `data_dir` (see [Shipped files vs runtime state](#shipped-files-vs-runtime-state)) |
 | `providers`, `allowed_providers`, `models`, `roles` | providers (kind `openai_compat`, `anthropic` or `gemini`, `base_url`, `api_key_env`), model profiles with the data classes (`public`, `internal`, `confidential`, `restricted`) each may receive, and the `orchestrator` and `worker` roles |
 | `users` | id, name, admin flag, and exactly one of `token_sha256` or `token_sha256_env` |
 | `budgets` | per question: `max_rounds`, `max_tokens`, `max_seconds`, `worker_rounds`, `max_workers` |
@@ -99,9 +99,26 @@ Numbers are strict: `true` is not accepted where an integer is expected, and a s
 
 ### File permissions
 
-`<data_dir>/permissions.json` maps paths to `{"owner", "readers", "data_class"}`. Keys are relative paths: a file (`files/sales.csv`), a folder (`files/hr/` or `files/hr/**`, which covers everything below it at any depth; a key that names an existing folder is a folder rule too), or a glob (`files/*.csv`, `files/**/payroll*.xlsx`). Absolute paths, `..` and empty segments are rejected at load.
+`<data_dir>/permissions.json` maps paths to `{"owner", "readers", "data_class"}`. Every key is relative to the files folder, `<data_dir>/files/`: the file `<data_dir>/files/finance/sales.csv` has the key `finance/sales.csv`, never `files/finance/sales.csv`. A key is a file (`finance/sales.csv`), a folder (`finance/` or `finance/**`, which cover everything below it at any depth; a key without a wildcard that names an existing folder, such as `finance`, is a folder rule too), or a glob (`finance/*.csv`, `*/sales.csv`, `**/sales*.csv`). Absolute paths, `..` and empty segments are rejected at load. These keys all cover the example's one file, and `tests/test_permissions.py` checks that every key in this block does:
 
-- The most specific matching rule wins: an exact file rule, then the deepest folder, then the rule with more literal characters. Equal-rank rules combine to the strictest: readers in every one of them and the highest data class.
+```json
+{
+  "finance/sales.csv": {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
+  "finance/":          {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
+  "finance/**":        {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
+  "finance/*.csv":     {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
+  "*/sales.csv":       {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
+  "**/sales*.csv":     {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"}
+}
+```
+
+When several rules cover a file, exactly one order decides which applies:
+
+1. An exact file path beats every other rule.
+2. Otherwise the rule whose longer literal folder prefix wins: the plain folder names before the first wildcard (`finance/` and `finance/*.csv` have the prefix `finance`; `*/sales.csv` and `**/sales*.csv` have none). A literal prefix therefore always beats a wildcard rule, however deep the wildcard rule reaches.
+3. Among equal literal prefixes, the deeper rule wins (more folder segments), then the one with more literal folders, then the one whose file-name pattern has more literal characters (`finance/*.csv` beats `finance/`).
+4. Rules that still tie are combined into the most restrictive outcome: only the readers every tied rule allows (`*` allows everyone), the highest data class among them, and the owner of the most restrictive rule.
+
 - A file no rule covers is readable by admins only (deny by default) and is listed in `/api/admin/status` under `files_without_permission_rule`.
 - An upload gets an exact rule for itself in the state directory (owner the uploader); shipped rules never apply under `uploads/`, so an upload without its rule is admin-only too.
 
@@ -109,17 +126,21 @@ Numbers are strict: `true` is not accepted where an integer is expected, and a s
 
 The harness never writes into `data_dir` or anywhere in the source tree. Everything it writes (audit log, uploads, approved formulas and kernels, permission changes) goes to the state directory: `$KHARNESS_STATE_DIR` if set, else `state_dir` from the config, else `$XDG_STATE_HOME/kharness/<enterprise>` (default `~/.local/state/kharness/<enterprise>`). The image sets `KHARNESS_STATE_DIR=/var/lib/kharness`.
 
+This is enforced, not just a convention: the config schema rejects a `state_dir` inside `data_dir`, and at start-up (config load and `Harness` itself) the resolved state directory, symlinks followed, is refused with an error if it is `data_dir` or anything below it, whichever of the three sources chose it. Every write goes under that state directory, so nothing is ever written inside `data_dir`; `tests/test_config_schema.py` runs a whole session (upload, formula draft and approval, restart) and checks that `data_dir` is byte-for-byte unchanged.
+
+Schema history: release 0.1.0 (commit c8bb64c) wrote each state file as a bare list or object with no `schema_version` (schema version 1). Commit 083b5c7 introduced schema version 2; it was never released, and there is no 0.2 release. Release 0.3.0 (this one) reads versions 1 and 2 and writes version 2.
+
 State files are JSON envelopes `{"schema_version": 2, "kind": ..., "items": [...]}` written atomically (temp file, fsync, rename). Older files (version 1, a bare list) are migrated on load, and the original is first copied to `<name>.v1.bak` (for example `formulas.json.v1.bak`); unknown fields are ignored, so a file from a newer harness can still be read (with a warning).
 
 ### Rolling back a release
 
-Release 0.2 and later write schema version 2, which 0.1.x cannot read. To go back to 0.1.x:
+Release 0.3.0 writes schema version 2, which release 0.1.0 cannot read. To go back to 0.1.0:
 
 1. Stop the service.
 2. With the newer release still installed, run `kharness migrate-state --config <config> --down`. It rewrites each state file as version 1 and keeps the version 2 file as `<name>.v2.bak`. `--down --from-backup` restores the `<name>.v1.bak` copies made at upgrade time instead, which loses everything approved since.
-3. 0.1.x keeps its state in `<data_dir>/state/`: point it there (copy the files, or set `state_dir`), then start the old release.
+3. Release 0.1.0 always keeps its state in `<data_dir>/state/` (it has no `state_dir` setting): copy the files there, then start the old release. Release 0.3.0 refuses a state directory inside `data_dir`, so when going forward again copy them back out to the 0.3.0 state directory.
 
-0.1.x has no uploads overlay, so upload permission rules are not carried back; uploaded files are then covered by the shipped rules only. Going forward again needs nothing: the next start migrates the files (and backs them up) as above.
+Release 0.1.0 has no uploads overlay, so upload permission rules are not carried back; uploaded files are then covered by the shipped rules only. Going forward again needs nothing: the next start migrates the files (and backs them up) as above.
 
 ### Restart and recovery
 
@@ -136,8 +157,30 @@ Out of scope: someone who can write the state directory can rewrite the log and 
 
 ### What the exit check verifies
 
-Every figure in an answer must be followed by a `[[src:...]]` or `[[calc:...]]` tag this session produced, for a file the user may still read, whose value matches; otherwise the figure is removed. Scaled figures are compared at full magnitude (`2.1 billion`, `4.5bn` and `3 million` match 2,100,000,000, 4,500,000,000 and 3,000,000, never 2.1, 4.5 or 3). Exempt, so not checked: figures the question itself contains, ISO dates and year-months, period labels (Q3, H1, FY2026), ordinals (3rd), list numbering 1, 2, 3 at line starts, and identifiers that appear in a pointer or file id the session saw.
-- A crash during a state write leaves the previous file intact (the rename is atomic).
+Every figure in an answer must be followed by a `[[src:...]]` or `[[calc:...]]` tag this session produced, for a file the user may still read, whose value matches within half a unit of the figure's last written digit (`25.4%` matches 25.35 up to 25.45); otherwise the figure is removed. Exempt, so not checked: figures the question itself contains, ISO dates and year-months, period labels (Q3, H1, FY2026), ordinals (3rd), list numbering 1, 2, 3 at line starts, and identifiers that appear in a pointer or file id the session saw.
+
+**Scaled figures** are compared at full magnitude only: `2.1 billion` matches 2,100,000,000, never 2.1. The scales are exactly these:
+
+| Written | Scale | Where |
+| --- | --- | --- |
+| `thousand`, `thousands` | 1e3 | as a word after the figure, any letter case |
+| `million`, `millions`, `mn`, `mln`, `mio` (also `Mio`) | 1e6 | as a word, any letter case |
+| `billion`, `billions`, `bn`, `bln` | 1e9 | as a word, any letter case |
+| `trillion`, `trillions`, `tn` | 1e12 | as a word, any letter case |
+| `lakh`, `lakhs` | 1e5 | as a word, any letter case |
+| `crore`, `crores` | 1e7 | as a word, any letter case |
+| `k`, `K` | 1e3 | glued to the figure (`1.2k`) or next to a currency |
+| `M` | 1e6 | glued to the figure (`3M`) or next to a currency |
+| `B` | 1e9 | glued to the figure (`2B`) or next to a currency |
+| `MM`, `m`, `b` | 1e6, 1e6, 1e9 | only next to a currency code or symbol (`USD 5MM`, `$5m`, `5MM USD`, `SAR 2b`) |
+
+Number words take the same scales (`two lakh`, `twelve thousand`). Lower-case `mm` is millimetres, and a spaced `5 m` is five metres.
+
+**Fail closed.** A word glued to a figure, or directly after it, must be one of those scales, a known unit or currency, or (when spaced) a plain word that cannot be a scale such as `in` or `for`. Anything else (`5 Cr`, `5MM` with no currency, a glued `2b` or `5m`, `5 lacs`) makes the figure unverifiable: it never matches a source and is removed, and the removal reason starts `cannot be verified:` and names the word.
+
+**Ratios and percents.** When the value's unit is a ratio (a formula whose output unit is `ratio`, `fraction`, `proportion` or `decimal`, or a cell whose column header says so), a figure with a percent sign or word must equal value × 100 and a bare figure must equal the value: 0.25 is `25%` or `0.25`, never `0.25%` and never a bare `25`. Only one reading is ever accepted. A value in percent units (`%`, `percent`, `pct`, `pp`) is stated as written (`25%` for 25); a percent figure never matches a value in any other named unit.
+
+A crash during a state write leaves the previous file intact (the rename is atomic).
 
 ## HTTP API
 
@@ -168,7 +211,7 @@ docker run -p 8080:8080 -v kharness-state:/var/lib/kharness \
 
 The container runs as uid 10001 and keeps state in `/var/lib/kharness`; mount a volume there to keep it across restarts. Its `HEALTHCHECK` uses `/api/health`.
 
-The build has two stages: the builder installs setuptools from `requirements-build.lock`, builds the wheel and records its hash, and installs the runtime lock plus that wheel into a separate prefix; the runtime image gets only that prefix, and pip, setuptools and wheel are removed from it, so no build or packaging tool ships. `scripts/check_image.py` checks the Dockerfile (numeric non-root `USER` in the final stage, `--require-hashes` on every `pip install`, nothing turning hash checking off, a `HEALTHCHECK` on `/api/health`), and with `--image NAME` the built image's config; CI runs both and `tests/test_dockerfile.py` tests the checker and that `/api/health` is the API's liveness route.
+The build has two stages: the builder installs setuptools from `requirements-build.lock`, builds the wheel and records its hash, and installs the runtime lock plus that wheel into a separate prefix; the runtime image gets only that prefix, and pip, setuptools and wheel are removed from it, so no build or packaging tool ships. `scripts/check_image.py` checks the Dockerfile (every `FROM` pinned by an `@sha256:` digest, with `ARG` defaults substituted and earlier stages and `scratch` exempt; numeric non-root `USER` in the final stage; `--require-hashes` on every `pip install`; nothing turning hash checking off; a `HEALTHCHECK` on `/api/health`), and with `--image NAME` the built image: its config, and its contents, by running the image's own Python with no network and failing if any site-packages directory holds `pip`, `setuptools`, `wheel`, `pkg_resources`, `_distutils_hack` or `distutils` (package or dist-info), or `pip`, `pip3` or `wheel` is on the `PATH`. CI runs both and `tests/test_dockerfile.py` tests the checker and that `/api/health` is the API's liveness route.
 
 ### Reproducible image
 
@@ -196,7 +239,7 @@ Everything except the ECR repository and the SSM parameters is one CloudFormatio
 
 **One task, on purpose.** The harness writes its state (audit log, approved formulas and kernels, uploads) as files and assumes it is the only writer. The service runs `DesiredCount: 1` with `MaximumPercent: 100` and `MinimumHealthyPercent: 0`, so a deploy stops the old task before starting the new one and two tasks never write at once; a deploy therefore has a short outage. There is no autoscaling. Do not raise the count.
 
-**State** lives on EFS at `KHARNESS_STATE_DIR=/var/lib/kharness` and survives task replacement and redeploys. The file system has `DeletionPolicy: Retain`, so deleting the stack keeps it, and AWS Backup's default daily plan covers it.
+**State** lives on EFS at `KHARNESS_STATE_DIR=/var/lib/kharness` and survives task replacement and redeploys. The file system and the log group have `DeletionPolicy: Retain`, so deleting the stack keeps them (see Delete and recreate below), and AWS Backup's default daily plan covers the file system.
 
 **HTTPS.** Without a certificate the load balancer serves plain HTTP on port 80; use that for a trial only. With `KHARNESS_CERTIFICATE_ARN` (an ACM certificate in the same region) and `KHARNESS_DOMAIN_NAME` (the host it covers), port 443 serves HTTPS (TLS 1.2+/1.3 policy) and port 80 redirects to it; point a DNS record for the domain at the `LoadBalancerDns` stack output. The readiness gate checks the certificate for the domain while connecting to the load balancer, so it works before DNS has propagated.
 
@@ -211,15 +254,17 @@ Everything except the ECR repository and the SSM parameters is one CloudFormatio
 
 Required tools: aws CLI >= 2.0, docker >= 20.10 with buildx (apply), python3 >= 3.11, curl (apply, rollback). The script checks them first, and validation runs before any AWS call in every mode.
 
-**Images are deployed by digest.** `apply` deploys `<account>.dkr.ecr.<region>.amazonaws.com/<stack>@sha256:...`, never a tag. The image comes from `KHARNESS_IMAGE_ARCHIVE` (a `docker save` file; with `KHARNESS_EXPECT_IMAGE_ID` the loaded image must have that id), `KHARNESS_LOCAL_IMAGE`, or a local build with the reproducible flags above. It must pass `scripts/check_image.py` before it is pushed as `IMAGE_TAG` (default: the 12-character commit sha). ECR tags are immutable: a tag already there is not pushed again and its digest is deployed.
+**Images are deployed by digest.** `apply` deploys `<account>.dkr.ecr.<region>.amazonaws.com/<stack>@sha256:...`, never a tag: it refuses any image reference that is not `repository@sha256:<64 hex>`. The image comes from `KHARNESS_IMAGE_ARCHIVE` (a `docker save` file; with `KHARNESS_EXPECT_IMAGE_ID` the loaded image must have that id), `KHARNESS_LOCAL_IMAGE`, or a local build with the reproducible flags above. It must pass `scripts/check_image.py` before it is pushed as `IMAGE_TAG` (default: the 12-character commit sha). ECR tags are immutable: a tag already there is not pushed again and its digest is deployed.
 
 **Destructive changes.** `apply` refuses a change set that would replace or remove the state file system or the log group, deletes it and changes nothing, unless `KHARNESS_ALLOW_DESTRUCTIVE=1`.
+
+**Delete and recreate.** A stack in `ROLLBACK_COMPLETE`, `ROLLBACK_FAILED` or `DELETE_FAILED` cannot be updated, so `apply` deletes and recreates it. When that stack was ever deployed (its events show a completed create or update) or holds state (a state file system or log group), the recreate is DESTRUCTIVE: `plan` prints `DESTRUCTIVE Delete and recreate stack ...` with what is deleted (load balancer and its DNS name, service, roles) and what is kept, and `apply` refuses before touching anything unless `KHARNESS_ALLOW_DESTRUCTIVE=1`. A first create that failed with nothing in it is recreated without the flag. State is never lost either way: the EFS file system and the log group have `DeletionPolicy: Retain` and `UpdateReplacePolicy: Retain` (a `DELETE_FAILED` stack is deleted with `--retain-resources` for them), and the new stack reattaches them through the template parameters `ExistingFileSystemId` and `ExistingLogGroupName`, which the script fills from the old stack, from `KHARNESS_EXISTING_FILE_SYSTEM_ID`, or from the file system tagged `Name=<stack>-state` and the log group `/ecs/<stack>`. Two candidate file systems, or a named one that no longer exists, stop the script with a message instead of guessing.
 
 **State backend.** AWS is the declared state: the stack, ECS cluster and service, ECR repository and SSM prefix are all named `$KHARNESS_STACK` (default `kernel-harness`). Secrets are SSM SecureString parameters `/<stack>/KHARNESS_ADMIN_TOKEN_SHA256`, `/<stack>/ANTHROPIC_API_KEY` and so on; `/<stack>/deploy/current-image` and `/<stack>/deploy/previous-image` record the image digests `apply` and `rollback` switch between.
 
 **Secrets** are read from the environment and written to SSM through 0600 temp files (`--cli-input-json file://`), never on a command line; the temp directory is removed on exit. The task definition references them (`Secrets` / `ValueFrom`); the execution role may read only `/<stack>/*`, and decrypt only through SSM.
 
-**Partial failure and re-running.** Re-running resumes: an operation in progress is waited for, change sets left by an interrupted run are deleted, a tag already in ECR is not pushed again, an empty change set is a no-op, and a stack whose first creation failed (`ROLLBACK_COMPLETE`) is deleted and recreated (the file system is retained). A failed stack update is rolled back by CloudFormation; a task that never becomes healthy is rolled back by the ECS deployment circuit breaker. If the stack, the service or the readiness gate fails, the script exits non-zero and prints the rollback command. `UPDATE_ROLLBACK_FAILED` needs `aws cloudformation continue-update-rollback` first; the script says so.
+**Partial failure and re-running.** Re-running resumes: an operation in progress is waited for, change sets left by an interrupted run are deleted, a tag already in ECR is not pushed again, an empty change set is a no-op, and a stack that cannot be updated is deleted and recreated as described under Delete and recreate. A failed stack update is rolled back by CloudFormation; a task that never becomes healthy is rolled back by the ECS deployment circuit breaker. If the stack, the service or the readiness gate fails, the script exits non-zero and prints the rollback command. `UPDATE_ROLLBACK_FAILED` needs `aws cloudformation continue-update-rollback` first; the script says so.
 
 **Recovery.** A crashed task is replaced by ECS with the same state. A lost or damaged state file system is restored from AWS Backup into a new file system; point the stack at it by restoring into the retained one, or by replacing it deliberately with `KHARNESS_ALLOW_DESTRUCTIVE=1` and copying the restored files in. Bad application state is handled as in [Restart and recovery](#restart-and-recovery).
 
@@ -239,8 +284,10 @@ Not tested against a real AWS account in this repository's CI unless the AWS sec
 
 Optional repository variables: `AWS_REGION` (default `eu-central-1`), `KHARNESS_CERTIFICATE_ARN` and `KHARNESS_DOMAIN_NAME` (HTTPS).
 
-- `ci.yml` runs lint (ruff, ruff format, mypy, zizmor, shellcheck, cfn-lint, the Dockerfile checks, pip-audit), tests and licence checks, the reproducible image build (twice, compared) with image-config and container checks, the live smoke and scored question set, and on a push to `main` the deploy, in the same run after everything else passed. The image job saves the image it built and checked as an artifact; the deploy job loads exactly that image, checks its id, pushes it and deploys it by digest, so nothing is rebuilt between test and deploy. The live-smoke and deploy jobs are skipped at job level, and show as skipped, when their secrets are missing; a manual run of `ci` without provider keys fails.
-- `deploy-aws.yml` is manual: `plan`, `apply` (builds this commit with the reproducible flags) or `rollback` with an optional image tag. Missing secrets fail it.
+- `checks.yml` is a reusable workflow (`workflow_call`) with the lint job (ruff, ruff format, mypy, zizmor, shellcheck, cfn-lint, the Dockerfile checks, pip-audit), the test job (pytest and licence checks) and the image job (the reproducible build twice from scratch with the two image IDs compared, the image config and contents checks, and the container's `/api/health` 200 and, with no keys, `/api/ready` 503). Both `ci.yml` and `deploy-aws.yml` call it, so a deploy always runs the same gates.
+- `ci.yml` runs `checks.yml`, the live smoke and scored question set, and on a push to `main` the deploy, in the same run after everything else passed; the deploy job needs the lint, test and image jobs. The image job saves the image it built and checked as an artifact; the deploy job loads exactly that image, checks its id, pushes it and deploys it by digest, so nothing is rebuilt between test and deploy. The live-smoke and deploy jobs are skipped at job level, and show as skipped, when their secrets are missing; a manual run of `ci` without provider keys fails.
+- `deploy-aws.yml` is manual: `plan`, `apply` or `rollback` with an optional image tag. It runs `checks.yml` first; `apply` deploys the image that job built and verified (loaded from its artifact, its ID checked) and never rebuilds. Missing secrets fail it.
+- `tests/test_workflows.py` parses the workflow files and checks these properties: job timeouts, the deploy's dependencies, the secrets gate, the twice-built image comparison, the image ID check, the readiness 503 check, pip-audit, least-privilege permissions and SHA-pinned actions.
 - Actions are pinned to commit SHAs, workflows have least-privilege `permissions`, and every job has a timeout.
 
 ### Egress

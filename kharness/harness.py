@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
 from .catalogue import Catalogue, CatalogueEntry, FileAccess, PermissionsManifest
-from .config import ConfigError, HarnessConfig, read_config, resolve_dirs, resolve_token_hash
+from .config import ConfigError, HarnessConfig, ensure_outside, read_config, resolve_dirs, resolve_token_hash
 from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
 from .history import ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
@@ -54,9 +54,9 @@ class Limits:
 class Settings:
     enterprise_name: str
     scope: str
-    data_dir: Path
+    data_dir: Path  # shipped files, permissions, seeds: only ever read
+    state_dir: Path  # everything written at run time; must lie outside data_dir
     users: dict[str, User] = field(default_factory=dict)
-    state_dir: Path | None = None  # None: <data_dir>/state (gitignored); load_config defaults outside the tree
     allow_missing_permissions: bool = False  # True: boot without permissions.json (then only admins read files)
 
 
@@ -75,7 +75,10 @@ class Harness:
         d = Path(settings.data_dir)
         self.data_dir = d
         self.files_dir = d / "files"
-        self.state_dir = Path(settings.state_dir) if settings.state_dir else d / "state"
+        # every write below goes under state_dir (state files, audit log, uploads): refusing a state_dir inside
+        # data_dir here is what keeps the shipped data read-only
+        ensure_outside(settings.state_dir, d)
+        self.state_dir = Path(settings.state_dir).resolve()
         self.uploads_dir = self.state_dir / "uploads"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -315,6 +318,7 @@ def _seed_kernel(path: Path, layer: str) -> Kernel:
         examples=[KernelExample(e.formula, dict(e.inputs), e.expected, e.tolerance) for e in spec.examples],
         layer=layer,
         author=author,
+        source=spec.source.strip(),
     )
 
 
@@ -421,8 +425,8 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
         enterprise_name=cfg.enterprise_name,
         scope=cfg.scope,
         data_dir=data_dir,
-        users=users,
         state_dir=state_dir,
+        users=users,
         allow_missing_permissions=cfg.allow_missing_permissions,
     )
     b, lim = cfg.budgets, cfg.limits

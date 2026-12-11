@@ -3,7 +3,8 @@
 
 Local images: state["local"] maps a name to its image id. `load` adds the archive's image under the name in
 state["archive"]; `buildx build` adds the --output name; `push` adds the tag to the fake ECR with a digest
-derived from the image id (state["images"][repo][tag]).
+derived from the image id (state["images"][repo][tag]). `run --entrypoint python IMAGE -c PROBE` answers the
+image-contents probe of scripts/check_image.py with state["image_contents"] (default: no packaging tool inside).
 """
 
 import hashlib
@@ -46,6 +47,13 @@ elif args[:2] == ["image", "inspect"]:
         sys.exit(1)
     fmt = args[args.index("--format") + 1]
     print(local[ref] if fmt == "{{.Id}}" else json.dumps(st.get("image_config", GOOD_CONFIG)))
+elif args[:1] == ["run"] and "--entrypoint" in args:
+    image = args[args.index("--entrypoint") + 2]
+    if image not in local:
+        print(f"Unable to find image '{image}' locally", file=sys.stderr)
+        sys.exit(125)
+    clean = {"site": ["/usr/local/lib/python3.12/site-packages"], "found": [], "on_path": []}
+    print(json.dumps(st.get("image_contents", clean)))
 elif args[:1] == ["login"]:
     sys.stdin.read()
     print("Login Succeeded")

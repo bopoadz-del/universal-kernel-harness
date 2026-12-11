@@ -50,6 +50,7 @@ class Kernel:
     uses: int = 0
     last_used: float = 0.0
     created: float = field(default_factory=time.time)
+    source: str = ""  # where the method and its worked examples come from
 
     def content_hash(self) -> str:
         body = {
@@ -61,6 +62,8 @@ class Kernel:
             "layer": self.layer,
             "version": self.version,
         }
+        if self.source:  # only when set, so kernels approved before the field existed keep their hash
+            body["source"] = self.source
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
     @property
@@ -98,6 +101,7 @@ class KernelSpec(_Spec):
     when_to_use: Text
     steps: Annotated[list[Text], Field(min_length=1, max_length=50)]
     examples: Annotated[list[KernelExampleSpec], Field(min_length=1, max_length=20)]
+    source: Annotated[str, Field(max_length=500)] = ""
 
 
 def kernel_from_draft(data: object, layer: str, author: str, owner: str | None) -> Kernel:
@@ -116,6 +120,7 @@ def kernel_from_draft(data: object, layer: str, author: str, owner: str | None) 
         layer=layer,
         author=author,
         owner=owner,
+        source=spec.source.strip(),
     )
 
 
@@ -144,7 +149,9 @@ class KernelStore:
         return sorted(out, key=lambda k: (-LAYER_RANK[k.layer], k.name))
 
     def index(self, user_id: str) -> list[dict]:
-        return [{"name": k.name, "layer": k.layer, "purpose": k.purpose} for k in self.visible(user_id)]
+        return [
+            {"name": k.name, "layer": k.layer, "purpose": k.purpose, "source": k.source} for k in self.visible(user_id)
+        ]
 
     def load(self, name: str, user_id: str) -> Kernel:
         """Load the full kernel; a higher layer wins over a lower one with the same name."""

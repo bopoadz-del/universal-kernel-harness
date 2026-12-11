@@ -14,9 +14,17 @@ Subcommands:
   params OUT                write the stack parameters (--parameters file://OUT) from the environment
   reuse-params OUT          read `describe-stacks` JSON on stdin; write parameters that keep every current value
                             except ImageUri, which becomes $IMAGE_REF (used by rollback)
-  changes                   read `cloudformation describe-change-set` JSON on stdin, print one line per change,
+  changes [--update]        read `cloudformation describe-change-set` JSON on stdin, print one line per change,
                             marking Replace/Remove as DESTRUCTIVE; exit 3 if a stateful resource would be
-                            replaced or removed
+                            replaced or removed (with --update, also when a new state file system would be added:
+                            the service would move to an empty one)
+  owned-state               read `cloudformation describe-stack-resources` JSON on stdin; print "FileSystem <id>"
+                            and "LogGroup <name>" for the state resources the stack still holds
+  ever-deployed             read `cloudformation describe-stack-events` JSON on stdin; exit 0 if the stack itself
+                            ever reached CREATE_COMPLETE, UPDATE_COMPLETE, UPDATE_ROLLBACK_COMPLETE or IMPORT_COMPLETE
+  retained-fs NAME          read `efs describe-file-systems` JSON on stdin; print the id of the one available file
+                            system tagged Name=NAME ("" if none); exit 1 if there are several
+  retained-log-group NAME   read `logs describe-log-groups` JSON on stdin; print NAME if that log group exists
   change-set-empty          read `describe-change-set` JSON on stdin; exit 0 if it failed only because nothing changes
   secret-input NAME FILE    write --cli-input-json for `ssm put-parameter` of env var NAME to FILE (0600)
 """
@@ -89,6 +97,9 @@ def params() -> list[dict[str, str]]:
         "ConfigPath": _env("CONFIG_IN_IMAGE"),
         "Cpu": _env("CPU"),
         "Memory": _env("MEMORY"),
+        # a retained state file system / log group to reattach ("" = the stack creates its own)
+        "ExistingFileSystemId": os.environ.get("EXISTING_FS_ID", ""),
+        "ExistingLogGroupName": os.environ.get("EXISTING_LOG_GROUP", ""),
     }
     for name, flag in KEY_FLAGS.items():
         values[flag] = "true" if os.environ.get(name) else "false"
@@ -104,21 +115,59 @@ def reuse_params(described: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def changes(described: dict[str, Any]) -> tuple[list[str], bool]:
+def changes(described: dict[str, Any], update: bool = False) -> tuple[list[str], bool]:
     lines, stateful = [], False
     for change in described.get("Changes") or []:
         rc = change.get("ResourceChange") or {}
         action, replacement = rc.get("Action", "?"), rc.get("Replacement")
         rtype, logical = rc.get("ResourceType", "?"), rc.get("LogicalResourceId", "?")
         replaced = action == "Modify" and replacement in ("True", "Conditional")
-        destructive = action == "Remove" or replaced
+        # on an update, a new state file system means the task would mount an empty one instead of the current one
+        new_state = update and action == "Add" and rtype == "AWS::EFS::FileSystem"
+        destructive = action == "Remove" or replaced or new_state
         verb = action
         if replaced:
             verb = "Replace" if replacement == "True" else "Replace (conditional)"
         mark = "DESTRUCTIVE " if destructive else ""
-        lines.append(f"  {mark}{verb:<22} {logical} ({rtype})")
+        note = " - the service would move to a new, empty state file system" if new_state else ""
+        lines.append(f"  {mark}{verb:<22} {logical} ({rtype}){note}")
         stateful = stateful or (destructive and rtype in STATEFUL_TYPES)
     return lines or ["  (no changes)"], stateful
+
+
+DEPLOYED_STATUSES = frozenset(
+    {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE", "IMPORT_ROLLBACK_COMPLETE"}
+)
+STATE_LOGICAL_IDS = {"AWS::EFS::FileSystem": "FileSystem", "AWS::Logs::LogGroup": "LogGroup"}
+
+
+def owned_state(described: dict[str, Any]) -> list[tuple[str, str]]:
+    """(kind, physical id) of the state file system and log group a stack still holds (not yet deleted)."""
+    out = []
+    for r in described.get("StackResources") or []:
+        kind = STATE_LOGICAL_IDS.get(r.get("ResourceType", ""))
+        pid = r.get("PhysicalResourceId") or ""
+        if kind and pid and r.get("ResourceStatus") != "DELETE_COMPLETE":
+            out.append((kind, pid))
+    return out
+
+
+def ever_deployed(described: dict[str, Any]) -> bool:
+    """The stack itself (not one of its resources) once reached a deployed *_COMPLETE state."""
+    return any(
+        e.get("ResourceType") == "AWS::CloudFormation::Stack" and e.get("ResourceStatus") in DEPLOYED_STATUSES
+        for e in described.get("StackEvents") or []
+    )
+
+
+def retained_fs(described: dict[str, Any], name: str) -> list[str]:
+    ids = []
+    for fs in described.get("FileSystems") or []:
+        tags = {t.get("Key"): t.get("Value") for t in fs.get("Tags") or []}
+        named = tags.get("Name") == name or fs.get("Name") == name
+        if named and fs.get("LifeCycleState", "available") == "available":
+            ids.append(str(fs.get("FileSystemId", "")))
+    return [i for i in ids if i]
 
 
 def write_private(path: str, doc: Any) -> None:
@@ -152,9 +201,21 @@ def main(argv: list[str]) -> int:
     elif cmd == "reuse-params":
         write_private(args[0], reuse_params(json.load(sys.stdin)))
     elif cmd == "changes":
-        lines, stateful = changes(json.load(sys.stdin))
+        lines, stateful = changes(json.load(sys.stdin), update="--update" in args)
         print("\n".join(lines))
         return 3 if stateful else 0
+    elif cmd == "owned-state":
+        for kind, pid in owned_state(json.load(sys.stdin)):
+            print(kind, pid)
+    elif cmd == "ever-deployed":
+        return 0 if ever_deployed(json.load(sys.stdin)) else 1
+    elif cmd == "retained-fs":
+        ids = retained_fs(json.load(sys.stdin), args[0])
+        print(ids[0] if len(ids) == 1 else "")
+        return 1 if len(ids) > 1 else 0
+    elif cmd == "retained-log-group":
+        groups = json.load(sys.stdin).get("logGroups") or []
+        print(args[0] if any(g.get("logGroupName") == args[0] for g in groups) else "")
     elif cmd == "change-set-empty":
         reason = str(json.load(sys.stdin).get("StatusReason") or "")
         return 0 if any(s in reason for s in NO_CHANGES) else 1

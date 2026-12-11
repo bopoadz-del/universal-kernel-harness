@@ -149,33 +149,54 @@ class _Pattern:
 
         return go(0, 0)
 
-    def specificity(self, rel: str) -> tuple[int, int, int, int] | None:
-        """None when the pattern does not cover `rel`; else a rank where a higher tuple is more specific."""
+    def literal_prefix(self) -> int:
+        """How many leading folder segments are plain names (no wildcard): the rule's literal path prefix."""
+        n = 0
+        for d in self.dirs:
+            if _is_glob(d):
+                break
+            n += 1
+        return n
+
+    def specificity(self, rel: str) -> tuple[int, ...] | None:
+        """None when the pattern does not cover `rel`; else a rank where a higher tuple is more specific.
+
+        (2, ...) an exact file path; else (1, literal prefix, folder depth, literal folders, literal name chars):
+        a longer literal folder prefix wins over any wildcard rule however deep; among equal prefixes the deeper
+        rule wins, then the one with more literal folders, then the one whose file-name pattern is more literal.
+        """
         parts = tuple(rel.split("/"))
         if self.literal:
             full = "/".join((*self.dirs, self.name))
             if rel == full:
-                return (2, len(parts), len(parts), len(full))
+                return (2, len(parts), len(parts), len(parts), len(full))
             if rel.startswith(full + "/"):  # the literal names a folder: a folder rule for it
                 n = len(full.split("/"))
-                return (1, n, n, 0)
+                return (1, n, n, n, 0)
             return None
         if not self._dirs_match(parts[:-1]) or not fnmatch.fnmatchcase(parts[-1], self.name):
             return None
         depth = sum(1 for d in self.dirs if d != "**")
         literal_dirs = sum(1 for d in self.dirs if not _is_glob(d))
         literal_chars = sum(1 for ch in self.name if ch not in _GLOB_CHARS)
-        return (1, depth, literal_dirs, literal_chars)
+        return (1, self.literal_prefix(), depth, literal_dirs, literal_chars)
 
 
 class PermissionsManifest:
     """The company's existing permissions, exported once per ingest as JSON.
 
-    Shape: {relative path, folder or glob: {owner, readers, data_class}}. Every key is anchored at the data root and
-    covers the files below the folder it names, at any depth (see ``_Pattern``). For a file, the most specific
-    matching rule wins: an exact path beats any folder or glob; a rule anchored in a deeper folder beats a shallower
-    one; at the same folder, a file-name glob (``hr/*.csv``) beats the plain folder rule (``hr/``). Two different
-    rules of exactly equal rank are both applied: only readers in both may read and the stricter data class holds.
+    Shape: {relative path, folder or glob: {owner, readers, data_class}}. Every key is relative to the files
+    folder (``<data_dir>/files``) and covers the files below the folder it names, at any depth (see ``_Pattern``).
+    For a file, exactly one precedence order decides which rule applies:
+
+    1. an exact file path beats every other rule;
+    2. otherwise the rule with the longer literal folder prefix wins (``hr/`` has prefix ``hr``; ``*/reports/`` has
+       none), so a plain folder rule always beats a wildcard rule, however deep the wildcard rule reaches;
+    3. among equal literal prefixes, the deeper rule wins (more folder segments), then the one with more literal
+       folders, then the one whose file-name pattern has more literal characters (``hr/*.csv`` beats ``hr/``);
+    4. rules that still tie are combined into the most restrictive outcome: only readers that every tied rule
+       allows (``*`` allows everyone), and the highest data class among them.
+
     A file no rule covers is readable by admins only (deny by default).
 
     `rules` are the shipped (read-only) rules; `overlay` holds rules set at run time (uploads), which the harness
@@ -203,7 +224,7 @@ class PermissionsManifest:
             return FileAccess(**self.overlay[rel])
         if rel == UPLOADS or rel.startswith(UPLOADS + "/"):
             return None
-        best: tuple[int, int, int, int] | None = None
+        best: tuple[int, ...] | None = None
         winners: list[dict] = []
         for pattern, rule in self._shipped:
             rank = pattern.specificity(rel)
@@ -225,12 +246,15 @@ class PermissionsManifest:
 
 
 def _strictest(rules: list[FileAccess]) -> FileAccess:
-    """Equal-rank rules combined: readers in all of them, the strictest data class, the first rule's owner."""
-    readers = set(rules[0].readers)
-    for r in rules[1:]:
-        readers &= set(r.readers)
+    """Tied rules combined: readers every rule allows ("*" allows everyone), the highest data class, and the owner
+    of the most restrictive rule (highest data class, then fewest readers)."""
+    limited = [set(r.readers) for r in rules if "*" not in r.readers]
+    readers: set[str] = set.intersection(*limited) if limited else {"*"}
     data_class = max((r.data_class for r in rules), key=DATA_CLASSES.index)
-    return FileAccess(owner=rules[0].owner, readers=sorted(readers), data_class=data_class)
+    strict = max(
+        rules, key=lambda r: (DATA_CLASSES.index(r.data_class), -(len(r.readers) if "*" not in r.readers else 10**9))
+    )
+    return FileAccess(owner=strict.owner, readers=sorted(readers), data_class=data_class)
 
 
 def _fmt(v: Any) -> Any:

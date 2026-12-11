@@ -109,7 +109,7 @@ def make_harness(
         "omar": User("omar", "Omar", {"hr"}, hash_token("omar-token"), admin=True),
     }
     h = Harness(
-        Settings("Acme", "finance and operations work", data_dir, users),
+        Settings("Acme", "finance and operations work", data_dir, data_dir.parent / "state", users),
         router,
         budgets or Budgets(max_rounds=6),
         limits,

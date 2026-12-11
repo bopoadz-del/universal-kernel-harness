@@ -106,9 +106,28 @@ class HarnessConfig(_Strict):
     budgets: BudgetSpec = Field(default_factory=BudgetSpec)
     limits: LimitsSpec = Field(default_factory=LimitsSpec)
 
+    @field_validator("enterprise_name", "scope", "data_dir")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty or only whitespace")
+        return v
+
+    @field_validator("state_dir")
+    @classmethod
+    def _state_not_blank(cls, v: str | None) -> str | None:
+        if v is not None and not v.strip():
+            raise ValueError("must not be empty or only whitespace (leave it out for the default)")
+        return v
+
     @model_validator(mode="after")
     def _references(self) -> HarnessConfig:
         problems: list[str] = []
+        if self.state_dir is not None and path_within(self.state_dir, self.data_dir):
+            problems.append(
+                f"state_dir {self.state_dir!r} is inside data_dir {self.data_dir!r}; data_dir is read-only, "
+                "so the state directory must be outside it"
+            )
 
         def dupes(kind: str, names: list[str]) -> None:
             seen: set[str] = set()
@@ -151,6 +170,29 @@ class HarnessConfig(_Strict):
         return self
 
 
+def path_within(inner: str | Path, outer: str | Path) -> bool:
+    """True when `inner` is `outer` or below it, read lexically (relative paths share one base; no file access).
+
+    Two paths of which one is absolute and the other relative cannot be compared lexically: False here, and
+    resolve_dirs compares the resolved paths.
+    """
+    a, b = str(inner), str(outer)
+    if os.path.isabs(a) != os.path.isabs(b):
+        return False
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    return a == b or b == "." or a.startswith(b.rstrip(os.sep) + os.sep)
+
+
+def ensure_outside(state_dir: Path, data_dir: Path) -> None:
+    """Refuse a state directory that is the read-only data directory or lies inside it (symlinks resolved)."""
+    s, d = Path(state_dir).resolve(), Path(data_dir).resolve()
+    if s == d or d in s.parents:
+        raise ConfigError(
+            f"state directory {s} is inside the read-only data_dir {d}; the harness never writes into data_dir "
+            "(set state_dir or KHARNESS_STATE_DIR to a directory outside it)"
+        )
+
+
 def parse_config(data: object) -> HarnessConfig:
     try:
         return HarnessConfig.model_validate(data)
@@ -190,6 +232,7 @@ def resolve_dirs(cfg: HarnessConfig, config_path: Path) -> tuple[Path, Path]:
             state_dir = base / state_dir
     else:
         state_dir = default_state_dir(cfg.enterprise_name)
+    ensure_outside(state_dir, data_dir)
     return data_dir.resolve(), state_dir.resolve()
 
 

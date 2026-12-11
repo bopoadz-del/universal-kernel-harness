@@ -8,6 +8,12 @@ Fake CloudFormation: a change set compares the submitted parameters with the sta
 modifies the task definition (replaced) and the service; anything listed in state["extra_changes"] is
 added to every change set. Executing applies the parameters; state["fail_execute"] makes the stack end in
 UPDATE_ROLLBACK_COMPLETE (or ROLLBACK_COMPLETE on create) instead.
+
+State resources: a created stack holds a file system and a log group (stack["resources"]) unless its
+ExistingFileSystemId / ExistingLogGroupName parameters name retained ones; st["file_systems"] and st["log_groups"]
+are what exists in the account. Creating a log group whose name exists fails the create (as CloudFormation does).
+Deleting a stack keeps its file system and log group (DeletionPolicy Retain, or --retain-resources), unless
+st["no_retain_policy"] lists the logical ids whose old template had no Retain policy.
 """
 
 import json
@@ -130,6 +136,20 @@ elif svc_name == "ssm":
         if name not in st["params"]:
             fail("ParameterNotFound")
         out = {"Parameter": {"Name": name, "Value": st["params"][name]["Value"]}}
+elif svc_name == "efs" and op == "describe-file-systems":
+    systems = st.get("file_systems", [])
+    fs_id = opt("--file-system-id")
+    if fs_id is not None:
+        systems = [f for f in systems if f["FileSystemId"] == fs_id]
+        if not systems:
+            fail("FileSystemNotFound")
+    out = {"FileSystems": [
+        {"FileSystemId": f["FileSystemId"], "LifeCycleState": "available", "Tags": [{"Key": "Name", "Value": f["Name"]}]}
+        for f in systems
+    ]}
+elif svc_name == "logs" and op == "describe-log-groups":
+    prefix = opt("--log-group-name-prefix", "")
+    out = {"logGroups": [{"logGroupName": g} for g in st.get("log_groups", []) if g.startswith(prefix)]}
 elif svc_name == "ecs" and op == "wait" and args[2] == "services-stable":
     if st.get("ecs_unstable"):
         print("Waiter ServicesStable failed: Max attempts exceeded", file=sys.stderr)
@@ -153,6 +173,17 @@ elif svc_name == "cloudformation":
             "Parameters": [{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()],
             "Outputs": outputs(params) if params else [],
         }]}
+    elif op == "describe-stack-resources":
+        if not stack:
+            fail(f"ValidationError: Stack with id {name} does not exist")
+        out = {"StackResources": stack.get("resources", [])}
+    elif op == "describe-stack-events":
+        if not stack:
+            fail(f"ValidationError: Stack with id {name} does not exist")
+        out = {"StackEvents": [
+            {"LogicalResourceId": name, "ResourceType": "AWS::CloudFormation::Stack", "ResourceStatus": e}
+            for e in reversed(stack.get("events", []))
+        ]}
     elif op == "list-change-sets":
         out = {"Summaries": [{"ChangeSetName": n} for n in sets]}
     elif op == "create-change-set":
@@ -213,11 +244,33 @@ elif svc_name == "cloudformation":
     elif op == "execute-change-set":
         cs = sets.pop(opt("--change-set-name"))
         sets.clear()  # executing a change set deletes the stack's other change sets
+        stack_name = name
+        if cs["type"] == "CREATE":
+            p = cs["params"]
+            resources = []
+            log_group = f"/ecs/{stack_name}"
+            if not p.get("ExistingLogGroupName"):
+                if log_group in st.setdefault("log_groups", []):
+                    st["fail_execute"] = True  # AlreadyExists: the create rolls back
+                    st["create_error"] = f"{log_group} already exists"
+                else:
+                    st["log_groups"].append(log_group)
+                    resources.append({"LogicalResourceId": "LogGroup", "ResourceType": "AWS::Logs::LogGroup",
+                                      "PhysicalResourceId": log_group, "ResourceStatus": "CREATE_COMPLETE"})
+            if not p.get("ExistingFileSystemId"):
+                fs_id = f"fs-{len(st.setdefault('file_systems', [])) + 1:08x}"
+                st["file_systems"].append({"FileSystemId": fs_id, "Name": f"{stack_name}-state"})
+                resources.append({"LogicalResourceId": "FileSystem", "ResourceType": "AWS::EFS::FileSystem",
+                                  "PhysicalResourceId": fs_id, "ResourceStatus": "CREATE_COMPLETE"})
+            elif not any(f["FileSystemId"] == p["ExistingFileSystemId"] for f in st.get("file_systems", [])):
+                st["fail_execute"] = True
+            stack["resources"] = resources
         if st.get("fail_execute"):
             stack["StackStatus"] = "ROLLBACK_COMPLETE" if cs["type"] == "CREATE" else "UPDATE_ROLLBACK_COMPLETE"
         else:
             stack["Parameters"] = cs["params"]
             stack["StackStatus"] = "CREATE_COMPLETE" if cs["type"] == "CREATE" else "UPDATE_COMPLETE"
+            stack.setdefault("events", []).append(stack["StackStatus"])
         out = {}
     elif op == "wait" and args[2] in ("stack-create-complete", "stack-update-complete", "stack-delete-complete"):
         want = {"stack-create-complete": "CREATE_COMPLETE", "stack-update-complete": "UPDATE_COMPLETE",
@@ -228,6 +281,24 @@ elif svc_name == "cloudformation":
         print(f"Waiter failed: terminal state {status}", file=sys.stderr)
         sys.exit(255)
     elif op == "delete-stack":
+        retain = set()
+        if "--retain-resources" in args:
+            if not stack or stack["StackStatus"] != "DELETE_FAILED":
+                fail("ValidationError: --retain-resources is only valid for a stack in DELETE_FAILED")
+            i = args.index("--retain-resources") + 1
+            while i < len(args) and not args[i].startswith("--"):
+                retain.add(args[i])
+                i += 1
+        for r in (stack or {}).get("resources", []):
+            if r["ResourceStatus"] == "DELETE_COMPLETE":
+                continue
+            lid = r["LogicalResourceId"]
+            if lid in st.get("no_retain_policy", []) and lid not in retain:  # deleted with the stack
+                if lid == "FileSystem":
+                    st["file_systems"] = [f for f in st["file_systems"] if f["FileSystemId"] != r["PhysicalResourceId"]]
+                elif lid == "LogGroup":
+                    st["log_groups"] = [g for g in st["log_groups"] if g != r["PhysicalResourceId"]]
+        st["deleted_stacks"] = st.get("deleted_stacks", 0) + 1
         st["stack"] = None
         st["change_sets"] = {}
         out = {}
