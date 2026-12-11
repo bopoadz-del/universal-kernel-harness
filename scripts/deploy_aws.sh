@@ -7,20 +7,28 @@
 #   scripts/deploy_aws.sh plan             create a change set, print it (Replace/Remove marked DESTRUCTIVE),
 #                                          then delete it; change nothing. A stack that apply would delete and
 #                                          recreate is reported too, DESTRUCTIVE when it holds state
-#   scripts/deploy_aws.sh apply            push the image, deploy it by digest, wait, then gate on /api/ready
-#   scripts/deploy_aws.sh rollback [TAG]   redeploy the previous image (recorded in SSM) or the image TAG in ECR
+#   scripts/deploy_aws.sh apply            push the CI-verified image, deploy it by digest, wait, gate on /api/ready
+#   scripts/deploy_aws.sh rollback [TAG]   redeploy the previous image (recorded in SSM) or the image TAG in ECR;
+#                                          either must be a digest a CI run verified
 #
 # State: AWS itself. The stack, ECS cluster and service, ECR repository and SSM prefix are all named
 # $KHARNESS_STACK. Secrets are SSM SecureString parameters /$KHARNESS_STACK/<NAME>; the image the service runs
 # and the one it ran before are recorded in /$KHARNESS_STACK/deploy/current-image and .../previous-image.
 #
-# Image (apply): images are always deployed as repository@sha256:digest, never by a mutable tag.
-#   KHARNESS_IMAGE_ARCHIVE   a `docker save` archive to load and push (CI: the image the image job built and
-#                            checked); KHARNESS_EXPECT_IMAGE_ID, if set, must equal the loaded image's id
-#   KHARNESS_LOCAL_IMAGE     an image already in the local docker to push
-#   neither                  build here with the same reproducible flags as CI
-#   The ECR tag is IMAGE_TAG (default: 12-character git sha). Tags are immutable: a tag already in ECR is not
-#   pushed again; its digest is deployed.
+# Image (apply): images are always deployed as repository@sha256:digest, never by a mutable tag, and only a digest
+# that a CI run verified. The record of verified digests is SSM: /$KHARNESS_STACK/deploy/verified/sha256-<hex>, one
+# String parameter per digest (value: the image id, the CI run and the commit). It is written only here, only inside
+# a GitHub Actions run (GITHUB_ACTIONS=true and GITHUB_RUN_ID set), and only for the image that run's image job
+# built twice, compared, checked and ran:
+#   KHARNESS_IMAGE_ARCHIVE + KHARNESS_EXPECT_IMAGE_ID   (CI only) the `docker save` archive of the verified image and
+#                            its image id. The loaded image must have that id and pass scripts/check_image.py; it is
+#                            pushed as IMAGE_TAG, or, when IMAGE_TAG is already in ECR (tags are immutable), the image
+#                            ECR holds under it must have that same image id (its manifest's config digest). Then the
+#                            digest is recorded as verified.
+#   neither                  IMAGE_TAG must already be in ECR, and its digest must be on the verified record (a CI
+#                            run verified it before). Nothing is built or pushed here.
+#   Any other digest is refused before the stack is touched. The ECR tag is IMAGE_TAG (default: 12-character git
+#   sha).
 #
 # Environment:
 #   AWS_REGION (or AWS_DEFAULT_REGION)       required
@@ -39,9 +47,12 @@
 # Deleting and recreating a stack (ROLLBACK_COMPLETE, ROLLBACK_FAILED, DELETE_FAILED: it cannot be updated) never
 # loses state: the EFS file system and the log group have DeletionPolicy Retain (a DELETE_FAILED stack is deleted
 # with --retain-resources for them), and the new stack mounts the retained file system and logs to the retained
-# group (template parameters ExistingFileSystemId / ExistingLogGroupName, filled here). When the old stack was
-# deployed before or holds that state, the recreate is DESTRUCTIVE for everything else in it (load balancer and its
-# DNS name, service, roles): plan says so and apply refuses unless KHARNESS_ALLOW_DESTRUCTIVE=1.
+# group (template parameters ExistingFileSystemId / ExistingLogGroupName, filled here; the retained file system is
+# checked before the old stack is deleted). Only a first creation that never completed (ROLLBACK_COMPLETE, no
+# completed create or update in its events, no state held) is deleted without asking. Any other recreate is
+# DESTRUCTIVE for everything else in the stack (load balancer and its DNS name, service, roles): plan says so and
+# apply refuses unless KHARNESS_ALLOW_DESTRUCTIVE=1. If the stack's resources or event history cannot be read, the
+# script stops (fail closed); it never assumes an empty answer.
 #
 # Secret values are never put on a command line: each goes to `aws ssm put-parameter` through a 0600 temp
 # file (--cli-input-json file://...) in a 0700 temp dir that is removed on exit.
@@ -49,6 +60,7 @@
 # Re-running is safe and resumes: every step checks what exists first (repository, image tag, stack state,
 # leftover change sets), waits for an operation already in progress, and an empty change set is a no-op.
 set -euo pipefail
+shopt -s inherit_errexit # a failure inside $(...) stops the script too (a die in a read helper stops the run)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LIB="$ROOT/scripts/deploy_lib.py"
@@ -104,7 +116,7 @@ command -v python3 >/dev/null || die "python3 not found (need >= $MIN_PYTHON)" 2
 need_tool python3 "$(python3 -c 'import platform; print(platform.python_version())')" "$MIN_PYTHON"
 command -v aws >/dev/null || die "aws CLI not found (need >= $MIN_AWS)" 2
 need_tool aws "$(aws --version 2>&1 | sed -n 's#^aws-cli/\([0-9][0-9.]*\).*#\1#p')" "$MIN_AWS"
-if [ "$MODE" = apply ]; then
+if [ "$MODE" = apply ] && [ -n "${KHARNESS_IMAGE_ARCHIVE:-}" ]; then # docker loads, checks and pushes the archive
   command -v docker >/dev/null || die "docker not found (need >= $MIN_DOCKER)" 2
   need_tool docker "$(docker version --format '{{.Client.Version}}' 2>/dev/null | sed 's/[^0-9.].*//')" "$MIN_DOCKER"
 fi
@@ -174,7 +186,20 @@ REGISTRY="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
 REPO_URI="$REGISTRY/$STACK"
 say "mode $MODE, account $ACCOUNT, region $REGION, stack $STACK"
 
-describe_stack() { awsj cloudformation describe-stacks --stack-name "$STACK" 2>/dev/null || echo '{}'; }
+describe_stack() { # the stack's JSON; '{}' only when it does not exist. Any other failure stops (fail closed)
+  local err="$TMP/describe-stacks.err"
+  if ! awsj cloudformation describe-stacks --stack-name "$STACK" 2>"$err"; then
+    grep -q "does not exist" "$err" || die "cannot read stack $STACK: $(tail -n 1 "$err")"
+    echo '{}'
+  fi
+}
+read_aws() { # OUT_FILE WHAT ARGS...: a read whose answer decides something; failing to read it stops the run
+  local out="$1" what="$2"
+  shift 2
+  awsj "$@" > "$out" 2> "$out.err" || die "cannot read $what ($(tail -n 1 "$out.err")); stopping without changing anything"
+}
+verified_param() { echo "/$STACK/deploy/verified/${1/:/-}"; } # DIGEST -> its SSM record name
+is_verified() { [ -n "$(ssm_value "$(verified_param "$1")")" ]; }
 stack_status() { describe_stack | jget Stacks.0.StackStatus; }
 digest_for_tag() { # print the digest of TAG in ECR, or nothing
   { awsj ecr describe-images --repository-name "$STACK" --image-ids "imageTag=$1" 2>/dev/null || echo '{}'; } \
@@ -287,16 +312,26 @@ if [ "$CS_TYPE" = UPDATE ]; then
   [ -n "$EXISTING_FS_ID" ] || EXISTING_FS_ID="$(describe_stack | python3 "$LIB" param ExistingFileSystemId)"
   EXISTING_LOG_GROUP="$(describe_stack | python3 "$LIB" param ExistingLogGroupName)"
 elif [ "$CS_TYPE" = RECREATE ]; then
-  OWNED="$({ awsj cloudformation describe-stack-resources --stack-name "$STACK" 2>/dev/null || echo '{}'; } \
-    | python3 "$LIB" owned-state)"
+  # what the stack holds and whether it was ever deployed decide whether deleting it is destructive: if either
+  # cannot be read, stop (never assume an empty answer)
+  read_aws "$TMP/resources.json" "the resources of stack $STACK" cloudformation describe-stack-resources --stack-name "$STACK"
+  OWNED="$(python3 "$LIB" owned-state < "$TMP/resources.json")" \
+    || die "cannot tell which state resources stack $STACK holds; stopping without changing anything"
   OLD_FS="$(sed -n 's/^FileSystem //p' <<<"$OWNED")"
   OLD_LG="$(sed -n 's/^LogGroup //p' <<<"$OWNED")"
   [ -n "$OLD_FS" ] || OLD_FS="$(describe_stack | python3 "$LIB" param ExistingFileSystemId)"
   [ -n "$OLD_LG" ] || OLD_LG="$(describe_stack | python3 "$LIB" param ExistingLogGroupName)"
-  if { awsj cloudformation describe-stack-events --stack-name "$STACK" 2>/dev/null || echo '{}'; } \
-    | python3 "$LIB" ever-deployed; then
-    RECREATE_WHY="it was deployed before"
-  fi
+  read_aws "$TMP/events.json" "the event history of stack $STACK" cloudformation describe-stack-events --stack-name "$STACK"
+  rc=0
+  python3 "$LIB" ever-deployed < "$TMP/events.json" || rc=$?
+  case "$rc" in
+    0) RECREATE_WHY="it was deployed before" ;;
+    1) ;;
+    *) die "cannot tell from its event history whether stack $STACK was ever deployed; stopping without changing anything" ;;
+  esac
+  # only a first creation that never completed (ROLLBACK_COMPLETE) can be deleted without loss
+  [ "$STATUS" = ROLLBACK_COMPLETE ] \
+    || RECREATE_WHY="${RECREATE_WHY:+$RECREATE_WHY; }status $STATUS is not a failed first creation"
   [ -z "$OLD_FS" ] || RECREATE_WHY="${RECREATE_WHY:+$RECREATE_WHY; }it holds state file system $OLD_FS"
   [ -z "$OLD_LG" ] || RECREATE_WHY="${RECREATE_WHY:+$RECREATE_WHY; }it holds log group $OLD_LG"
   [ -z "$RECREATE_WHY" ] || RECREATE_DESTRUCTIVE=1
@@ -305,13 +340,23 @@ elif [ "$CS_TYPE" = RECREATE ]; then
 fi
 
 find_retained() { # fill EXISTING_FS_ID / EXISTING_LOG_GROUP from what a deleted stack left behind (Retain)
+  local rc
   if [ -z "$EXISTING_FS_ID" ]; then
-    EXISTING_FS_ID="$(awsj efs describe-file-systems | python3 "$LIB" retained-fs "$STACK-state")" \
-      || die "several file systems are tagged Name=$STACK-state; set KHARNESS_EXISTING_FILE_SYSTEM_ID to the one that holds the state" 2
+    read_aws "$TMP/file-systems.json" "the EFS file systems (looking for one tagged Name=$STACK-state)" \
+      efs describe-file-systems
+    rc=0
+    EXISTING_FS_ID="$(python3 "$LIB" retained-fs "$STACK-state" < "$TMP/file-systems.json")" || rc=$?
+    case "$rc" in
+      0) ;;
+      1) die "several file systems are tagged Name=$STACK-state; set KHARNESS_EXISTING_FILE_SYSTEM_ID to the one that holds the state" 2 ;;
+      *) die "the EFS file system list could not be read; stopping without changing anything" ;;
+    esac
   fi
   if [ -z "$EXISTING_LOG_GROUP" ]; then
-    EXISTING_LOG_GROUP="$({ awsj logs describe-log-groups --log-group-name-prefix "/ecs/$STACK" 2>/dev/null || echo '{}'; } \
-      | python3 "$LIB" retained-log-group "/ecs/$STACK")"
+    read_aws "$TMP/log-groups.json" "the CloudWatch log groups (looking for /ecs/$STACK)" \
+      logs describe-log-groups --log-group-name-prefix "/ecs/$STACK"
+    EXISTING_LOG_GROUP="$(python3 "$LIB" retained-log-group "/ecs/$STACK" < "$TMP/log-groups.json")" \
+      || die "the CloudWatch log group list could not be read; stopping without changing anything"
   fi
 }
 
@@ -348,7 +393,11 @@ if [ "$MODE" = plan ]; then
   DIGEST="$(digest_for_tag "$TAG")"
   if [ -n "$DIGEST" ]; then
     IMAGE_REF="$REPO_URI@$DIGEST"
-    say "image tag $TAG is already in ECR; apply deploys $IMAGE_REF"
+    if is_verified "$DIGEST"; then
+      say "image tag $TAG is already in ECR and a CI run verified it; apply deploys $IMAGE_REF"
+    else
+      say "image tag $TAG is already in ECR but no CI run verified $DIGEST; apply deploys it only from the CI run whose verified image it is"
+    fi
   elif [ -n "$OLD_IMAGE" ]; then
     IMAGE_REF="$OLD_IMAGE"
     say "apply will push $REPO_URI:$TAG and deploy it by digest (a new task definition); the changes below are the rest"
@@ -392,6 +441,9 @@ if [ "$MODE" = rollback ]; then
     [ -n "$IMAGE_REF" ] || die "no previous image recorded in /$STACK/deploy/previous-image; pass a tag: rollback TAG" 2
   fi
   [ "$IMAGE_REF" != "$OLD_IMAGE" ] || die "the service already runs $IMAGE_REF" 2
+  [[ "$IMAGE_REF" =~ @(sha256:[0-9a-f]{64})$ ]] || die "refusing to roll back to $IMAGE_REF: not a digest reference"
+  is_verified "${BASH_REMATCH[1]}" \
+    || die "refusing to roll back to $IMAGE_REF: no CI run verified that digest (no $(verified_param "${BASH_REMATCH[1]}"))" 2
   export IMAGE_REF
   describe_stack | python3 "$LIB" reuse-params "$TMP/params.json"
   HEALTH_PATH="$(describe_stack | python3 "$LIB" param HealthCheckPath)"
@@ -412,34 +464,51 @@ if [ "$MODE" = apply ]; then
     say "created ECR repository $STACK"
   fi
   DIGEST="$(digest_for_tag "$TAG")"
-  if [ -n "$DIGEST" ]; then
-    say "image tag $TAG already in ECR (tags are immutable); deploying its digest, nothing pushed"
-  else
-    if [ -n "${KHARNESS_IMAGE_ARCHIVE:-}" ]; then
-      [ -f "$KHARNESS_IMAGE_ARCHIVE" ] || die "image archive $KHARNESS_IMAGE_ARCHIVE not found" 2
-      LOCAL_IMAGE="$(docker load -i "$KHARNESS_IMAGE_ARCHIVE" | sed -n 's/^Loaded image\( ID\)\{0,1\}: //p' | tail -1)"
-      [ -n "$LOCAL_IMAGE" ] || die "docker load printed no image name for $KHARNESS_IMAGE_ARCHIVE"
-    elif [ -n "${KHARNESS_LOCAL_IMAGE:-}" ]; then
-      LOCAL_IMAGE="$KHARNESS_LOCAL_IMAGE"
-    else
-      docker buildx version >/dev/null 2>&1 || die "docker buildx is needed to build the image reproducibly" 2
-      LOCAL_IMAGE="kharness-deploy:$TAG"
-      SDE="$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)"
-      docker buildx build --provenance=false --sbom=false --build-arg SOURCE_DATE_EPOCH="$SDE" \
-        --output "type=docker,name=$LOCAL_IMAGE,rewrite-timestamp=true" "$ROOT"
-    fi
+  [ -z "$DIGEST" ] || [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || die "ECR reports $DIGEST for $REPO_URI:$TAG: not a digest reference (sha256:<64 hex>); refusing to deploy it"
+  if [ -n "${KHARNESS_IMAGE_ARCHIVE:-}" ]; then
+    # the image a CI run verified: only that run may push it and record its digest as verified
+    { [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${GITHUB_RUN_ID:-}" ]; } \
+      || die "an image archive is deployed only by the CI run that verified it (GITHUB_ACTIONS, GITHUB_RUN_ID); outside CI, apply deploys an IMAGE_TAG a CI run already verified" 2
+    [ -n "${KHARNESS_EXPECT_IMAGE_ID:-}" ] || die "KHARNESS_EXPECT_IMAGE_ID (the verified image id) is required with KHARNESS_IMAGE_ARCHIVE" 2
+    [[ "$KHARNESS_EXPECT_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || die "KHARNESS_EXPECT_IMAGE_ID must be sha256:<64 hex>" 2
+    [ -f "$KHARNESS_IMAGE_ARCHIVE" ] || die "image archive $KHARNESS_IMAGE_ARCHIVE not found" 2
+    LOCAL_IMAGE="$(docker load -i "$KHARNESS_IMAGE_ARCHIVE" | sed -n 's/^Loaded image\( ID\)\{0,1\}: //p' | tail -1)"
+    [ -n "$LOCAL_IMAGE" ] || die "docker load printed no image name for $KHARNESS_IMAGE_ARCHIVE"
     IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")"
-    if [ -n "${KHARNESS_EXPECT_IMAGE_ID:-}" ] && [ "$IMAGE_ID" != "$KHARNESS_EXPECT_IMAGE_ID" ]; then
-      die "image $LOCAL_IMAGE is $IMAGE_ID, not the verified image $KHARNESS_EXPECT_IMAGE_ID; refusing to push it"
-    fi
+    [ "$IMAGE_ID" = "$KHARNESS_EXPECT_IMAGE_ID" ] \
+      || die "image $LOCAL_IMAGE is $IMAGE_ID, not the verified image $KHARNESS_EXPECT_IMAGE_ID; refusing to push it"
     python3 "$ROOT/scripts/check_image.py" --image "$LOCAL_IMAGE" || die "image $LOCAL_IMAGE failed the image checks"
-    aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
-    docker tag "$LOCAL_IMAGE" "$REPO_URI:$TAG"
-    docker push "$REPO_URI:$TAG"
-    DIGEST="$(digest_for_tag "$TAG")"
-    [ -n "$DIGEST" ] || die "pushed $REPO_URI:$TAG but ECR reports no digest for it"
-    say "pushed image $IMAGE_ID as $REPO_URI:$TAG ($DIGEST)"
+    if [ -n "$DIGEST" ]; then
+      # tags are immutable, so nothing is pushed; the image ECR holds under the tag must be the verified one
+      read_aws "$TMP/manifest.json" "the manifest of $REPO_URI:$TAG" ecr batch-get-image --repository-name "$STACK" \
+        --image-ids "imageDigest=$DIGEST" --accepted-media-types application/vnd.docker.distribution.manifest.v2+json \
+        application/vnd.oci.image.manifest.v1+json
+      ECR_IMAGE_ID="$(python3 "$LIB" manifest-config < "$TMP/manifest.json")" \
+        || die "ECR returned no image manifest for $REPO_URI:$TAG ($DIGEST); cannot tell which image it is"
+      [ "$ECR_IMAGE_ID" = "$KHARNESS_EXPECT_IMAGE_ID" ] \
+        || die "image tag $TAG is already in ECR as $DIGEST, image $ECR_IMAGE_ID, which is not the image this CI run verified ($KHARNESS_EXPECT_IMAGE_ID); refusing to deploy it (use a new IMAGE_TAG)"
+      say "image tag $TAG already in ECR (tags are immutable) and holds the verified image $IMAGE_ID; nothing pushed"
+    else
+      aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+      docker tag "$LOCAL_IMAGE" "$REPO_URI:$TAG"
+      docker push "$REPO_URI:$TAG"
+      DIGEST="$(digest_for_tag "$TAG")"
+      [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+        || die "pushed $REPO_URI:$TAG but ECR reports ${DIGEST:-no digest} for it: not a digest reference"
+      say "pushed image $IMAGE_ID as $REPO_URI:$TAG ($DIGEST)"
+    fi
+    RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/$GITHUB_RUN_ID"
+    put_record "$(verified_param "$DIGEST")" "image=$IMAGE_ID run=$RUN_URL commit=${GITHUB_SHA:-}"
+    say "recorded $DIGEST as verified by CI run $RUN_URL"
+  else
+    [ -n "$DIGEST" ] \
+      || die "image tag $TAG is not in ECR; apply deploys only an image a CI run verified: run the deploy-aws workflow (mode apply), or pass an IMAGE_TAG a CI run already pushed" 2
+    say "image tag $TAG is in ECR as $DIGEST; nothing built or pushed here"
   fi
+  # the gate: only a digest on the verified record is deployed
+  is_verified "$DIGEST" \
+    || die "refusing to deploy $REPO_URI@$DIGEST: no CI run verified that digest (no $(verified_param "$DIGEST"))" 2
   IMAGE_REF="$REPO_URI@$DIGEST"
   export IMAGE_REF STACK CPU MEMORY CONFIG_IN_IMAGE HEALTH_PATH CERTIFICATE_ARN DOMAIN_NAME
 
@@ -451,6 +520,9 @@ if [ "$MODE" = apply ]; then
     rm -f "$TMP/secret.json"
   done
   if [ "$CS_TYPE" = RECREATE ]; then
+    # the retained file system the new stack is to mount must exist before the old stack is deleted
+    find_retained
+    check_retained_fs
     RETAIN=()
     if [ "$STATUS" = DELETE_FAILED ]; then # only a DELETE_FAILED stack takes --retain-resources
       grep -q '^FileSystem ' <<<"$OWNED" && RETAIN+=(FileSystem)

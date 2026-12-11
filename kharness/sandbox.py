@@ -30,12 +30,18 @@ class Evidence:
     files: set[str] = field(default_factory=set)
     # the column header of each table cell the model was shown: the exit check reads a ratio or percent unit from it
     labels: dict[str, str] = field(default_factory=dict)
+    # cells displayed as a percent (XLSX percent number format, or "%" in the column header): they store the fraction
+    percent_format: set[str] = field(default_factory=set)
 
-    def record(self, pointer: str, value: object, file_id: str, label: str | None = None) -> None:
+    def record(
+        self, pointer: str, value: object, file_id: str, label: str | None = None, percent_format: bool = False
+    ) -> None:
         self.values[pointer] = value
         self.files.add(file_id)
         if label is not None:
             self.labels[pointer] = label
+        if percent_format:
+            self.percent_format.add(pointer)
 
 
 class Sandbox:
@@ -113,7 +119,7 @@ class Sandbox:
                                     "pointer": c.pointer,
                                 }
                             )
-                            self.evidence.record(c.pointer, c.value, fid, col)
+                            self.evidence.record(c.pointer, c.value, fid, col, c.percent_format)
                             if len(out) >= MAX_HITS:
                                 return out
             for p in pf.paragraphs:
@@ -159,7 +165,9 @@ class Sandbox:
             for c in cols:
                 cell = row[idx[c]]
                 rec[c] = {"value": cell.value, "pointer": cell.pointer}
-                self.evidence.record(cell.pointer, cell.value, file_id, c)
+                if cell.percent_format:
+                    rec[c]["display"] = "percent"  # the cell stores a fraction shown as value * 100 %
+                self.evidence.record(cell.pointer, cell.value, file_id, c, cell.percent_format)
             rows.append(rec)
         return {"file_id": file_id, "sheet": t.sheet, "columns": cols, "rows": rows, "matched": matched}
 

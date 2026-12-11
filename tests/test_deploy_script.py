@@ -100,6 +100,13 @@ class Env:
             "ANTHROPIC_API_KEY": SECRET_KEY,
             "IMAGE_TAG": "abc123",
             "KHARNESS_IMAGE_ARCHIVE": str(self.archive),
+            "KHARNESS_EXPECT_IMAGE_ID": ARCHIVE_ID,
+            # the CI run that verified the archive (deploy_aws.sh records verified digests only inside one)
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_RUN_ID": "4242",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "owner/universal-kernel-harness",
+            "GITHUB_SHA": "abc123def4567890",
             "KHARNESS_POLL_SECONDS": "0",
             "KHARNESS_STATE_DIR": str(self.tmp / "kstate"),
         }
@@ -118,8 +125,18 @@ def env(tmp_path: Path) -> Env:
     return Env(tmp_path)
 
 
-def deployed(env: Env, tags: dict[str, str], current: str, **params: str) -> None:
-    """A stack that already runs REPO@tags[current]."""
+def verified_record(digest_: str) -> str:
+    return "/kernel-harness/deploy/verified/" + digest_.replace(":", "-")
+
+
+def deployed(
+    env: Env, tags: dict[str, str], current: str, verified: tuple[str, ...] | None = None, **params: str
+) -> None:
+    """A stack that already runs REPO@tags[current].
+
+    Every tag's digest is on the verified record (a CI run verified it) unless `verified` names the tags that are;
+    the image tagged abc123 (IMAGE_TAG in these tests) is the archive's image, any other a different image.
+    """
     base = {
         "ImageUri": f"{REPO}@{tags[current]}",
         "VpcId": "vpc-0abc",
@@ -135,9 +152,14 @@ def deployed(env: Env, tags: dict[str, str], current: str, **params: str) -> Non
         "GeminiKey": "false",
     }
     base.update(params)
+    ok = tags if verified is None else {t: tags[t] for t in verified}
     env.update_state(
         repos=["kernel-harness"],
         images={"kernel-harness": tags},
+        image_ids={
+            d: ARCHIVE_ID if t == "abc123" else "sha256:" + f"{n + 1:x}" * 64 for n, (t, d) in enumerate(tags.items())
+        },
+        params={verified_record(d): {"Type": "String", "Value": "image=x run=y commit=z"} for d in ok.values()},
         stack={"StackStatus": "UPDATE_COMPLETE", "Parameters": base},
     )
 
@@ -194,14 +216,78 @@ def test_apply_refuses_an_image_that_fails_the_image_checks(env: Env) -> None:
     assert "push" not in env.docker_ops()
 
 
-def test_apply_without_archive_builds_reproducibly(env: Env) -> None:
-    r = env.run("apply", KHARNESS_IMAGE_ARCHIVE="<unset>")
+def test_apply_records_the_digest_it_pushed_as_verified_by_the_ci_run(env: Env) -> None:
+    r = env.run("apply")
     assert r.returncode == 0, r.stderr
-    (build,) = [c["docker"] for c in env.calls() if c.get("docker", [])[:2] == ["buildx", "build"]]
-    assert "--provenance=false" in build and "--sbom=false" in build
-    assert any(a.startswith("SOURCE_DATE_EPOCH=") for a in build)
-    assert any("rewrite-timestamp=true" in a for a in build)
-    assert env.stack_params()["ImageUri"].startswith(f"{REPO}@sha256:")
+    st = env.get_state()
+    pushed = st["images"]["kernel-harness"]["abc123"]
+    record = st["params"][verified_record(pushed)]["Value"]
+    assert ARCHIVE_ID in record and "/actions/runs/4242" in record and "abc123def4567890" in record
+    puts = [c["argv"] for c in env.calls() if c.get("argv", [])[:2] == ["ssm", "put-parameter"]]
+    record_put = next(i for i, a in enumerate(puts) if verified_record(pushed) in a)
+    changes = [c["argv"] for c in env.calls() if c.get("argv", [])[:2] == ["cloudformation", "create-change-set"]]
+    assert record_put >= 0 and changes  # recorded, then deployed
+
+
+def test_apply_without_archive_deploys_only_a_verified_tag(env: Env) -> None:
+    no_archive = {"KHARNESS_IMAGE_ARCHIVE": "<unset>", "KHARNESS_EXPECT_IMAGE_ID": "<unset>"}
+    # nothing is built here: a tag that is not in ECR is refused
+    r = env.run("apply", **no_archive)
+    assert r.returncode == 2 and "not in ECR" in r.stderr
+    assert not [c for c in env.calls() if "docker" in c]
+    # a tag in ECR that no CI run verified is refused before the stack is touched
+    deployed(env, {"old1": digest(1), "abc123": digest(2)}, current="old1", verified=("old1",))
+    r = env.run("apply", **no_archive)
+    assert r.returncode == 2 and "no CI run verified" in r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+    assert "cloudformation create-change-set" not in env.aws_ops()
+    # once a CI run verified it, the same tag deploys, with nothing loaded, built or pushed
+    deployed(env, {"old1": digest(1), "abc123": digest(2)}, current="old1")
+    r = env.run("apply", **no_archive)
+    assert r.returncode == 0, r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(2)}"
+    assert not [c for c in env.calls() if "docker" in c]
+
+
+def test_manual_apply_with_an_existing_tag_of_another_image_is_refused(env: Env) -> None:
+    """deploy-aws apply with an image_tag already in ECR: the tag must hold the image this run verified."""
+    deployed(env, {"old1": digest(1), "v9": digest(9)}, current="old1")
+    r = env.run("apply", IMAGE_TAG="v9")
+    assert r.returncode == 1
+    assert "not the image this CI run verified" in r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+    assert "cloudformation create-change-set" not in env.aws_ops()
+    assert "push" not in env.docker_ops()
+
+
+def test_manual_apply_stops_when_the_tag_manifest_cannot_be_read(env: Env) -> None:
+    deployed(env, {"old1": digest(1), "abc123": digest(2)}, current="old1")
+    env.update_state(ecr_manifest_unreadable=True)
+    r = env.run("apply")
+    assert r.returncode == 1 and "cannot read the manifest" in r.stderr
+    assert "cloudformation create-change-set" not in env.aws_ops()
+
+
+def test_an_archive_is_deployed_only_from_the_ci_run_that_verified_it(env: Env) -> None:
+    r = env.run("apply", GITHUB_ACTIONS="<unset>", GITHUB_RUN_ID="<unset>")
+    assert r.returncode == 2 and "only by the CI run that verified it" in r.stderr
+    r = env.run("apply", KHARNESS_EXPECT_IMAGE_ID="<unset>")
+    assert r.returncode == 2 and "KHARNESS_EXPECT_IMAGE_ID" in r.stderr
+    assert not [c for c in env.calls() if c.get("docker", [""])[0] in ("load", "push")]
+    assert env.get_state()["stack"] is None
+
+
+def test_rollback_refuses_a_digest_no_ci_run_verified(env: Env) -> None:
+    deployed(env, {"v1": digest(1), "v2": digest(2)}, current="v2", verified=("v2",))
+    r = env.run("rollback", "v1")
+    assert r.returncode == 2 and "no CI run verified" in r.stderr
+    env.update_state(
+        params={"/kernel-harness/deploy/previous-image": {"Type": "String", "Value": f"{REPO}@{digest(1)}"}}
+    )
+    r = env.run("rollback")
+    assert r.returncode == 2 and "no CI run verified" in r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(2)}"
+    assert "cloudformation create-change-set" not in env.aws_ops()
 
 
 def test_secrets_never_on_command_line_and_files_are_private(env: Env) -> None:
@@ -235,8 +321,10 @@ def test_update_records_previous_image_and_reuses_existing_tag(env: Env) -> None
     assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(2)}"
     assert st["params"]["/kernel-harness/deploy/previous-image"]["Value"] == f"{REPO}@{digest(1)}"
     assert st["params"]["/kernel-harness/deploy/current-image"]["Value"] == f"{REPO}@{digest(2)}"
-    # tag already in ECR (immutable): nothing loaded or pushed
-    assert not {"load", "push", "buildx build"} & set(env.docker_ops())
+    # tag already in ECR (immutable): the archive is loaded only to confirm it is the image ECR holds; nothing pushed
+    assert "push" not in env.docker_ops() and "buildx build" not in env.docker_ops()
+    assert any(c.get("argv", [])[:2] == ["ecr", "batch-get-image"] for c in env.calls())
+    assert verified_record(digest(2)) in st["params"]
     assert "Replace" in r.stdout and "TaskDefinition" in r.stdout
     assert "cloudformation wait stack-update-complete" in env.aws_ops()
 
@@ -446,7 +534,7 @@ def test_rollback_to_previous_image(env: Env) -> None:
     assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
     # rolling back records the image it replaced, so a second rollback undoes the first
     assert st["params"]["/kernel-harness/deploy/previous-image"]["Value"] == f"{REPO}@{digest(2)}"
-    assert not {"load", "push", "buildx build"} & set(env.docker_ops())
+    assert "push" not in env.docker_ops()
     # every other parameter keeps its value
     rb = [c for c in env.calls() if "parameters" in c][-1]["parameters"]
     assert {p["ParameterKey"] for p in rb if p.get("UsePreviousValue")} >= {"VpcId", "SubnetIds", "AnthropicKey"}
@@ -792,6 +880,94 @@ def test_failed_first_create_without_state_is_not_destructive(env: Env) -> None:
     assert r.returncode == 0, r.stderr
     p = env.stack_params()
     assert p["ExistingFileSystemId"] == "" and p["ExistingLogGroupName"] == ""  # the stack makes its own
+
+
+@pytest.mark.parametrize("status", ["DELETE_FAILED", "ROLLBACK_FAILED", "ROLLBACK_COMPLETE"])
+@pytest.mark.parametrize("unreadable", ["events_unreadable", "resources_unreadable", "stacks_unreadable"])
+def test_unreadable_history_or_resources_stop_before_any_delete(env: Env, status: str, unreadable: str) -> None:
+    """When the stack's events or resources cannot be read, nothing is assumed: plan and apply stop, even with
+    KHARNESS_ALLOW_DESTRUCTIVE=1, and the stack is never deleted."""
+    failed_stack(env, status, deployed_before=True, holds_state=False)
+    env.update_state(**{unreadable: True})
+    for mode, extra in (("plan", {}), ("apply", {}), ("apply", {"KHARNESS_ALLOW_DESTRUCTIVE": "1"})):
+        r = env.run(mode, **extra)
+        assert r.returncode != 0, (mode, extra, r.stdout)
+        assert "cannot read" in r.stderr, r.stderr
+        assert "Traceback" not in r.stderr
+        assert "cloudformation delete-stack" not in env.aws_ops()
+    assert env.get_state()["stack"]["StackStatus"] == status
+    assert "push" not in env.docker_ops()
+
+
+@pytest.mark.parametrize("status", ["DELETE_FAILED", "ROLLBACK_FAILED"])
+def test_a_failed_stack_that_is_not_a_failed_first_create_is_destructive(env: Env, status: str) -> None:
+    """DELETE_FAILED and ROLLBACK_FAILED are never a plain failed creation: even with no deploy in the history and
+    no state held, deleting them needs KHARNESS_ALLOW_DESTRUCTIVE=1."""
+    failed_stack(env, status, deployed_before=False, holds_state=False)
+    plan = env.run("plan")
+    assert plan.returncode == 0, plan.stderr
+    assert (
+        "DESTRUCTIVE Delete and recreate" in plan.stdout
+        and f"status {status} is not a failed first creation" in plan.stdout
+    )
+    r = env.run("apply")
+    assert r.returncode == 1 and "DESTRUCTIVE" in r.stderr and "KHARNESS_ALLOW_DESTRUCTIVE=1" in r.stderr
+    assert "cloudformation delete-stack" not in env.aws_ops()
+    r = env.run("apply", KHARNESS_ALLOW_DESTRUCTIVE="1")
+    assert r.returncode == 0, r.stderr
+    assert "DESTRUCTIVE (allowed by KHARNESS_ALLOW_DESTRUCTIVE=1)" in r.stdout
+
+
+def test_a_failed_file_system_lookup_is_reported_cleanly(env: Env) -> None:
+    env.update_state(efs_unreadable=True)
+    for mode in ("plan", "apply"):
+        r = env.run(mode)
+        assert r.returncode == 1, (mode, r.stdout)
+        assert "cannot read the EFS file systems" in r.stderr
+        assert "several file systems" not in r.stderr and "Traceback" not in r.stderr
+        assert "cloudformation create-change-set" not in env.aws_ops()
+    assert env.get_state()["stack"] is None
+
+
+def test_deploy_lib_lookups_fail_closed_on_unreadable_input() -> None:
+    for cmd in (
+        ["retained-fs", "kernel-harness-state"],
+        ["owned-state"],
+        ["ever-deployed"],
+        ["retained-log-group", "x"],
+    ):
+        for stdin in ("", "{}", "not json", '{"FileSystems": null, "StackResources": 3}'):
+            r = subprocess.run(
+                [sys.executable, str(LIB), *cmd], input=stdin, capture_output=True, text=True, check=False
+            )
+            assert r.returncode == 2, (cmd, stdin, r.stdout)
+            assert "Traceback" not in r.stderr and r.stderr.startswith("deploy_lib:"), r.stderr
+    several = {"FileSystems": [{"FileSystemId": f"fs-{i}", "Tags": [{"Key": "Name", "Value": "n"}]} for i in (1, 2)]}
+    r = subprocess.run(
+        [sys.executable, str(LIB), "retained-fs", "n"], input=json.dumps(several), capture_output=True, text=True
+    )
+    assert r.returncode == 1  # several: a distinct exit code from "unreadable"
+
+
+def test_recreate_checks_the_retained_file_system_before_deleting_the_stack(env: Env) -> None:
+    """The file system the new stack is to mount is checked before delete-stack: if it is gone, nothing is deleted."""
+    failed_stack(env, "DELETE_FAILED", deployed_before=True, holds_state=True)
+    env.update_state(file_systems=[])  # the state file system was deleted outside the stack
+    r = env.run("apply", KHARNESS_ALLOW_DESTRUCTIVE="1")
+    assert r.returncode == 2
+    assert f"the retained state file system {FS_OLD} does not exist" in r.stderr
+    assert "cloudformation delete-stack" not in env.aws_ops()
+    assert env.get_state()["stack"]["StackStatus"] == "DELETE_FAILED"
+    # with the file system present, the check runs before the delete and the recreate goes ahead
+    env.update_state(file_systems=[{"FileSystemId": FS_OLD, "Name": "kernel-harness-state"}])
+    r = env.run("apply", KHARNESS_ALLOW_DESTRUCTIVE="1")
+    assert r.returncode == 0, r.stderr
+    ops = env.aws_ops()
+    delete = ops.index("cloudformation delete-stack")
+    checks = [i for i, c in enumerate(env.calls()) if c.get("argv", [])[:2] == ["efs", "describe-file-systems"]]
+    calls = env.calls()
+    delete_call = next(i for i, c in enumerate(calls) if c.get("argv", [])[:2] == ["cloudformation", "delete-stack"])
+    assert delete >= 0 and any(i < delete_call for i in checks if "--file-system-id" in calls[i]["argv"])
 
 
 def test_create_reattaches_state_a_deleted_stack_left_behind(env: Env) -> None:

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Check the Dockerfile (and, with --image, the built image) for faults no other gate catches:
 
-1. the service must run as a non-root user (USER in the final stage: a non-zero numeric uid, not root),
+1. the service must run as a non-root user: the final stage's USER, and the built image's Config.User, must be a
+   numeric uid that is not 0 read as a number ("0", "00", "000", "0:0", "00:00" and "root" are all root; an empty
+   or missing user is root; any other name could map to root and is refused),
 2. every `pip install` must check hashes (--require-hashes; nothing may turn hash checking off),
 3. the HEALTHCHECK must probe the real liveness route (the path of the API's liveness endpoint, /api/health),
 4. every FROM must name its image by digest (image@sha256:<64 hex>), after ARG defaults are substituted;
@@ -25,7 +27,7 @@ import sys
 from pathlib import Path
 
 LIVENESS_PATH = "/api/health"  # tests/test_dockerfile.py checks this is the API's real liveness route
-ROOT_USERS = {"root", "0"}
+ROOT_USERS = {"root"}  # user names that are uid 0; numeric uids are read as numbers
 DIGEST_REF = re.compile(r"@sha256:[0-9a-f]{64}$")
 PACKAGING_TOOLS = ("pip", "setuptools", "wheel")  # setuptools also ships pkg_resources and _distutils_hack
 _ARG_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
@@ -55,13 +57,29 @@ def instructions(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def _user_problem(user: str | None, where: str) -> str | None:
-    if not user:
-        return f"{where}: no USER, so the container runs as root"
-    name = user.split(":", 1)[0].strip()
+def user_uid(user: str | None) -> int | None:
+    """The uid a USER value (Dockerfile USER, or an image's Config.User) runs as; None when it cannot be told.
+
+    Empty (no USER) is root, uid 0. The user part is read numerically: "0", "00", "000", "0:0" and "00:00" are all
+    uid 0. A name is resolved only when it is root (uid 0); any other name could map to any uid, so it is None.
+    """
+    if user is None or not user.strip():
+        return 0
+    name = user.strip().strip("\"'").split(":", 1)[0].strip()
+    if name.isascii() and name.isdigit():
+        return int(name)
     if name in ROOT_USERS:
-        return f"{where}: USER {user} runs as root"
-    if not name.isdigit():
+        return 0
+    return None
+
+
+def _user_problem(user: str | None, where: str) -> str | None:
+    if user is None or not user.strip():
+        return f"{where}: no USER, so the container runs as root"
+    uid = user_uid(user)
+    if uid == 0:
+        return f"{where}: USER {user} runs as root (uid 0)"
+    if uid is None:
         return f"{where}: USER {user} is not a numeric uid (a name can map to root)"
     return None
 
@@ -152,7 +170,7 @@ def check_dockerfile(text: str) -> list[str]:
 def check_image_config(config: dict) -> list[str]:
     """Checks on `docker image inspect` output (the image's .Config)."""
     problems = []
-    if (p := _user_problem(config.get("User") or None, "image")) is not None:
+    if (p := _user_problem(str(config.get("User") or ""), "image")) is not None:
         problems.append(p)
     test = (config.get("Healthcheck") or {}).get("Test") or []
     paths = _health_paths(" ".join(test))

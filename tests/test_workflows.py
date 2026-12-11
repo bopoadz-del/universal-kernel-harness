@@ -389,6 +389,65 @@ def test_deploy_steps_verify_the_image_id() -> None:
     assert "KHARNESS_EXPECT_IMAGE_ID" in (ROOT / "scripts" / "deploy_aws.sh").read_text()
 
 
+LIVE_SMOKE_MIN_SCORE = 0.75  # the scored question set must keep at least this score on the real providers
+
+
+def test_live_smoke_minimum_score_is_pinned_and_positive() -> None:
+    run = step_with("ci.yml", "live-smoke", "kharness eval")["run"]
+    scores = re.findall(r"--min-score[ =]([0-9.]+)", run)
+    assert len(scores) == 1, run
+    assert float(scores[0]) == LIVE_SMOKE_MIN_SCORE
+    assert float(scores[0]) > 0
+    assert "--questions example/questions.json" in run
+
+
+def test_image_job_saves_the_image_the_deploy_jobs_consume() -> None:
+    """Every caller that deploys asks checks.yml to save the image; the image job saves the image it checked; each
+    deploy job downloads that artifact and hands exactly that archive to deploy_aws.sh."""
+    assert jobs("ci.yml")["checks"]["with"]["save_image"] == (
+        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+    )
+    deploy_if = jobs("ci.yml")["deploy"]["if"]
+    assert "github.event_name == 'push'" in deploy_if and "github.ref == 'refs/heads/main'" in deploy_if
+    assert jobs("deploy-aws.yml")["checks"]["with"]["save_image"] == "${{ inputs.mode == 'apply' }}"
+    image_steps = steps("checks.yml", "image")
+    checked = step_with("checks.yml", "image", "check_image.py --image")["run"]
+    save = next(s for s in image_steps if "docker save" in str(s.get("run", "")))
+    assert save["if"] == "inputs.save_image"
+    saved_image = re.search(r"docker save (\S+) -o (\S+)", save["run"])
+    assert saved_image is not None
+    assert saved_image.group(1) in checked  # the image that passed the checks is the one saved
+    assert "image_id=$a" in step_with("checks.yml", "image", "image_id=")["run"]
+    assert "inspect --format '{{.Id}}' kharness:repro1" in step_with("checks.yml", "image", "image_id=")["run"]
+    up = next(s for s in image_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert up["if"] == "inputs.save_image" and up["with"]["path"] == saved_image.group(2)
+    assert up["with"]["if-no-files-found"] == "error"
+    for wf, archive_var in (("ci.yml", "KHARNESS_IMAGE_ARCHIVE"), ("deploy-aws.yml", "IMAGE_ARCHIVE")):
+        dl = next(s for s in steps(wf, "deploy") if str(s.get("uses", "")).startswith("actions/download-artifact@"))
+        assert dl["with"]["name"] == up["with"]["name"]
+        env = next(s for s in steps(wf, "deploy") if s.get("id") == "deploy")["env"]
+        assert env[archive_var] == dl["with"]["path"] + "/" + saved_image.group(2), wf
+    assert "if" not in next(
+        s for s in steps("ci.yml", "deploy") if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    )
+    dispatch_dl = next(
+        s for s in steps("deploy-aws.yml", "deploy") if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    )
+    assert dispatch_dl["if"] == "inputs.mode == 'apply'"
+
+
+def test_apply_deploys_only_ci_verified_digests() -> None:
+    """The deploy steps hand deploy_aws.sh the verified image id; the script records and checks verified digests."""
+    script = (ROOT / "scripts" / "deploy_aws.sh").read_text()
+    for needle in ("verified_param", "is_verified", "manifest-config", "GITHUB_RUN_ID", "no CI run verified"):
+        assert needle in script, needle
+    assert "KHARNESS_LOCAL_IMAGE" not in script and "buildx build" not in script  # nothing unverified is built
+    dispatch = next(s for s in steps("deploy-aws.yml", "deploy") if s.get("id") == "deploy")["run"]
+    assert 'KHARNESS_EXPECT_IMAGE_ID="$VERIFIED_IMAGE_ID"' in dispatch
+    readme = (ROOT / "README.md").read_text()
+    assert "/deploy/verified/" in readme
+
+
 def test_workflow_tests_run_in_the_normal_suite() -> None:
     assert os.path.basename(__file__).startswith("test_")
     assert "python -m pytest" in step_with("checks.yml", "test", "python -m pytest")["run"]

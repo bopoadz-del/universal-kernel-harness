@@ -28,6 +28,11 @@ def test_every_shipped_formula_and_kernel_states_its_source():
         assert isinstance(item.get("source"), str) and item["source"].strip(), item.get("name")
         assert "synthetic" in item["source"].lower(), item["name"]  # the demo says plainly that it is not real data
     assert "synthetic test data" in (EXAMPLE / "SOURCE.md").read_text().lower()
+    # the demo is synthetic only because no official source could be fetched: SOURCE.md records each attempt
+    source = (EXAMPLE / "SOURCE.md").read_text()
+    for host in ("www.census.gov", "www.ons.gov.uk", "www.abs.gov.au", "ec.europa.eu/eurostat", "catalog.data.gov"):
+        assert host in source, host
+    assert "refused" in source and "2026-12-11" in source
 
 
 def test_source_is_shown_and_survives_a_restart(tmp_path):

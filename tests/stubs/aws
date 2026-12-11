@@ -14,6 +14,11 @@ ExistingFileSystemId / ExistingLogGroupName parameters name retained ones; st["f
 are what exists in the account. Creating a log group whose name exists fails the create (as CloudFormation does).
 Deleting a stack keeps its file system and log group (DeletionPolicy Retain, or --retain-resources), unless
 st["no_retain_policy"] lists the logical ids whose old template had no Retain policy.
+
+ECR: `batch-get-image` answers a manifest whose config digest is st["image_ids"][digest] (the image id the docker
+stub pushed under that digest). Failures: st["stacks_unreadable"], st["resources_unreadable"],
+st["events_unreadable"], st["efs_unreadable"] and st["ecr_manifest_unreadable"] make that read fail with an error
+other than "does not exist" (expired token, access denied, throttling).
 """
 
 import json
@@ -120,6 +125,20 @@ elif svc_name == "ecr":
         if tag not in images:
             fail("ImageNotFoundException")
         out = {"imageDetails": [{"imageTags": [tag], "imageDigest": images[tag]}]}
+    elif op == "batch-get-image":
+        # the manifest's config digest is the image id: st["image_ids"][digest] (set by the docker stub's push)
+        repo = opt("--repository-name")
+        if repo not in st["repos"]:
+            fail("RepositoryNotFoundException")
+        if st.get("ecr_manifest_unreadable"):
+            fail("AccessDeniedException: not authorized to perform ecr:BatchGetImage")
+        dig = opt("--image-ids").removeprefix("imageDigest=")
+        if dig not in st["images"].get(repo, {}).values():
+            out = {"images": [], "failures": [{"failureCode": "ImageNotFound"}]}
+        else:
+            config = st.get("image_ids", {}).get(dig, "sha256:" + "e" * 64)
+            manifest = {"schemaVersion": 2, "config": {"digest": config}}
+            out = {"images": [{"imageId": {"imageDigest": dig}, "imageManifest": json.dumps(manifest)}]}
     elif op == "get-login-password":
         print("stub-password")
         sys.exit(0)
@@ -137,6 +156,8 @@ elif svc_name == "ssm":
             fail("ParameterNotFound")
         out = {"Parameter": {"Name": name, "Value": st["params"][name]["Value"]}}
 elif svc_name == "efs" and op == "describe-file-systems":
+    if st.get("efs_unreadable"):
+        fail("AccessDeniedException: not authorized to perform elasticfilesystem:DescribeFileSystems")
     systems = st.get("file_systems", [])
     fs_id = opt("--file-system-id")
     if fs_id is not None:
@@ -160,6 +181,8 @@ elif svc_name == "cloudformation":
     name = opt("--stack-name")
     sets = st.setdefault("change_sets", {})
     if op == "describe-stacks":
+        if st.get("stacks_unreadable"):
+            fail("ExpiredToken: The security token included in the request is expired")
         if not stack or stack["StackStatus"] == "DELETE_COMPLETE":
             fail(f"ValidationError: Stack with id {name} does not exist")
         if stack["StackStatus"].endswith("_IN_PROGRESS") and stack["StackStatus"] != "REVIEW_IN_PROGRESS":
@@ -174,10 +197,14 @@ elif svc_name == "cloudformation":
             "Outputs": outputs(params) if params else [],
         }]}
     elif op == "describe-stack-resources":
+        if st.get("resources_unreadable"):
+            fail("AccessDenied: not authorized to perform cloudformation:DescribeStackResources")
         if not stack:
             fail(f"ValidationError: Stack with id {name} does not exist")
         out = {"StackResources": stack.get("resources", [])}
     elif op == "describe-stack-events":
+        if st.get("events_unreadable"):
+            fail("Throttling: Rate exceeded")
         if not stack:
             fail(f"ValidationError: Stack with id {name} does not exist")
         out = {"StackEvents": [

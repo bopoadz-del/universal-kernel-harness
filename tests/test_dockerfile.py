@@ -100,6 +100,41 @@ def test_checker_catches_each_fault(dockerfile: str, message: str | None) -> Non
         assert any(message in p for p in problems), problems
 
 
+ROOT_SPELLINGS = ["0", "00", "000", "0:0", "00:00", "0:10001", "root", "root:root", '"0"']
+
+
+@pytest.mark.parametrize("user", ROOT_SPELLINGS)
+def test_every_spelling_of_root_is_refused_in_the_dockerfile(user: str, tmp_path: Path) -> None:
+    """A fixture Dockerfile whose final stage runs as uid 0, spelled any way, fails the check (and the CLI)."""
+    dockerfile = f"FROM {PINNED_X}\nUSER {user}\nHEALTHCHECK CMD curl http://l/api/health\n"
+    problems = ci.check_dockerfile(dockerfile)
+    assert any("runs as root" in p for p in problems), (user, problems)
+    path = tmp_path / "Dockerfile"
+    path.write_text(dockerfile)
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check_image.py"), "--dockerfile", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == 1 and "runs as root" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("user", [*ROOT_SPELLINGS, "", "   "])
+def test_every_spelling_of_root_is_refused_in_the_image_config(user: str) -> None:
+    good = {"User": "10001:10001", "Healthcheck": {"Test": ["CMD", "python", "-c", "urlopen('http://x/api/health')"]}}
+    problems = ci.check_image_config({**good, "User": user})
+    assert problems and ("runs as root" in problems[0] or "no USER" in problems[0]), (user, problems)
+
+
+@pytest.mark.parametrize(
+    ("user", "uid"),
+    [("10001", 10001), ("10001:10001", 10001), ("010001", 10001), ("1", 1), ("app", None), ("", 0), (None, 0)],
+)
+def test_user_uid_reads_the_user_numerically(user: str | None, uid: int | None) -> None:
+    assert ci.user_uid(user) == uid
+
+
 def test_image_config_checks() -> None:
     good = {"User": "10001:10001", "Healthcheck": {"Test": ["CMD", "python", "-c", "urlopen('http://x/api/health')"]}}
     assert ci.check_image_config(good) == []

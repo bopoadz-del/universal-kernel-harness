@@ -23,6 +23,9 @@ _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}")
 class Cell:
     value: object
     pointer: str
+    # displayed as a percent: the cell stores a fraction (0.25) that its sheet shows as 25%. Set for a number whose
+    # XLSX number format scales by 100 (a % outside quotes), or whose column header holds a "%" marker
+    percent_format: bool = False
 
 
 @dataclass
@@ -295,10 +298,15 @@ def parse_file(path: Path, file_id: str, version: str) -> ParsedFile:
 
         wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
         for ws in wb.worksheets:
-            rows = [[_fmt(c) for c in r] for r in ws.iter_rows(values_only=True)]
-            rows = [r for r in rows if any(c is not None and c != "" for c in r)]
-            if rows:
-                pf.tables.append(_table(ws.title, rows, base))
+            sheet_rows: list[list] = []
+            formats: list[list[bool]] = []
+            for r in ws.iter_rows():
+                values = [_fmt(getattr(c, "value", None)) for c in r]
+                if any(v is not None and v != "" for v in values):
+                    sheet_rows.append(values)
+                    formats.append([is_percent_format(getattr(c, "number_format", None)) for c in r])
+            if sheet_rows:
+                pf.tables.append(_table(ws.title, sheet_rows, base, formats))
         wb.close()
     elif ext in (".txt", ".md"):
         _paragraphs(pf, path.read_text(encoding="utf-8", errors="replace"), base, "p")
@@ -321,14 +329,35 @@ def parse_file(path: Path, file_id: str, version: str) -> ParsedFile:
     return pf
 
 
-def _table(sheet: str, rows: list[list], base: str) -> Table:
+def is_percent_format(number_format: object) -> bool:
+    """True for an XLSX number format that shows the value times 100 with a % sign ("0%", "0.00%", "#,##0.0%").
+
+    A % inside quotes ('0"%"') or escaped (0\\%) is a literal character that does not scale the value: not a percent
+    format.
+    """
+    if not isinstance(number_format, str):
+        return False
+    bare = re.sub(r'"[^"]*"|\\.|\[[^\]]*\]', "", number_format)
+    return "%" in bare
+
+
+def header_marks_percent(header: str) -> bool:
+    """A column header with a "%" marker ("Margin %", "Growth (%)") labels values shown as a percent."""
+    return "%" in header
+
+
+def _table(sheet: str, rows: list[list], base: str, formats: list[list[bool]] | None = None) -> Table:
     header = [str(c) if c is not None else _col_letter(i) for i, c in enumerate(rows[0])]
+    pct_columns = [header_marks_percent(h) for h in header]
     out = []
     for r_i, row in enumerate(rows[1:], start=2):
+        fmt_row = formats[r_i - 1] if formats is not None and r_i - 1 < len(formats) else []
         cells = []
         for c_i in range(len(header)):
-            v = row[c_i] if c_i < len(row) else None
-            cells.append(Cell(_num(_fmt(v)), f"{base}:{sheet}!{_col_letter(c_i)}{r_i}"))
+            v = _num(_fmt(row[c_i] if c_i < len(row) else None))
+            numeric = isinstance(v, (int, float)) and not isinstance(v, bool)
+            shown_pct = numeric and (pct_columns[c_i] or (c_i < len(fmt_row) and fmt_row[c_i]))
+            cells.append(Cell(v, f"{base}:{sheet}!{_col_letter(c_i)}{r_i}", bool(shown_pct)))
         out.append(cells)
     return Table(sheet=sheet, columns=header, rows=out)
 

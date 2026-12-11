@@ -19,11 +19,16 @@ Subcommands:
                             replaced or removed (with --update, also when a new state file system would be added:
                             the service would move to an empty one)
   owned-state               read `cloudformation describe-stack-resources` JSON on stdin; print "FileSystem <id>"
-                            and "LogGroup <name>" for the state resources the stack still holds
+                            and "LogGroup <name>" for the state resources the stack still holds; exit 2 when the
+                            input holds no StackResources list (the resources could not be read: fail closed)
   ever-deployed             read `cloudformation describe-stack-events` JSON on stdin; exit 0 if the stack itself
-                            ever reached CREATE_COMPLETE, UPDATE_COMPLETE, UPDATE_ROLLBACK_COMPLETE or IMPORT_COMPLETE
+                            ever reached CREATE_COMPLETE, UPDATE_COMPLETE, UPDATE_ROLLBACK_COMPLETE or IMPORT_COMPLETE,
+                            1 if it never did, 2 when the input holds no StackEvents list (history unreadable)
   retained-fs NAME          read `efs describe-file-systems` JSON on stdin; print the id of the one available file
-                            system tagged Name=NAME ("" if none); exit 1 if there are several
+                            system tagged Name=NAME ("" if none); exit 1 if there are several, 2 when the input
+                            holds no FileSystems list
+  manifest-config           read `ecr batch-get-image` JSON on stdin; print the config digest of the image's manifest
+                            (the image id docker reports for it); exit 1 if there is none
   retained-log-group NAME   read `logs describe-log-groups` JSON on stdin; print NAME if that log group exists
   change-set-empty          read `describe-change-set` JSON on stdin; exit 0 if it failed only because nothing changes
   secret-input NAME FILE    write --cli-input-json for `ssm put-parameter` of env var NAME to FILE (0600)
@@ -141,10 +146,21 @@ DEPLOYED_STATUSES = frozenset(
 STATE_LOGICAL_IDS = {"AWS::EFS::FileSystem": "FileSystem", "AWS::Logs::LogGroup": "LogGroup"}
 
 
+class Unreadable(Exception):
+    """The input does not hold what the command reads: the caller must stop, never assume an empty answer."""
+
+
+def _list(described: Any, key: str) -> list[Any]:
+    value = described.get(key) if isinstance(described, dict) else None
+    if not isinstance(value, list):
+        raise Unreadable(f"the input holds no {key} list")
+    return value
+
+
 def owned_state(described: dict[str, Any]) -> list[tuple[str, str]]:
     """(kind, physical id) of the state file system and log group a stack still holds (not yet deleted)."""
     out = []
-    for r in described.get("StackResources") or []:
+    for r in _list(described, "StackResources"):
         kind = STATE_LOGICAL_IDS.get(r.get("ResourceType", ""))
         pid = r.get("PhysicalResourceId") or ""
         if kind and pid and r.get("ResourceStatus") != "DELETE_COMPLETE":
@@ -156,18 +172,31 @@ def ever_deployed(described: dict[str, Any]) -> bool:
     """The stack itself (not one of its resources) once reached a deployed *_COMPLETE state."""
     return any(
         e.get("ResourceType") == "AWS::CloudFormation::Stack" and e.get("ResourceStatus") in DEPLOYED_STATUSES
-        for e in described.get("StackEvents") or []
+        for e in _list(described, "StackEvents")
     )
 
 
 def retained_fs(described: dict[str, Any], name: str) -> list[str]:
     ids = []
-    for fs in described.get("FileSystems") or []:
+    for fs in _list(described, "FileSystems"):
         tags = {t.get("Key"): t.get("Value") for t in fs.get("Tags") or []}
         named = tags.get("Name") == name or fs.get("Name") == name
         if named and fs.get("LifeCycleState", "available") == "available":
             ids.append(str(fs.get("FileSystemId", "")))
     return [i for i in ids if i]
+
+
+def manifest_config(described: dict[str, Any]) -> str:
+    """The config digest in the first image's manifest (`ecr batch-get-image`): the image id of what the tag holds."""
+    for image in _list(described, "images"):
+        try:
+            manifest = json.loads(image.get("imageManifest") or "")
+        except ValueError:
+            continue
+        config = manifest.get("config") if isinstance(manifest, dict) else None
+        if isinstance(config, dict) and isinstance(config.get("digest"), str):
+            return str(config["digest"])
+    return ""
 
 
 def write_private(path: str, doc: Any) -> None:
@@ -178,6 +207,17 @@ def write_private(path: str, doc: Any) -> None:
 
 
 def main(argv: list[str]) -> int:
+    try:
+        return _main(argv)
+    except ValueError as exc:  # stdin was not JSON (json.JSONDecodeError is a ValueError)
+        print(f"deploy_lib: {argv[0]}: the input is not valid JSON ({exc})", file=sys.stderr)
+        return 2
+    except Unreadable as exc:
+        print(f"deploy_lib: {argv[0]}: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str]) -> int:
     if not argv:
         print(__doc__, file=sys.stderr)
         return 2
@@ -213,8 +253,12 @@ def main(argv: list[str]) -> int:
         ids = retained_fs(json.load(sys.stdin), args[0])
         print(ids[0] if len(ids) == 1 else "")
         return 1 if len(ids) > 1 else 0
+    elif cmd == "manifest-config":
+        config = manifest_config(json.load(sys.stdin))
+        print(config)
+        return 0 if config else 1
     elif cmd == "retained-log-group":
-        groups = json.load(sys.stdin).get("logGroups") or []
+        groups = _list(json.load(sys.stdin), "logGroups")
         print(args[0] if any(g.get("logGroupName") == args[0] for g in groups) else "")
     elif cmd == "change-set-empty":
         reason = str(json.load(sys.stdin).get("StatusReason") or "")

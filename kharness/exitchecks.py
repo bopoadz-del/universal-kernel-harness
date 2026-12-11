@@ -8,23 +8,32 @@ spelled in words (twelve thousand, two lakh, forty-two percent), or glued to let
 Scales. A figure with a scale is compared at full magnitude only ("2.1 billion" must match 2,100,000,000, never 2.1).
 The scale words are listed in SCALE_WORDS (thousand(s), million(s), mn, mln, mio, billion(s), bn, bln, trillion(s),
 tn, lakh(s) = 1e5, crore(s) = 1e7; any letter case), SCALE_LETTERS (k, K, M, B: glued, as in 1.2k, or next to a
-currency) and CURRENCY_SCALES (MM, m, b: only next to a currency code or symbol, as in USD 5MM, $5m, 5MM USD).
-A spaced "5 m" is five metres and "5 mm" five millimetres.
+currency) and CURRENCY_SCALES (MM, m, b, L = lakh, Cr = crore, and lac/lacs = lakh in any case: only next to a
+currency code or symbol, as in USD 5MM, $5m, INR 5 L, ₹5L, INR 2 Cr). A spaced "5 m" is five metres, "5 mm" five
+millimetres and a spaced "5 L" five litres; a glued "5m" or "5L" with no currency is ambiguous and fails closed.
+
+Currencies. A three-letter code is a currency only when it is an ISO 4217 code (kharness/iso4217.py), so "ABC-123" is
+an identifier, never currency ABC with a negative figure. Symbols: US$, $, €, £, ¥, ₹.
 
 Fail closed. A word glued to a figure or one space after it must be a known scale, a known unit or currency (UNITS,
 CURRENCY_CODES, CURRENCY_WORDS) or, when spaced, a plain word that cannot be a scale (PLAIN_WORDS). Any other word
-("5 Cr", "5MM" with no currency, "2b", "5m") makes the figure unverifiable: it never matches a source and is removed.
+("5 Cr" or "5MM" with no currency, "2b", "5m", "5L") makes the figure unverifiable: it never matches a source and is
+removed.
 
 Ratios and percents. A value whose unit (a formula's output unit, or the header of a cell's column) is a ratio is
 stated as a percent only at value * 100 and as a bare figure only at the value: 0.25 is "25%" or "0.25", never
-"0.25%". See figure_matches.
+"0.25%". A spreadsheet cell displayed as a percent (an XLSX number format with an unquoted %, or a "%" in its column
+header) stores the fraction and is read the same way: 0.25 is "25%" (or "0.25"), never "0.25%". A value in percent
+units (a formula unit or a header naming percent, pct or %, with no percent display) holds 25 for 25%: "25%".
+See figure_matches.
 
 Each figure must be followed, within a short gap that holds no other figure, by a [[src:POINTER]] or
 [[calc:CALL_ID]] tag that this session really produced, for a file the user can still read, and whose value matches
 within half a unit of the figure's last written digit.
-Exempt: figures the question itself contains, valid ISO dates (2026-10-31) and year-months (2026-10),
-period labels (Q3, H1, FY2026), ordinals (3rd), list markers numbered 1, 2, 3 at line starts, and identifiers that
-appear in a pointer or file id the session saw.
+Exempt: figures the question itself contains (see in_question: the same numeric value at the same magnitude; a
+currency or unit must match only when both carry one; trailing nouns never matter), valid ISO dates (2026-10-31) and
+year-months (2026-10), period labels (Q3, H1, FY2026), ordinals (3rd), list markers numbered 1, 2, 3 at line starts,
+and identifiers that appear in a pointer or file id the session saw.
 """
 
 from __future__ import annotations
@@ -37,6 +46,7 @@ from typing import Any
 
 from .catalogue import Catalogue
 from .formulas import FormulaRegistry
+from .iso4217 import CODES as ISO_CODES
 from .sandbox import Evidence
 
 TAG = re.compile(r"\[\[(src|calc):([^\]]+)\]\]")
@@ -67,52 +77,17 @@ SCALE_WORDS: dict[str, float] = {
 SCALE_LETTERS: dict[str, float] = {"k": 1e3, "K": 1e3, "M": 1e6, "B": 1e9}
 # Scales only next to a currency (USD 5MM, $5m, SAR 2b, 5MM USD). Elsewhere "5 m" (spaced) is metres, while a glued
 # "5m", "MM" and "b" are ambiguous, so the figure cannot be verified. Lower-case "mm" is always millimetres.
-CURRENCY_SCALES: dict[str, float] = {"MM": 1e6, "m": 1e6, "b": 1e9}
-CURRENCY_CODES = frozenset(
-    [
-        "AED",
-        "AUD",
-        "BHD",
-        "BRL",
-        "CAD",
-        "CHF",
-        "CNY",
-        "DKK",
-        "EGP",
-        "EUR",
-        "GBP",
-        "HKD",
-        "IDR",
-        "ILS",
-        "INR",
-        "JOD",
-        "JPY",
-        "KRW",
-        "KWD",
-        "LBP",
-        "MAD",
-        "MXN",
-        "MYR",
-        "NOK",
-        "NZD",
-        "OMR",
-        "PHP",
-        "PKR",
-        "PLN",
-        "QAR",
-        "RUB",
-        "SAR",
-        "SEK",
-        "SGD",
-        "THB",
-        "TND",
-        "TRY",
-        "TWD",
-        "USD",
-        "VND",
-        "ZAR",
-    ]
-)
+# After a currency code or symbol, "L" is lakh (INR 5 L, ₹5L) and "Cr" crore (INR 2 Cr); anywhere else a glued "5L"
+# (lakh or litres) is ambiguous and fails closed, a spaced "5 L" is litres and "5 Cr" fails closed.
+CURRENCY_SCALES: dict[str, float] = {"MM": 1e6, "m": 1e6, "b": 1e9, "L": 1e5, "Cr": 1e7, "cr": 1e7, "CR": 1e7}
+# Lakh spellings read as 1e5 only next to a currency (any letter case): "INR 5 lac", "₹2 Lacs"; alone they fail closed.
+CURRENCY_SCALE_WORDS: dict[str, float] = {"lac": 1e5, "lacs": 1e5}
+# Letters that, glued to a figure with no currency next to it, may be a scale or a unit: the figure fails closed.
+AMBIGUOUS_GLUED = {"m": "million or metres", "L": "lakh or litres"}
+# Three-letter codes read as a currency: ISO 4217 only (kharness/iso4217.py), so "ABC-123" names no currency.
+CURRENCY_CODES = ISO_CODES
+# Currency symbols and the ISO code each stands for ("$" and "¥" name several currencies: kept as written).
+CURRENCY_SYMBOLS = {"US$": "USD", "$": "$", "€": "EUR", "£": "GBP", "¥": "¥", "₹": "INR"}
 CURRENCY_WORDS = frozenset(
     [
         "riyal",
@@ -136,7 +111,7 @@ CURRENCY_WORDS = frozenset(
     ]
 )
 # Units a figure may carry: the figure states the number as written, in that unit (case-sensitive).
-UNITS = frozenset(
+MEASURE_UNITS = frozenset(
     [
         "m",
         "mm",
@@ -189,17 +164,6 @@ UNITS = frozenset(
         "years",
         "yr",
         "yrs",
-        "unit",
-        "units",
-        "pcs",
-        "piece",
-        "pieces",
-        "item",
-        "items",
-        "people",
-        "persons",
-        "employees",
-        "staff",
         "x",
         "pts",
         "points",
@@ -208,6 +172,13 @@ UNITS = frozenset(
         "percentage",
     ]
 )
+# Count words: the figure is read as written, and the word is a plain noun (it names what is counted, not a unit).
+COUNT_WORDS = frozenset(
+    ["unit", "units", "pcs", "piece", "pieces", "item", "items", "people", "persons", "employees", "staff"]
+)
+UNITS = MEASURE_UNITS | COUNT_WORDS
+# Lower-case words that look like nouns but may abbreviate a scale: never read as a plain noun.
+SCALE_LIKE = frozenset(["mil", "mils", "mill", "bil", "bill", "bils", "thou", "tril", "crs", "lks", "lk", "mio"])
 # Words that cannot be a scale: a figure directly followed by one of these is read as written.
 PLAIN_WORDS = frozenset(
     [
@@ -271,22 +242,25 @@ PLAIN_WORDS = frozenset(
         "less",
     ]
 )
+_ISO_ALT = "|".join(sorted(CURRENCY_CODES))
+_SYMBOLS = r"US\$|[$€£¥₹]"
 DIGIT_FIGURE = re.compile(
-    r"""
+    rf"""
     (?<!\w)
-    (?P<cur>[A-Z]{3}(?=[\d(\-\u2212])|US\$|[$€£¥])?
+    (?<![A-Za-z]-)  # "ABC-123": an identifier (GLUED below), not currency ABC with a negative figure
+    (?P<cur>(?:{_ISO_ALT})(?=[\d(\-\u2212])|{_SYMBOLS})?
     (?P<open>\()?
     (?P<sign>[-\u2212\u2013])?
-    [$€£¥]?
-    (?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)
-    (?:[eE](?P<exp>[-+]?\d{1,3})(?![^\W\d_]))?
+    (?P<sym>[$€£¥₹])?
+    (?P<num>\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)
+    (?:[eE](?P<exp>[-+]?\d{{1,3}})(?![^\W\d_]))?
     (?P<close>\))?
     (?P<pct>[ \t\u00a0]?(?:%|per[ \t\u00a0]?cent\b|percent\b))?
     (?P<suffix>(?P<sp>[ \t\u00a0])?(?P<word>[^\W\d_][^\W_]*))?
     """,
     re.VERBOSE,
 )
-_CURRENCY_BEFORE = re.compile(r"(?:(?<![A-Za-z])(?P<code>[A-Z]{3})|US\$|[$€£¥])[ \t\u00a0]?$")
+_CURRENCY_BEFORE = re.compile(rf"(?:(?<![A-Za-z])(?P<code>[A-Z]{{3}})|(?P<sym>{_SYMBOLS}))[ \t\u00a0]?$")
 _CURRENCY_AFTER = re.compile(r"^[ \t\u00a0]?(?P<code>[A-Z]{3})\b")
 RATIO_UNITS = frozenset({"ratio", "fraction", "proportion", "decimal"})
 PERCENT_UNITS = frozenset({"percent", "percentage", "pct", "pp"})
@@ -320,7 +294,7 @@ WORD_FIGURE = re.compile(
     r"(?P<suffix>[ \t\u00a0](?P<word>[^\W\d_][^\W_]*))?",
     re.IGNORECASE,
 )
-GLUED = re.compile(r"\b[A-Za-z_]+\d\w*\b")
+GLUED = re.compile(r"\b(?:[A-Za-z_]+\d\w*|[A-Za-z]+-\d\w*)\b")
 DATE = re.compile(r"(?<![\w.])(\d{4})-(\d{2})(?:-(\d{2}))?(?![\w.])")
 ORDINAL = re.compile(r"(?<!\w)\d+(?:st|nd|rd|th)\b", re.IGNORECASE)
 PERIOD = re.compile(r"^(?:Q[1-4]|H[12]|FY\d{2,4}|CY\d{2,4})$", re.IGNORECASE)
@@ -341,17 +315,19 @@ class Figure:
     # such a figure never matches any source value
     unverifiable: str = ""
 
-    @property
-    def key(self) -> str:
-        """Normalised form used to compare with figures the question contains."""
-        if self.unverifiable:
-            return "?" + " ".join(self.text.lower().split())
-        s = f"{self.base:.{max(self.decimals, 0)}f}"
-        if self.scale:
-            s += f"x{self.scale:g}"
-        if self.percent:
-            s += "%"
-        return s
+    # the currency or unit stated with the figure ("SAR", "$", "%", "kg"), normalised; None for a bare figure or a
+    # plain trailing noun ("5 projects", "1,200 units")
+    unit: str | None = None
+    # the word after the figure is a plain noun ("projects"): unknown to the scale and unit lists, so the figure
+    # cannot be verified against a source, but it cannot be a scale either, so it still states `base`
+    noun: bool = False
+
+    def magnitudes(self) -> list[float]:
+        """The full values the figure can state (sign and scale applied); empty when its magnitude is unknown."""
+        if self.unverifiable and not self.noun:
+            return []
+        vals = [self.base] + ([-abs(self.base)] if self.paren_negative else [])
+        return [v * (self.scale or 1.0) for v in vals]
 
     def candidates(self) -> list[tuple[float, float]]:
         """(value, tolerance) readings of this figure.
@@ -369,6 +345,35 @@ class Figure:
         if self.scale:
             vals = [(v * self.scale, t * self.scale) for v, t in vals]
         return vals
+
+
+def in_question(fig: Figure, question_figures: list[Figure]) -> bool:
+    """The question-figure exemption: `fig` restates a figure the question itself contains.
+
+    Exempt when the question holds the same numeric value at the same magnitude (scale applied: "2.1 billion" and
+    "2,100,000,000" are the same, "5" and "5 million" are not). A currency or unit must also be the same only when
+    both the question's figure and the answer's figure carry one ("1,200 SAR" never restates "1,200 USD"); one side
+    with a currency or unit and the other without is still the same figure. Plain trailing words (nouns) never
+    matter: "5 sites" restates "5 projects". A figure whose magnitude is unknown (an unrecognised scale-like word,
+    as in "5 Cr" with no currency) is exempt only when the question states it in exactly the same words.
+    """
+    mine = fig.magnitudes()
+    for q in question_figures:
+        theirs = q.magnitudes()
+        if not mine or not theirs:
+            if fig.unverifiable and q.unverifiable and _norm(fig.text) == _norm(q.text):
+                return True
+            continue
+        if not any(math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) for a in mine for b in theirs):
+            continue
+        if fig.unit is not None and q.unit is not None and fig.unit != q.unit:
+            continue
+        return True
+    return False
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
 
 
 @dataclass
@@ -420,8 +425,10 @@ def read_suffix(word: str, glued: bool, currency: bool) -> _Suffix:
     """Classify the word glued to (`glued`) or one space after a figure. Unknown words fail closed."""
     if word in CURRENCY_SCALES and currency:
         return _Suffix(CURRENCY_SCALES[word], True)
-    if word == "m" and glued:  # "5m": five million or five metres; only a currency ("$5m") or a space decides
-        return _Suffix(None, True, "ambiguous 'm' glued to a figure (million or metres)")
+    if word.lower() in CURRENCY_SCALE_WORDS and currency:
+        return _Suffix(CURRENCY_SCALE_WORDS[word.lower()], True)
+    if word in AMBIGUOUS_GLUED and glued:  # "5m", "5L": only a currency ("$5m", "₹5L") or a space decides
+        return _Suffix(None, True, f"ambiguous {word!r} glued to a figure ({AMBIGUOUS_GLUED[word]})")
     if word in SCALE_LETTERS and (glued or currency):
         return _Suffix(SCALE_LETTERS[word], True)
     if len(word) > 1 and word not in ("MM", "Mm", "mM") and word.lower() in SCALE_WORDS:
@@ -433,15 +440,43 @@ def read_suffix(word: str, glued: bool, currency: bool) -> _Suffix:
     return _Suffix(None, True, f"unrecognised scale or unit {word!r}")
 
 
-def _currency_near(text: str, start: int, end: int, cur: str | None) -> bool:
-    """A currency stated next to the figure: glued or one space before it, or one space after its suffix."""
-    if cur:
-        return True
+def is_plain_noun(word: str) -> bool:
+    """A word that names what is counted ("projects", "Sites"), never a scale: at least three letters, lower case
+    (or capitalised), not a known scale, unit or currency, and not a scale-like abbreviation ("mil", "bil")."""
+    if len(word) < 3 or not word.isalpha() or not (word.islower() or word[1:].islower()):
+        return False
+    low = word.lower()
+    scale_like = low in SCALE_WORDS or low in SCALE_LIKE or low in CURRENCY_SCALE_WORDS
+    return not (scale_like or word in UNITS or low in CURRENCY_WORDS)
+
+
+def _unit_word(word: str) -> str | None:
+    """The unit a suffix word names (normalised), or None for a count word or a plain noun."""
+    if word in CURRENCY_CODES:
+        return word
+    if word.lower() in CURRENCY_WORDS:
+        return word.lower().removesuffix("s")
+    if word in MEASURE_UNITS:
+        return word
+    return None
+
+
+def _currency_code(text: str, start: int, end: int, cur: str | None, sym: str | None = None) -> str | None:
+    """The currency stated next to the figure (glued or one space before it, or one space after its suffix):
+    an ISO 4217 code, or the symbol's code (see CURRENCY_SYMBOLS); None when there is none."""
+    for mark in (cur, sym):
+        if mark:
+            return CURRENCY_SYMBOLS.get(mark, mark)
     before = _CURRENCY_BEFORE.search(text[max(0, start - 5) : start])
-    if before is not None and (before.group("code") is None or before.group("code") in CURRENCY_CODES):
-        return True
+    if before is not None:
+        if before.group("sym"):
+            return CURRENCY_SYMBOLS[before.group("sym")]
+        if before.group("code") in CURRENCY_CODES:
+            return before.group("code")
     after = _CURRENCY_AFTER.match(text[end : end + 5])
-    return after is not None and after.group("code") in CURRENCY_CODES
+    if after is not None and after.group("code") in CURRENCY_CODES:
+        return after.group("code")
+    return None
 
 
 def find_figures(
@@ -480,6 +515,10 @@ def find_figures(
         percent = bool(m.group("pct")) and num_end == (m.start("pct") if m.group("pct") else -1)
         scale: float | None = None
         unverifiable = ""
+        unit: str | None = None
+        noun = False
+        word_end = m.end("word") if m.group("word") and m.start("suffix") == num_end else num_end
+        currency = _currency_code(text, start, word_end, m.group("cur"), m.group("sym"))
         if percent:
             end = m.end("pct")
         elif m.group("word") and m.start("suffix") == num_end:
@@ -488,15 +527,36 @@ def find_figures(
             token = text[m.start("num") : m.end("word")]
             if glued and known_ids and any(token in i for i in known_ids):
                 continue  # an identifier the session saw (a pointer or file id), not a figure
-            sfx = read_suffix(word, glued, _currency_near(text, start, m.end("word"), m.group("cur")))
+            sfx = read_suffix(word, glued, currency is not None)
             scale, unverifiable = sfx.scale, sfx.unverifiable
+            if not sfx.scale and not sfx.unverifiable and sfx.include:
+                unit = _unit_word(word)
+            noun = bool(unverifiable) and not glued and is_plain_noun(word)
             # a scale and an unknown word belong to the figure; a unit only when it holds a digit (m2), so that
             # it is never read as a figure of its own
             if sfx.include and (scale or unverifiable or any(ch.isdigit() for ch in word)):
                 end = m.end("word")
+        if percent:
+            unit = "%"
+        elif currency is not None:
+            unit = currency
         if blocked(start, end):
             continue
-        out.append(Figure(start, end, text[start:end], base, decimals, scale, percent, opened and closed, unverifiable))
+        out.append(
+            Figure(
+                start,
+                end,
+                text[start:end],
+                base,
+                decimals,
+                scale,
+                percent,
+                opened and closed,
+                unverifiable,
+                unit,
+                noun,
+            )
+        )
         spans.append((start, end))
     for m in WORD_FIGURE.finditer(text):
         words_end = m.end("scale") if m.group("scale") else m.end("words")
@@ -509,12 +569,18 @@ def find_figures(
         value = _words_value(words)
         if value is None:
             continue
-        end, unverifiable = words_end, ""
-        if not m.group("scale") and m.group("word"):
-            sfx = read_suffix(m.group("word"), False, False)
+        end, unverifiable, unit, noun = words_end, "", None, False
+        if m.group("scale"):
+            unit = "%"
+        elif m.group("word"):
+            word = m.group("word")
+            sfx = read_suffix(word, False, False)
             unverifiable = sfx.unverifiable
+            noun = bool(unverifiable) and is_plain_noun(word)
             if unverifiable:
                 end = m.end("word")
+            elif sfx.include:
+                unit = _unit_word(word)
         if blocked(m.start(), end):
             continue
         out.append(
@@ -528,6 +594,8 @@ def find_figures(
                 bool(m.group("scale")),
                 False,
                 unverifiable,
+                unit,
+                noun,
             )
         )
         spans.append((m.start(), end))
@@ -569,13 +637,16 @@ def unit_kind(unit: str | None) -> str | None:
     return "quantity" if words else None
 
 
-def figure_matches(fig: Figure, value: object, unit: str | None = None) -> bool:
+def figure_matches(fig: Figure, value: object, unit: str | None = None, percent_format: bool = False) -> bool:
     """True when the figure states `value`: a number, or a text whose own figures include the same quantity.
 
     `unit` is the value's unit (a formula's output unit) or the header of its column. A value in a ratio unit is
     stated as a percent only at value * 100 ("25%" for 0.25) and as a bare figure only at the value itself ("0.25");
     "0.25%" never matches 0.25. A percent figure of a value in any other named unit never matches; a value of
     unknown unit is matched as written. Only one reading is ever accepted.
+
+    `percent_format` marks a spreadsheet cell displayed as a percent (an XLSX number format with %, or a "%" in its
+    column header): the cell stores the fraction (0.25) and shows 25%, so it is read exactly like a ratio.
 
     Text values are compared figure by figure (never by substring), so "5" does not match "1500" and "-5" does not
     match "5".
@@ -589,7 +660,7 @@ def figure_matches(fig: Figure, value: object, unit: str | None = None) -> bool:
     v = float(value)
     if math.isnan(v):
         return False
-    kind = unit_kind(unit)
+    kind = "ratio" if percent_format else unit_kind(unit)
     if fig.percent:
         if kind == "quantity":
             return False
@@ -632,7 +703,7 @@ def check_answer(
     admin: bool = False,
 ) -> CheckedAnswer:
     known_ids = set(evidence.values) | set(evidence.files)
-    question_figures = {f.key for f in find_figures(question)}
+    question_figures = find_figures(question)
     tags = list(TAG.finditer(answer))
     tag_spans = [(m.start(), m.end()) for m in tags]
     markers = _list_markers(answer)
@@ -646,30 +717,32 @@ def check_answer(
                 return None
         return None
 
-    def tag_ok(m: re.Match[str]) -> tuple[bool, Any, str | None, dict | None]:
-        """(verified, value, unit or column header of the value, source record)."""
+    def tag_ok(m: re.Match[str]) -> tuple[bool, Any, str | None, bool, dict | None]:
+        """(verified, value, unit or column header of the value, shown as a percent, source record)."""
         kind, ref = m.group(1), m.group(2).strip()
         if kind == "src":
             if ref not in evidence.values:
-                return False, None, None, None
+                return False, None, None, False, None
             fid = ref.split("@", 1)[0]
             # re-check readability at exit: a file the user can no longer read is not a source
             if not catalogue.can_read(fid, user_id, groups, admin):
-                return False, None, None, None
+                return False, None, None, False, None
             e = catalogue.entries[fid]
             return (
                 True,
                 evidence.values[ref],
                 evidence.labels.get(ref),
+                ref in evidence.percent_format,
                 {"kind": "file", "pointer": ref, "path": e.path, "version": e.version[:12]},
             )
         if ref not in call_ids or ref not in registry.calls:
-            return False, None, None, None
+            return False, None, None, False, None
         rec = registry.calls[ref]
         return (
             True,
             rec.output,
             rec.unit,
+            False,
             {
                 "kind": "formula",
                 "call": ref,
@@ -688,18 +761,18 @@ def check_answer(
             continue
         t = tag_after(fig.end)
         if t is None:
-            if fig.key in question_figures:
+            if in_question(fig, question_figures):
                 continue
             removals.append((fig.start, fig.end, fig.text, "no source"))
             continue
-        ok, value, unit, src = tag_ok(t)
+        ok, value, unit, shown_pct, src = tag_ok(t)
         if not ok or src is None:
             removals.append((fig.start, t.end(), fig.text, "source not verified"))
             continue
         if fig.unverifiable:
             removals.append((fig.start, t.end(), fig.text, f"cannot be verified: {fig.unverifiable}"))
             continue
-        if not figure_matches(fig, value, unit):
+        if not figure_matches(fig, value, unit, shown_pct):
             removals.append((fig.start, t.end(), fig.text, f"does not match its source value {value!r}"))
             continue
         used_tags[t.start()] = src
@@ -735,7 +808,7 @@ def check_answer(
             if src is None:
                 m = TAG.match(answer, start)
                 if m is not None:
-                    ok, _, _, src2 = tag_ok(m)
+                    ok, _, _, _, src2 = tag_ok(m)
                     src = src2 if ok else None
             if src:
                 out.append(cite(src))

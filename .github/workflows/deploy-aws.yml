@@ -1,7 +1,9 @@
 # Manual plan, apply or rollback of the ECS Fargate stack (deploy/cloudformation.yaml; the automatic deploy on
 # push to main lives in ci.yml). Like ci.yml, the deploy job needs the lint, test and image jobs
-# (.github/workflows/checks.yml) to pass first; a manual apply deploys, by digest, exactly the image the image job
-# built twice, compared, checked and ran. Missing secrets fail this workflow; they never skip it silently.
+# (.github/workflows/checks.yml) to pass first; a manual apply deploys, by digest, exactly the image this run's image
+# job built twice, compared, checked and ran, and records that digest as verified (SSM
+# /<stack>/deploy/verified/sha256-<hex>). An image_tag already in ECR is deployed only when it holds that same image;
+# a rollback deploys only a digest on the verified record. Missing secrets fail this workflow; they never skip it.
 #
 # Runner egress: github.com, objects.githubusercontent.com, pypi.org, files.pythonhosted.org,
 # registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com,
@@ -18,7 +20,7 @@ on:
         options: [plan, apply, rollback]
         default: plan
       image_tag:
-        description: "rollback: image tag already in ECR to go back to (empty = the previous image); apply/plan: tag to build and deploy (empty = commit sha)"
+        description: "rollback: a CI-verified image tag in ECR to go back to (empty = the previous image); apply/plan: tag for this run's verified image (empty = commit sha; an existing tag must hold this run's image)"
         type: string
         required: false
         default: ""

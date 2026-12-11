@@ -225,3 +225,26 @@ def test_a_full_session_never_writes_into_data_dir(deployment):
     assert h2.registry.get("user.sara.cost_ratio").expression == "spend / budget"
     assert (deployment.parent / "state" / "uploads" / "sara" / "b.csv").exists()
     assert snapshot() == before
+
+
+def test_guard_resolves_symlinks_itself(tmp_path, deployment):
+    """ensure_outside resolves both paths: a state_dir symlink outside data_dir that points into it is refused,
+    and so is a data_dir reached through a symlink, whoever calls the guard (not only resolve_dirs)."""
+    from kharness.config import ensure_outside
+    from kharness.harness import Harness, Settings
+
+    from .conftest import make_harness
+
+    link = tmp_path / "state-link"
+    link.symlink_to(deployment / "files")
+    with pytest.raises(ConfigError, match="inside the read-only data_dir"):
+        ensure_outside(link, deployment)
+    data_link = tmp_path / "data-link"
+    data_link.symlink_to(deployment)
+    with pytest.raises(ConfigError, match="inside the read-only data_dir"):
+        ensure_outside(deployment / "state", data_link)
+    ensure_outside(tmp_path / "elsewhere", deployment)  # a real directory outside is fine
+    h0, _, _ = make_harness(deployment, [])
+    with pytest.raises(ConfigError, match="inside the read-only data_dir"):
+        Harness(Settings("Acme", "s", deployment, link), h0.router)
+    assert not (deployment / "files" / "audit.jsonl").exists()

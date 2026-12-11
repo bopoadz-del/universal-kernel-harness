@@ -266,3 +266,19 @@ def test_readme_inline_permission_keys_cover_the_example_file():
     for key in keys:
         m = PermissionsManifest({key: {"owner": "o", "readers": ["*"], "data_class": "internal"}})
         assert m.access_for("finance/sales.csv") is not None, key
+
+
+def test_more_literal_file_name_wins_between_rules_of_equal_depth():
+    """Same literal prefix, depth and literal folders: the rule whose file-name pattern has more literal characters
+    decides. The less literal rule is the more restrictive one here, so a tie (combined, most restrictive) would
+    give a different answer than the precedence order."""
+    rules = {"hr/*.csv": HR, "hr/pay*.csv": EVERYONE, "hr/payroll-2026*.csv": FIN}
+    assert readers(rules, "hr/payroll-2026-q1.csv") == ["group:finance"]
+    assert readers(rules, "hr/payslips.csv") == ["*"]
+    assert readers(rules, "hr/other.csv") == ["group:hr"]
+    a = PermissionsManifest(rules).access_for("hr/payslips.csv")
+    assert a is not None and a.owner == "it" and a.data_class == "internal"
+    # the same depth and literal characters in another order: still decided by the count of literal characters
+    assert readers({"hr/?ay*.csv": HR, "hr/p?y*.csv": EVERYONE, "hr/pa?s*.csv": FIN}, "hr/payslips.csv") == [
+        "group:finance"
+    ]

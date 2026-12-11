@@ -65,6 +65,7 @@ elif args[:1] == ["push"]:
     repo = repo_path.split("/", 1)[1]
     digest = "sha256:" + hashlib.sha256(local[args[1]].encode()).hexdigest()
     st["images"].setdefault(repo, {})[tag] = digest
+    st.setdefault("image_ids", {})[digest] = local[args[1]]  # the manifest's config digest is the image id
     save()
     print(f"{tag}: digest: {digest} size: 1234")
 else:
