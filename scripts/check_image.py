@@ -7,7 +7,9 @@
 2. every `pip install` must check hashes (--require-hashes; nothing may turn hash checking off), in every stage and
    every spelling: pip found by its executable's base name (pip, pip3, pip3.12, /usr/local/bin/pip) or as
    `python -m pip`, with any options before the `install` subcommand (`pip --no-cache-dir install`), in shell-form
-   RUN, exec-form RUN (a JSON array) and `sh -c "..."` scripts,
+   RUN, exec-form RUN (a JSON array), heredoc RUN bodies (`RUN <<EOF`, `RUN <<-EOF`, `RUN bash <<'EOF'`, several
+   heredocs; read as scripts) and the command string of any shell (sh, bash, dash, ash, ..., full paths too) whose
+   options include c, combined or separate (`sh -c`, `sh -e -c`, `sh -ec`, `bash -lc`), in any of those forms,
 3. the HEALTHCHECK must probe the real liveness route (the path of the API's liveness endpoint, /api/health),
 4. every FROM must name its image by digest (image@sha256:<64 hex>), after ARG defaults are substituted;
    a FROM that names an earlier build stage is not an image and needs none,
@@ -27,6 +29,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 LIVENESS_PATH = "/api/health"  # tests/test_dockerfile.py checks this is the API's real liveness route
@@ -37,12 +40,76 @@ _ARG_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-+][^}]*)?\}|\$([A-Za-
 _HASH_OFF = re.compile(r"--no-require-hashes|PIP_REQUIRE_HASHES\s*=\s*(0|false|no|off)\b", re.IGNORECASE)
 
 
-def instructions(text: str) -> list[tuple[str, str]]:
-    """(INSTRUCTION, arguments) pairs, with line continuations joined and comments dropped."""
-    out: list[tuple[str, str]] = []
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([\"']?)([A-Za-z_][A-Za-z0-9_.-]*)\2")
+_HEREDOC_INSTRUCTIONS = frozenset({"RUN", "COPY", "ADD"})
+
+
+def heredoc_markers(line: str) -> list[tuple[str, bool]]:
+    """(terminator word, tabs stripped) for each heredoc an instruction line opens (`<<EOF`, `<<-EOF`, `<<'EOF'`).
+
+    Only markers outside quotes count (`echo "a<<b"` opens none), and an exec-form (JSON array) line opens none.
+    """
+    rest = _strip_run_flags(line)
+    if rest.startswith("[") and _exec_argv(rest) is not None:
+        return []
+    found: list[tuple[str, bool]] = []
+    quote = ""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+        elif c == "\\":
+            i += 2
+        elif c in "'\"":
+            quote = c
+            i += 1
+        elif (m := _HEREDOC.match(line, i)) is not None and (i == 0 or line[i - 1] != "<"):
+            found.append((m.group(3), m.group(1) == "-"))
+            i = m.end()
+        else:
+            i += 1
+    return found
+
+
+def parsed_instructions(text: str) -> list[tuple[str, str, list[str]]]:
+    """(INSTRUCTION, arguments, heredoc bodies) triples, with line continuations joined and comments dropped.
+
+    A RUN, COPY or ADD line that opens heredocs (`RUN <<EOF`, `RUN <<-EOF`, `RUN bash <<'EOF'`, several on one line)
+    takes the following lines, up to each terminator in turn, as the bodies of those heredocs, in order: they are not
+    instructions of their own.
+    """
+    out: list[tuple[str, str, list[str]]] = []
+    lines = text.splitlines()
     buf = ""
-    for raw in text.splitlines():
-        line = raw.strip()
+    i = 0
+
+    def finish(joined: str) -> None:
+        nonlocal i
+        word, _, rest = joined.partition(" ")
+        word, rest = word.upper(), rest.strip()
+        bodies: list[str] = []
+        if word in _HEREDOC_INSTRUCTIONS:
+            for name, strip_tabs in heredoc_markers(rest):
+                body: list[str] = []
+                while i < len(lines):
+                    raw = lines[i]
+                    i += 1
+                    seen = raw.lstrip("\t") if strip_tabs else raw
+                    if seen.rstrip() == name:
+                        break
+                    body.append(seen)
+                bodies.append("\n".join(body))
+        out.append((word, rest, bodies))
+
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         if not buf and (not line or line.startswith("#")):
             continue
         if line.startswith("#"):
@@ -51,13 +118,16 @@ def instructions(text: str) -> list[tuple[str, str]]:
             buf += line[:-1] + " "
             continue
         buf += line
-        word, _, rest = buf.partition(" ")
-        out.append((word.upper(), rest.strip()))
-        buf = ""
+        joined, buf = buf, ""
+        finish(joined)
     if buf:
-        word, _, rest = buf.partition(" ")
-        out.append((word.upper(), rest.strip()))
+        finish(buf)
     return out
+
+
+def instructions(text: str) -> list[tuple[str, str]]:
+    """(INSTRUCTION, arguments) pairs, with line continuations joined, comments and heredoc bodies dropped."""
+    return [(word, args) for word, args, _ in parsed_instructions(text)]
 
 
 def user_uid(user: str | None) -> int | None:
@@ -133,7 +203,7 @@ def from_problems(text: str) -> list[str]:
 
 
 _PIP_EXE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$")  # pip, pip3, pip3.12 (by base name: /usr/local/bin/pip too)
-_SHELLS = re.compile(r"^(?:sh|bash|dash|ash|zsh|ksh)$")
+_SHELLS = re.compile(r"^(?:sh|bash|dash|ash|zsh|ksh|mksh|posh|yash)$")
 # pip's general options that take a value as the next word (`pip --cache-dir /x install ...`); `--opt=value` and
 # flags need no entry. An unknown option before the subcommand is skipped as a flag.
 _PIP_VALUE_OPTIONS = frozenset(
@@ -164,6 +234,7 @@ def _base(word: str) -> str:
 
 def _shell_commands(script: str) -> list[list[str]]:
     """The simple commands of a shell script, as word lists split at ;, &&, ||, |, & and newlines."""
+    script = re.sub(r"\\\r?\n", " ", script)  # a backslash-newline continues the line
     lex = shlex.shlex(script.replace("\n", " ; "), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     try:
@@ -211,54 +282,101 @@ def _pip_calls(argv: list[str]) -> list[tuple[str | None, list[str]]]:
     return calls
 
 
+# shell options that take the next word as their value: -o/+o option names, bash's -O/+O shopt names, and bash's
+# long options --rcfile/--init-file
+_SHELL_VALUE_LONG = frozenset({"--rcfile", "--init-file"})
+
+
+def _shell_script(argv: list[str], i: int) -> str | None:
+    """The command string of the shell at argv[i] when its options include c (`-c`, `-ec`, `-lc`, `-e -c`, `+x -c`),
+    in any order before the first operand; None when the shell is not given one (it runs a file or reads stdin)."""
+    has_c = False
+    j = i + 1
+    while j < len(argv):
+        w = argv[j]
+        if w in ("--", "-"):
+            j += 1
+            break
+        if w.startswith("--"):
+            j += 2 if w in _SHELL_VALUE_LONG else 1
+            continue
+        if len(w) > 1 and w[0] in "-+" and w[1:].isalpha():
+            letters = w[1:]
+            has_c = has_c or (w[0] == "-" and "c" in letters)
+            j += 1 + letters.count("o") + letters.count("O")  # each o/O takes the next word as its value
+            continue
+        break
+    if has_c and j < len(argv):
+        return argv[j]
+    return None
+
+
 def _command_installs(argv: list[str], depth: int = 0) -> list[tuple[str, bool]]:
-    """(command shown, hash-checked) for every `pip install` in one command, following `sh -c "script"`."""
+    """(command shown, hash-checked) for every `pip install` in one command, following every shell given a command
+    string (`sh -c "script"`, `bash -lc "script"`, `/bin/sh -e -c "script"`) into that script."""
     out: list[tuple[str, bool]] = []
     if depth < 5:
-        for i, w in enumerate(argv[:-1]):
-            if _SHELLS.match(_base(w)) and argv[i + 1] == "-c" and i + 2 < len(argv):
-                for cmd in _shell_commands(argv[i + 2]):
-                    out += _command_installs(cmd, depth + 1)
-                return out
+        for i, w in enumerate(argv):
+            if _SHELLS.match(_base(w)):
+                script = _shell_script(argv, i)
+                if script is not None:
+                    for cmd in _shell_commands(script):
+                        out += _command_installs(cmd, depth + 1)
+                    return out
     for sub, pip_args in _pip_calls(argv):
         if sub == "install":
             out.append((" ".join(argv), "--require-hashes" in pip_args))
     return out
 
 
-def unhashed_pip_installs(run_args: str) -> list[str]:
-    """Every `pip install` in a RUN instruction's arguments that does not pass --require-hashes.
+def unhashed_pip_installs(run_args: str, heredocs: Sequence[str] = ()) -> list[str]:
+    """Every `pip install` in a RUN instruction's arguments (and its heredoc bodies) without --require-hashes.
 
-    Shell form is split into its commands; exec form (a JSON array, after any RUN flags such as --mount) is read as
-    the command's own words. pip is matched by the base name of the executable (pip, pip3, pip3.12, a full path) or
-    as `python -m pip`, and options written before the subcommand are skipped.
+    Shell form is split into its commands, and every shell started with a command string (`sh -c`, `sh -ec`,
+    `bash -lc`, `/bin/sh -e -c`, ...) has that string read as a script too; heredoc bodies are read as scripts;
+    exec form (a JSON array, after any RUN flags such as --mount) is read as the command's own words. pip is matched
+    by the base name of the executable (pip, pip3, pip3.12, a full path) or as `python -m pip`, and options written
+    before the subcommand are skipped.
     """
-    rest = run_args.strip()
-    while rest.startswith("--"):  # RUN flags: --mount=..., --network=..., --security=...
-        _, _, rest = rest.partition(" ")
-        rest = rest.strip()
-    commands: list[list[str]]
-    if rest.startswith("["):
-        try:
-            argv = json.loads(rest)
-        except ValueError:
-            argv = None
-        # not valid JSON (or not a list of words): Docker runs it with the shell
-        exec_form = isinstance(argv, list) and all(isinstance(a, str) for a in argv)
-        commands = [argv] if exec_form else _shell_commands(rest)
-    else:
-        commands = _shell_commands(rest)
+    rest = _strip_run_flags(run_args)
+    argv = _exec_argv(rest) if rest.startswith("[") else None
+    # exec form: the array is the command's own words; anything else (also text that is not a JSON array of
+    # strings) Docker runs with the shell
+    commands = [argv] if argv is not None else _shell_commands(rest)
+    # a heredoc's body is a script: the default shell runs it (`RUN <<EOF`), or the command it is fed to reads it
+    # (`RUN bash <<'EOF'`); either way every pip install in it is checked
+    for body in heredocs:
+        commands += _shell_commands(body)
     found: list[str] = []
     for cmd in commands:
         found += [shown for shown, hashed in _command_installs(cmd) if not hashed]
     return found
 
 
+def _strip_run_flags(run_args: str) -> str:
+    rest = run_args.strip()
+    while rest.startswith("--"):  # RUN flags: --mount=..., --network=..., --security=...
+        _, _, rest = rest.partition(" ")
+        rest = rest.strip()
+    return rest
+
+
+def _exec_argv(rest: str) -> list[str] | None:
+    """The words of an exec-form RUN (a JSON array of strings), or None when it is not one."""
+    try:
+        argv = json.loads(rest)
+    except ValueError:
+        return None
+    if isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv):
+        return argv
+    return None
+
+
 def check_dockerfile(text: str) -> list[str]:
     problems: list[str] = from_problems(text)
     final_user: str | None = None
     healthchecks: list[str] = []
-    for word, args in instructions(text):
+    for word, args, heredocs in parsed_instructions(text):
         if word == "FROM":
             final_user = None  # a new stage starts as root again
             healthchecks = []
@@ -266,10 +384,12 @@ def check_dockerfile(text: str) -> list[str]:
             final_user = args
         elif word == "HEALTHCHECK":
             healthchecks.append(args)
-        elif word in ("RUN", "ENV", "ARG") and _HASH_OFF.search(args):
-            problems.append(f"{word} turns pip hash checking off: {args[:80]}")
+        elif word in ("RUN", "ENV", "ARG") and (off := _HASH_OFF.search("\n".join([args, *heredocs]))):
+            problems.append(f"{word} turns pip hash checking off: {off.group(0)} in {args[:80]}")
         if word == "RUN":
-            problems += [f"pip install without --require-hashes: {cmd[:100]}" for cmd in unhashed_pip_installs(args)]
+            problems += [
+                f"pip install without --require-hashes: {cmd[:100]}" for cmd in unhashed_pip_installs(args, heredocs)
+            ]
     if (p := _user_problem(final_user, "Dockerfile final stage")) is not None:
         problems.append(p)
     if not healthchecks:

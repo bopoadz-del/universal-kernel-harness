@@ -23,7 +23,8 @@
 # nothing (anyone can set GITHUB_ACTIONS and GITHUB_RUN_ID): every CI run is checked through the GitHub API
 # (api.github.com, with GITHUB_TOKEN or GH_TOKEN, read-only: actions and checks) against the repository the
 # committed pyproject.toml names ([project.urls] Repository). The run must exist in that repository (not a fork),
-# have been started by a push or a manual dispatch, be for the commit, not have failed, and its image job must have
+# have been started by a push or a manual dispatch, be for the commit (this checkout must be a git checkout at it), have
+# concluded success (only the run this deploy job belongs to may still be in progress), and its image job must have
 # succeeded and annotated (title kharness-verified-image, written by checks.yml) exactly the image id. If GitHub
 # cannot be asked or does not confirm all of it, nothing is recorded or deployed (fail closed).
 #   KHARNESS_IMAGE_ARCHIVE + KHARNESS_EXPECT_IMAGE_ID   (CI only) the `docker save` archive of the verified image and
@@ -74,6 +75,17 @@ shopt -s inherit_errexit # a failure inside $(...) stops the script too (a die i
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LIB="$ROOT/scripts/deploy_lib.py"
+# the commit this checkout is at (40 hex); fails when $ROOT is not a git checkout. The checkout is this script's own
+# tree, so git is told to read it whoever owns it (safe.directory, given on the command line for this tree only)
+git_head() {
+  local real sha
+  real="$(cd "$ROOT" && pwd -P)"
+  # the tree must be a checkout of its own (not a copy sitting inside some other repository)
+  [ "$(git -c safe.directory="$real" -C "$real" rev-parse --show-toplevel 2>/dev/null)" = "$real" ] || return 1
+  sha="$(git -c safe.directory="$real" -C "$real" rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null)" || return 1
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  echo "$sha"
+}
 TEMPLATE="$ROOT/deploy/cloudformation.yaml"
 MODE="${1:-apply}"
 ROLLBACK_TAG="${2:-}"
@@ -166,7 +178,7 @@ if [ "$MODE" != rollback ]; then
   fi
   [[ "$CPU" =~ ^(512|1024|2048|4096)$ ]] || die "KHARNESS_CPU must be 512, 1024, 2048 or 4096" 2
   [[ "$MEMORY" =~ ^(1024|2048|3072|4096|8192)$ ]] || die "KHARNESS_MEMORY must be 1024, 2048, 3072, 4096 or 8192" 2
-  TAG="${IMAGE_TAG:-$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)}"
+  TAG="${IMAGE_TAG:-$(git_head | cut -c1-12 || true)}"
   [ -n "$TAG" ] || die "set IMAGE_TAG (no git checkout to take it from)" 2
 else
   TAG="$ROLLBACK_TAG"
@@ -243,8 +255,14 @@ verify_ci_run() {
     || die "CI run $id of $GH_REPO has no single image job; it verified no image"
   [[ "$job" =~ ^[0-9]+$ ]] || die "CI run $id of $GH_REPO: the image job has no id"
   gh_get "repos/$GH_REPO/check-runs/$job/annotations?per_page=100" "$TMP/annotations-$id.json"
-  python3 "$LIB" verify-run "$TMP/run-$id.json" "$TMP/jobs-$id.json" "$TMP/annotations-$id.json" \
-    "$GH_REPO" "$id" "$sha" "$image" \
+  # the run this deploy is a job of has not concluded yet (this job is part of it): only that run may be accepted
+  # while still in progress; any other run must have concluded success. The GitHub API still confirms the run (repo,
+  # event, commit, image job and its annotation), so a spoofed GITHUB_RUN_ID gains nothing but a run of this
+  # repository whose image job verified exactly this image and that has not failed yet.
+  local current=()
+  [ "${GITHUB_ACTIONS:-}" != true ] || [ "$id" != "${GITHUB_RUN_ID:-}" ] || current=(--current-run)
+  python3 "$LIB" verify-run ${current[@]+"${current[@]}"} "$TMP/run-$id.json" "$TMP/jobs-$id.json" \
+    "$TMP/annotations-$id.json" "$GH_REPO" "$id" "$sha" "$image" \
     || die "GitHub does not confirm that CI run $id of $GH_REPO verified image $image from commit $sha; refusing it"
 }
 # verified_by_ci DIGEST WHAT: the digest is on the verified record, the record's CI run is confirmed by the GitHub
@@ -546,10 +564,12 @@ if [ "$MODE" = apply ]; then
       || die "an image archive is deployed only by the CI run that verified it (GITHUB_RUN_ID, GITHUB_SHA, confirmed through the GitHub API); outside CI, apply deploys an IMAGE_TAG a CI run already verified" 2
     [ -n "${KHARNESS_EXPECT_IMAGE_ID:-}" ] || die "KHARNESS_EXPECT_IMAGE_ID (the verified image id) is required with KHARNESS_IMAGE_ARCHIVE" 2
     [[ "$KHARNESS_EXPECT_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || die "KHARNESS_EXPECT_IMAGE_ID must be sha256:<64 hex>" 2
-    if HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
-      [ "$HEAD_SHA" = "$GITHUB_SHA" ] \
-        || die "this checkout is at $HEAD_SHA, not $GITHUB_SHA, the commit of CI run $GITHUB_RUN_ID" 2
-    fi
+    # the deploy script, template and config come from this checkout: it must be the commit the CI run built and
+    # tested. A tree git cannot read as a checkout is refused (fail closed): CI always deploys from a git checkout
+    HEAD_SHA="$(git_head)" \
+      || die "$ROOT is not a git checkout (or git cannot read it); the deploy must run from the checkout of commit $GITHUB_SHA that CI run $GITHUB_RUN_ID built, so it refuses to go on" 2
+    [ "$HEAD_SHA" = "$GITHUB_SHA" ] \
+      || die "this checkout is at $HEAD_SHA, not $GITHUB_SHA, the commit of CI run $GITHUB_RUN_ID" 2
     RUN_URL="$(verify_ci_run "$GITHUB_RUN_ID" "$KHARNESS_EXPECT_IMAGE_ID" "$GITHUB_SHA")"
     say "the GitHub API confirms CI run $RUN_URL verified image $KHARNESS_EXPECT_IMAGE_ID"
     [ -f "$KHARNESS_IMAGE_ARCHIVE" ] || die "image archive $KHARNESS_IMAGE_ARCHIVE not found" 2

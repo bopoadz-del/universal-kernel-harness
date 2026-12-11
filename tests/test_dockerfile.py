@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -70,6 +71,25 @@ UNHASHED_SPELLINGS = [
     '["sh", "-c", "apt-get update && pip3 install x"]',
     '--mount=type=cache,target=/root/.cache ["pip", "install", "x"]',
     "--mount=type=cache,target=/root/.cache pip --no-cache-dir install x",
+    # shells given a command string: c among combined flags, or separate, before or after other options
+    'sh -e -c "pip install x"',
+    'sh -ec "pip install x"',
+    'sh -ce "pip install x"',
+    'bash -lc "pip install x"',
+    'bash -l -c "apt-get update && pip install x"',
+    'bash -euo pipefail -c "pip install x"',
+    'bash -o pipefail -ec "pip install x"',
+    'bash --noprofile --norc -c "pip install x"',
+    '/bin/sh -e -c "pip install x"',
+    '/usr/bin/dash -ec "pip install x"',
+    'ash -c "pip install x"',
+    'env DEBIAN_FRONTEND=noninteractive /bin/bash -xc "pip3 install x"',
+    "sh -c 'bash -lc \"pip install x\"'",
+    '["sh", "-e", "-c", "pip install x"]',
+    '["/bin/sh", "-ec", "pip install x"]',
+    '["bash", "-lc", "pip install x"]',
+    '["/usr/bin/bash", "-o", "pipefail", "-c", "apt-get update && pip install x"]',
+    '["dash", "-c", "pip install x"]',
 ]
 
 
@@ -98,6 +118,88 @@ def test_commands_that_are_not_unhashed_installs_pass(run: str) -> None:
     assert ci.unhashed_pip_installs(run) == [], run
 
 
+HEREDOC_RUNS = [
+    "RUN <<EOF\nset -e\npip install x\nEOF",
+    "RUN <<-EOF\n\tset -e\n\tpip --no-cache-dir install x\n\tEOF",
+    "RUN bash <<'EOF'\nset -euo pipefail\npip3 install x\nEOF",
+    'RUN sh <<"SCRIPT"\npython -m pip install x\nSCRIPT',
+    "RUN --mount=type=cache,target=/root/.cache <<EOF\napt-get update\npip install \\\n  x\nEOF",
+    "RUN <<EOF\nsh -ec 'pip install x'\nEOF",
+    "RUN <<FIRST <<SECOND\necho first\nFIRST\npip install x\nSECOND",
+    "RUN <<FIRST bash && <<SECOND sh\npip install --require-hashes -r r.lock\nFIRST\npip install x\nSECOND",
+]
+
+
+@pytest.mark.parametrize("run", HEREDOC_RUNS)
+def test_an_unhashed_pip_install_in_a_heredoc_is_caught(run: str) -> None:
+    head = f"FROM {PINNED_X}\n"
+    tail = "\nUSER 1\nHEALTHCHECK CMD curl http://l/api/health\n"
+    problems = ci.check_dockerfile(head + run + tail)
+    assert [p for p in problems if "without --require-hashes" in p], (run, problems)
+    hashed = run.replace("install x", "install --require-hashes -r r.lock").replace(
+        "install \\\n  x", "install --require-hashes \\\n  -r r.lock"
+    )
+    assert ci.check_dockerfile(head + hashed + tail) == [], hashed
+    # the body lines are not instructions of their own: the USER and HEALTHCHECK after the heredoc still count
+    assert [w for w, _ in ci.instructions(head + run + tail)] == ["FROM", "RUN", "USER", "HEALTHCHECK"]
+
+
+def test_heredoc_bodies_are_not_read_as_instructions() -> None:
+    df = f"FROM {PINNED_X}\nUSER 1\nRUN <<EOF\nUSER 0\nFROM evil\nEOF\nHEALTHCHECK CMD curl http://l/api/health\n"
+    assert ci.check_dockerfile(df) == []
+    # an unterminated heredoc swallows the rest: the final stage then has no USER (fail closed)
+    open_ended = f"FROM {PINNED_X}\nRUN <<EOF\necho hi\nUSER 1\nHEALTHCHECK CMD curl http://l/api/health\n"
+    assert any("no USER" in p for p in ci.check_dockerfile(open_ended))
+    # quoted << opens no heredoc; exec form opens none either
+    assert ci.heredoc_markers("echo \"a<<b\" 'c<<d'") == []
+    assert ci.heredoc_markers('["sh", "-c", "cat <<EOF"]') == []
+    assert ci.heredoc_markers("<<A cat && <<-'B' sh") == [("A", False), ("B", True)]
+    assert ci.heredoc_markers("cat <<<word") == []
+
+
+def test_heredoc_that_turns_hash_checking_off_is_caught() -> None:
+    df = f"FROM {PINNED_X}\nRUN <<EOF\nexport PIP_REQUIRE_HASHES=0\nEOF\nUSER 1\nHEALTHCHECK CMD curl /api/health\n"
+    assert any("turns pip hash checking off" in p for p in ci.check_dockerfile(df))
+
+
+@pytest.mark.parametrize(
+    ("argv", "found"),
+    [
+        (["sh", "-c", "pip install x"], ["pip install x"]),
+        (["/bin/sh", "-c", "apt-get update && pip install x && pip install --require-hashes -r r"], ["pip install x"]),
+        (["sh", "-c", "pip install --require-hashes -r r"], []),
+        (["sh", "-c", "pip wheel -w d . && pip install x"], ["pip install x"]),
+        (["sh", "-c", "pip install x; pip3 install y"], ["pip install x", "pip3 install y"]),
+    ],
+)
+def test_exec_form_shell_command_string_is_read_as_a_script(argv: list[str], found: list[str]) -> None:
+    """The exec-form branch: the JSON array is the command's words, and the shell's -c string is its script.
+
+    Read as shell-form text instead, the array would hide the script in one quoted word; skipping the -c script
+    would hide the install. Either way these findings change, so the branch cannot be removed with tests green.
+    """
+    run = json.dumps(argv)
+    assert ci.unhashed_pip_installs(run) == found
+    assert ci.unhashed_pip_installs("--network=none " + run) == found
+    df = f"FROM {PINNED_X}\nUSER 1\nRUN {run}\nHEALTHCHECK CMD curl http://l/api/health\n"
+    flagged = [p for p in ci.check_dockerfile(df) if "without --require-hashes" in p]
+    assert flagged == [f"pip install without --require-hashes: {f}" for f in found]
+    # the same words written as shell form (each word quoted) give the same findings
+    shell_form = " ".join(shlex.quote(a) for a in argv)
+    assert ci.unhashed_pip_installs(shell_form) == found
+
+
+def test_exec_form_array_is_not_read_as_shell_text() -> None:
+    # as shell text these JSON words would fuse into "[pip," / "x]" and hide the install; as exec form they are words
+    assert ci.unhashed_pip_installs('["pip","install","x"]') == ["pip install x"]
+    # a shell-form line that only looks like an array (not JSON) is still split as shell
+    assert ci.unhashed_pip_installs("[ -f r ] && pip install x") == ["pip install x"]
+    # an exec-form array is checked with the shell's -c script as its script, and nothing else is a script
+    assert ci.unhashed_pip_installs('["python", "-c", "pip install x"]') == []
+    assert ci.unhashed_pip_installs('["sh", "script.sh", "pip install x"]') == []
+    assert ci.unhashed_pip_installs('["sh", "-e", "-c", "pip install x"]') == ["pip install x"]
+
+
 @pytest.mark.parametrize(
     "extra",
     [
@@ -105,6 +207,12 @@ def test_commands_that_are_not_unhashed_installs_pass(run: str) -> None:
         'RUN ["pip", "install", "requests"]',
         "RUN /usr/local/bin/pip3.12 install requests",
         "RUN python -m pip --no-cache-dir install requests",
+        'RUN ["sh", "-ec", "pip install requests"]',
+        'RUN bash -lc "pip install requests"',
+        "RUN <<EOF\nset -e\npip install requests\nEOF",
+        "RUN <<-EOF\n\tpip install requests\n\tEOF",
+        "RUN bash <<'EOF'\npip install requests\nEOF",
+        "RUN <<ONE <<TWO\necho one\nONE\npip install requests\nTWO",
     ],
 )
 def test_an_extra_builder_step_with_an_unhashed_install_fails_the_check(extra: str, tmp_path: Path) -> None:

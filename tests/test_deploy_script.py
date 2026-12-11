@@ -40,9 +40,14 @@ def _load_lib() -> Any:
 deploy_lib = _load_lib()
 # the repository the committed pyproject.toml names: the only one whose CI runs may vouch for an image
 SLUG = deploy_lib.repo_slug((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-_head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-# the commit the CI run is for: deploy_aws.sh requires the checkout to be at it when the checkout is a git one
-HEAD_SHA = _head.stdout.strip() if _head.returncode == 0 else "c0ffee" * 6 + "abcd"
+# the commit the CI run is for: deploy_aws.sh requires the checkout to be at it (and to be a git checkout at all);
+# read the way the script reads it, whoever owns the checkout
+HEAD_SHA = subprocess.run(
+    ["git", "-c", f"safe.directory={ROOT.resolve()}", "-C", str(ROOT), "rev-parse", "HEAD"],
+    capture_output=True,
+    text=True,
+    check=True,
+).stdout.strip()
 GH_TOKEN = "ghs-test-token-not-real"
 CI_RUN = 4242
 
@@ -168,7 +173,7 @@ class Env:
     def github_reads(self) -> list[str]:
         return [c["curl"][-1] for c in self.calls() if "curl" in c and c["curl"][-1].startswith("https://api.github")]
 
-    def run(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, script: Path = SCRIPT, **env: str) -> subprocess.CompletedProcess[str]:
         base = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "HOME": str(self.tmp),
@@ -194,7 +199,7 @@ class Env:
         base.update(env)
         base = {k: v for k, v in base.items() if v != "<unset>"}
         return subprocess.run(
-            ["bash", str(SCRIPT), *args], env=base, capture_output=True, text=True, timeout=120, check=False
+            ["bash", str(script), *args], env=base, capture_output=True, text=True, timeout=120, check=False
         )
 
     def stack_params(self) -> dict[str, str]:
@@ -1250,18 +1255,122 @@ def test_a_ci_run_github_does_not_confirm_is_refused(env: Env, run: dict[str, An
 
 
 def test_the_run_must_be_for_the_checked_out_commit(env: Env) -> None:
-    # git as the script runs it (this test's HOME): a checkout git will not read is not checked
-    seen = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-        env={"PATH": "/usr/bin:/bin", "HOME": str(env.tmp)},
-        capture_output=True,
-        check=False,
-    )
-    if seen.returncode != 0:
-        pytest.skip("git does not read this checkout here")
     r = env.run("apply", GITHUB_SHA="1" * 40)
-    assert r.returncode == 2 and "this checkout is at" in r.stderr
+    assert r.returncode == 2 and f"this checkout is at {HEAD_SHA}, not {'1' * 40}" in r.stderr
     _nothing_recorded_or_deployed(env)
+
+
+def _tree_copy(dest: Path) -> Path:
+    """The files deploy_aws.sh reads from its checkout, copied to `dest` without the .git directory."""
+    for name in ("scripts", "deploy", "kharness"):
+        shutil.copytree(ROOT / name, dest / name, ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("pyproject.toml", "Dockerfile"):
+        shutil.copy(ROOT / name, dest / name)
+    (dest / "example").symlink_to(ROOT / "example")  # the config's data_dir, read only
+    return dest / "scripts" / "deploy_aws.sh"
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1"}
+    ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    out = subprocess.run(["git", *ident, *args], cwd=cwd, env=env, capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
+def test_a_checkout_at_another_commit_than_the_ci_run_is_refused(env: Env, tmp_path: Path) -> None:
+    """The CI run is for HEAD_SHA, but the deploy script, template and config come from a checkout at another commit."""
+    tree = tmp_path / "other"
+    tree.mkdir()
+    script = _tree_copy(tree)
+    _git(tree, "init", "-q")
+    _git(tree, "add", "-A")
+    _git(tree, "commit", "-q", "-m", "another commit")
+    other = _git(tree, "rev-parse", "HEAD")
+    assert other != HEAD_SHA
+    # GITHUB_SHA names the run's commit: the checkout is not at it
+    r = env.run("apply", script=script)
+    assert r.returncode == 2 and f"this checkout is at {other}, not {HEAD_SHA}" in r.stderr, r.stderr
+    _nothing_recorded_or_deployed(env)
+    # GITHUB_SHA set to the checkout's commit: GitHub says the run is for HEAD_SHA, so it is still refused
+    r = env.run("apply", script=script, GITHUB_SHA=other)
+    assert r.returncode == 1 and f"is for commit '{HEAD_SHA}', not '{other}'" in r.stderr, r.stderr
+    _nothing_recorded_or_deployed(env)
+    assert env.get_state()["stack"] is None
+
+
+def test_a_tree_that_is_not_a_git_checkout_is_refused(env: Env, tmp_path: Path) -> None:
+    """No .git: the commit check fails closed (it is never skipped), also inside the CI run that verified the image."""
+    tree = tmp_path / "plain"
+    tree.mkdir()
+    script = _tree_copy(tree)
+    r = env.run("apply", script=script)
+    assert r.returncode == 2 and "is not a git checkout" in r.stderr, r.stderr
+    _nothing_recorded_or_deployed(env)
+    assert not env.github_reads()  # refused before any CI run is even asked about
+    # a copy that sits inside some other repository is not a checkout of its own either
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    _git(outer, "init", "-q")
+    (outer / "README").write_text("x")
+    _git(outer, "add", "-A")
+    _git(outer, "commit", "-q", "-m", "outer")
+    (outer / "tree").mkdir()
+    script = _tree_copy(outer / "tree")
+    r = env.run("apply", script=script, GITHUB_SHA=_git(outer, "rev-parse", "HEAD"))
+    assert r.returncode == 2 and "is not a git checkout" in r.stderr, r.stderr
+    _nothing_recorded_or_deployed(env)
+    assert env.get_state()["stack"] is None
+
+
+@pytest.mark.parametrize(
+    "conclusion", ["neutral", "skipped", "action_required", "stale", "timed_out", "startup_failure", "whatever"]
+)
+def test_a_run_that_did_not_conclude_success_is_refused(env: Env, conclusion: str) -> None:
+    env.update_state(github=ci_run(CI_RUN, ARCHIVE_ID, conclusion=conclusion))
+    r = env.run("apply")
+    assert r.returncode == 1 and f"run {CI_RUN} concluded" in r.stderr and conclusion in r.stderr, r.stderr
+    assert "GitHub does not confirm" in r.stderr
+    _nothing_recorded_or_deployed(env)
+    # the same run named by a verified record (a tag deploy or a rollback) is refused too
+    deployed(env, {"v1": digest(1), "v2": digest(2)}, current="v2")
+    st = env.get_state()
+    for key, value in ci_run(5000, "sha256:" + "1" * 64, conclusion=conclusion).items():
+        if key.endswith("/runs/5000"):
+            st["github"][key] = value
+    env.set_state(st)
+    r = env.run("rollback", "v1")
+    assert r.returncode == 1 and "run 5000 concluded" in r.stderr, r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(2)}"
+
+
+def test_only_the_run_this_deploy_belongs_to_may_still_be_in_progress(env: Env) -> None:
+    """An unconcluded run is accepted only as the run this deploy job is part of (GITHUB_RUN_ID inside Actions)."""
+    deployed(env, {"v1": digest(1), "v2": digest(2)}, current="v2")
+    st = env.get_state()
+    run = st["github"][f"repos/{SLUG}/actions/runs/5000"]
+    st["github"][f"repos/{SLUG}/actions/runs/5000"] = {**run, "status": "in_progress", "conclusion": None}
+    env.set_state(st)
+    # another run (this deploy is run 4242): not concluded, so not success
+    r = env.run("rollback", "v1")
+    assert r.returncode == 1 and "run 5000 has not concluded success" in r.stderr, r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(2)}"
+    # outside Actions, GITHUB_RUN_ID alone does not make a run "this one"
+    r = env.run("rollback", "v1", GITHUB_RUN_ID="5000", GITHUB_ACTIONS="<unset>")
+    assert r.returncode == 1 and "run 5000 has not concluded success" in r.stderr, r.stderr
+    # inside the run itself, still in progress, it is accepted (its image job succeeded and annotated the image)
+    r = env.run("rollback", "v1", GITHUB_RUN_ID="5000")
+    assert r.returncode == 0, r.stderr
+    assert env.stack_params()["ImageUri"] == f"{REPO}@{digest(1)}"
+    # a completed run without a conclusion is never accepted, not even as the current run
+    st = env.get_state()
+    st["github"][f"repos/{SLUG}/actions/runs/5001"] = {
+        **st["github"][f"repos/{SLUG}/actions/runs/5001"],
+        "status": "completed",
+        "conclusion": None,
+    }
+    env.set_state(st)
+    r = env.run("rollback", "v2", GITHUB_RUN_ID="5001")
+    assert r.returncode == 1 and "run 5001 has not concluded success" in r.stderr, r.stderr
 
 
 def test_without_a_token_or_with_github_unreachable_nothing_is_trusted(env: Env) -> None:
@@ -1357,11 +1466,26 @@ def test_deploy_lib_run_checks() -> None:
     run = answers[f"repos/{SLUG}/actions/runs/{CI_RUN}"]
     jobs = answers[f"repos/{SLUG}/actions/runs/{CI_RUN}/jobs?per_page=100"]
     notes = answers[f"repos/{SLUG}/check-runs/{CI_RUN * 10}/annotations?per_page=100"]
-    ok = deploy_lib.run_problems(run, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
+    # the run is still in progress: accepted only as the run this deploy is a job of
+    ok = deploy_lib.run_problems(run, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID, current_run=True)
     assert ok == []
-    assert (
-        deploy_lib.run_problems({**run, "conclusion": "success"}, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
-        == []
+    assert deploy_lib.run_problems(run, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID) == [
+        f"run {CI_RUN} has not concluded success (it is not the run this deploy is a job of)"
+    ]
+    done = {**run, "status": "completed", "conclusion": "success"}
+    assert deploy_lib.run_problems(done, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID) == []
+    for conclusion in ("neutral", "skipped", "action_required", "failure", "cancelled", "", "SUCCESS"):
+        bad = {**done, "conclusion": conclusion}
+        for current in (False, True):
+            assert deploy_lib.run_problems(
+                bad, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID, current_run=current
+            ), conclusion
+    # success that GitHub does not report as completed is not success yet
+    assert deploy_lib.run_problems(
+        {**done, "status": "in_progress"}, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID
+    )
+    assert deploy_lib.run_problems(
+        {**run, "status": "completed"}, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID, current_run=True
     )
     assert deploy_lib.run_problems(run, jobs, notes, SLUG, "1", HEAD_SHA, ARCHIVE_ID)  # another run id
     assert deploy_lib.run_problems(run, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, "sha256:" + "b" * 64)

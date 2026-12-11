@@ -37,10 +37,11 @@ Subcommands:
   image-job                 read a run's `actions/runs/ID/jobs` JSON on stdin; print the id of its image job (the
                             job named "image", or "<caller> / image" when called as a reusable workflow); exit 1 if
                             there is none, 2 when the input holds no jobs list
-  verify-run RUN JOBS ANNOTATIONS REPO RUN_ID SHA IMAGE_ID
+  verify-run [--current-run] RUN JOBS ANNOTATIONS REPO RUN_ID SHA IMAGE_ID
                             check, from GitHub API answers saved in files, that CI run RUN_ID of REPO verified the
                             image IMAGE_ID of commit SHA: the run exists in REPO (not a fork), was started by a push
-                            or a manual dispatch, is for commit SHA, has not failed or been cancelled, its image job
+                            or a manual dispatch, is for commit SHA, concluded success (with --current-run, the
+                            deploy is a job of that run: a run still queued or in progress is accepted), its image job
                             succeeded, and that job's own annotation (title kharness-verified-image) names exactly
                             IMAGE_ID. Print the run's URL; exit 1 with one line per problem otherwise
   record-field NAME         read a verified-digest record (image=... run=... commit=...) on stdin; print field NAME
@@ -221,6 +222,7 @@ IMAGE_ANNOTATION = "kharness-verified-image"
 IMAGE_JOB = "image"
 CI_EVENTS = frozenset({"push", "workflow_dispatch"})
 FAILED_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"})
+RUNNING_STATUSES = frozenset({"queued", "in_progress"})
 _SLUG = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 _RUN_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/([0-9]+)$")
 _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -248,9 +250,23 @@ def image_job(jobs_doc: Any) -> dict[str, Any] | None:
 
 
 def run_problems(
-    run: Any, jobs_doc: Any, annotations: Any, repo: str, run_id: str, sha: str, image_id: str
+    run: Any,
+    jobs_doc: Any,
+    annotations: Any,
+    repo: str,
+    run_id: str,
+    sha: str,
+    image_id: str,
+    *,
+    current_run: bool = False,
 ) -> list[str]:
-    """Why GitHub's own answers do not show that CI run `run_id` of `repo` verified `image_id` built from `sha`."""
+    """Why GitHub's own answers do not show that CI run `run_id` of `repo` verified `image_id` built from `sha`.
+
+    The run must have concluded success (completed). The one exception is `current_run`: the deploy is a job of run
+    `run_id` itself, which cannot have concluded while that job runs, so a run still queued or in progress (no
+    conclusion yet) is accepted there; its image job must still have succeeded and annotated the image, and the jobs
+    the deploy job `needs` have passed. Any other conclusion (neutral, skipped, action_required, ...) is refused.
+    """
     if not isinstance(run, dict):
         return ["the GitHub API returned no workflow run"]
     problems: list[str] = []
@@ -266,10 +282,18 @@ def run_problems(
         problems.append(f"run {run_id} was started by {run.get('event')!r}, not by a push or a manual dispatch")
     if not _SHA.match(sha) or run.get("head_sha") != sha:
         problems.append(f"run {run_id} is for commit {run.get('head_sha')!r}, not {sha!r}")
-    if run.get("conclusion") in FAILED_CONCLUSIONS:
-        problems.append(f"run {run_id} concluded {run['conclusion']}")
-    elif run.get("conclusion") not in (None, "success"):
-        problems.append(f"run {run_id} has conclusion {run.get('conclusion')!r}, not success")
+    conclusion, status = run.get("conclusion"), run.get("status")
+    if conclusion == "success" and status == "completed":
+        pass
+    elif conclusion is None and current_run and status in RUNNING_STATUSES:
+        pass  # the deploy is a job of this very run: it has not concluded yet, its image job is checked below
+    elif conclusion is None:
+        why = "it is not the run this deploy is a job of" if not current_run else f"its status is {status!r}"
+        problems.append(f"run {run_id} has not concluded success ({why})")
+    elif conclusion in FAILED_CONCLUSIONS:
+        problems.append(f"run {run_id} concluded {conclusion}")
+    else:
+        problems.append(f"run {run_id} concluded {conclusion!r}, not success")
     try:
         job = image_job(jobs_doc)
     except Unreadable as exc:
@@ -403,9 +427,12 @@ def _main(argv: list[str]) -> int:
             return 1
         print(job.get("id", ""))
     elif cmd == "verify-run":
-        run_path, jobs_path, ann_path, repo, run_id, sha, image_id = args
+        current = args[:1] == ["--current-run"]
+        run_path, jobs_path, ann_path, repo, run_id, sha, image_id = args[1:] if current else args
         run = _load(run_path)
-        problems = run_problems(run, _load(jobs_path), _load(ann_path), repo, run_id, sha, image_id)
+        problems = run_problems(
+            run, _load(jobs_path), _load(ann_path), repo, run_id, sha, image_id, current_run=current
+        )
         url = str(run.get("html_url", "")) if isinstance(run, dict) else ""
         m = _RUN_URL.match(url)
         if not problems and (m is None or m.group(1).lower() != repo.lower() or m.group(2) != run_id):
