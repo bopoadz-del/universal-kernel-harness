@@ -1461,6 +1461,20 @@ def test_plan_outside_ci_says_apply_needs_a_ci_verified_tag(env: Env) -> None:
     assert f"once the GitHub API confirms that CI run {CI_RUN} verified that image" in r.stdout
 
 
+def test_the_default_image_tag_is_the_first_12_characters_of_the_commit(env: Env) -> None:
+    """Without IMAGE_TAG the ECR tag is the checkout's commit, cut to 12 characters."""
+    r = env.run("apply", IMAGE_TAG="<unset>")
+    assert r.returncode == 0, r.stderr
+    tags = env.get_state()["images"]["kernel-harness"]
+    assert list(tags) == [HEAD_SHA[:12]] and len(HEAD_SHA[:12]) == 12
+    tagged = [c["docker"] for c in env.calls() if "docker" in c and c["docker"][0] == "tag"]
+    assert tagged and tagged[0][-1] == f"{REPO}:{HEAD_SHA[:12]}"
+    # an empty IMAGE_TAG is no tag either: the same default, now the tag apply pushed
+    r = env.run("plan", IMAGE_TAG="")
+    assert r.returncode == 0, r.stderr
+    assert f"image tag {HEAD_SHA[:12]} is already in ECR and on the verified record" in r.stdout, r.stdout
+
+
 def test_deploy_lib_run_checks() -> None:
     answers = ci_run(CI_RUN, ARCHIVE_ID)
     run = answers[f"repos/{SLUG}/actions/runs/{CI_RUN}"]
@@ -1496,6 +1510,25 @@ def test_deploy_lib_run_checks() -> None:
     assert deploy_lib.run_problems(run, jobs, warn, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
     assert deploy_lib.run_problems(None, jobs, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
     assert deploy_lib.run_problems(run, {}, notes, SLUG, str(CI_RUN), HEAD_SHA, ARCHIVE_ID)
+    # the annotation checks on a run that passes everything else (concluded success, or the deploy's own run still
+    # in progress): each refusal is then the only problem, so no other check can mask it
+    other = "sha256:" + "b" * 64
+    for passing, current in ((done, False), (run, True)):
+
+        def problems(annotations: Any, image_id: str = ARCHIVE_ID, r: Any = passing, c: bool = current) -> Any:
+            return deploy_lib.run_problems(r, jobs, annotations, SLUG, str(CI_RUN), HEAD_SHA, image_id, current_run=c)
+
+        assert problems(notes) == []
+        # only a notice-level annotation counts: the same annotation as a warning (or an error) vouches for nothing
+        for level in ("warning", "failure", "error", None):
+            assert problems([{**notes[0], "annotation_level": level}, notes[1]]) == [
+                f"the image job of run {CI_RUN} verified no image, not {ARCHIVE_ID}"
+            ], level
+        # a run that annotated more than one image is ambiguous, even when one of them is this image
+        assert problems(two) == [f"the image job of run {CI_RUN} verified {ARCHIVE_ID}, {other}, not {ARCHIVE_ID}"]
+        assert problems([]) == [f"the image job of run {CI_RUN} verified no image, not {ARCHIVE_ID}"]
+        assert problems(notes, other) == [f"the image job of run {CI_RUN} verified {ARCHIVE_ID}, not {other}"]
+        assert problems({"message": "not a list"}) == ["the GitHub API returned no annotation list for the image job"]
     assert deploy_lib.image_job({"jobs": [{"id": 1, "name": "image"}]}) == {"id": 1, "name": "image"}
     assert deploy_lib.image_job({"jobs": [{"id": 1, "name": "image"}, {"id": 2, "name": "x / image"}]}) is None
     rec = record_of(ARCHIVE_ID, CI_RUN)

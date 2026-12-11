@@ -90,6 +90,26 @@ UNHASHED_SPELLINGS = [
     '["bash", "-lc", "pip install x"]',
     '["/usr/bin/bash", "-o", "pipefail", "-c", "apt-get update && pip install x"]',
     '["dash", "-c", "pip install x"]',
+    # `--` (or `-`) ends the shell's options: the command string follows it
+    'sh -c -- "pip install x"',
+    '["sh", "-c", "--", "pip install x"]',
+    'bash -ec - "pip install x"',
+    # bash's --rcfile/--init-file take the next word as their value; the -c after it still counts
+    'bash --rcfile /etc/kh.rc -c "pip install x"',
+    'bash --init-file /etc/kh.rc --noprofile -lc "pip install x"',
+    '["bash", "--rcfile", "/etc/kh.rc", "-c", "pip install x"]',
+    # eval runs its arguments as a script
+    'eval "pip install x"',
+    'PIP_NO_CACHE_DIR=1 eval "apt-get update && pip install x"',
+    # text echo/printf pipe into a shell that reads its script from stdin
+    'echo "pip install x" | sh',
+    "echo 'set -e; pip3 install x' | bash -e",
+    'printf "set -e\\npip install x\\n" | /bin/sh',
+    'echo "pip install x" | sh -s 2>&1',
+    'apt-get update && echo -n "pip install x" |& bash',
+    # a here-string is the script on the shell's stdin
+    'bash <<< "pip install x"',
+    "sh <<<'apt-get update && pip install x'",
 ]
 
 
@@ -112,6 +132,14 @@ def test_every_spelling_of_an_unhashed_pip_install_is_caught(run: str) -> None:
         "apt-get install -y python3-pip",
         "pip --log /tmp/l install --require-hashes -r r",
         '["pip", "install", "--require-hashes", "-r", "r"]',
+        # after `--` (or `-`) the shell takes no more options: `-c` is then the name of a script file, not a flag
+        'sh -- -c "pip install x"',
+        'bash - -c "pip install x"',
+        # piped text is a script only for a shell that reads its script from stdin, not one that runs a file
+        'echo "pip install x" | bash script.sh',
+        'echo "pip install x" | tee /tmp/log',
+        'echo "pip install x" > /tmp/notes',
+        "bash -c 'true' <<< 'pip install x'",
     ],
 )
 def test_commands_that_are_not_unhashed_installs_pass(run: str) -> None:
@@ -127,6 +155,15 @@ HEREDOC_RUNS = [
     "RUN <<EOF\nsh -ec 'pip install x'\nEOF",
     "RUN <<FIRST <<SECOND\necho first\nFIRST\npip install x\nSECOND",
     "RUN <<FIRST bash && <<SECOND sh\npip install --require-hashes -r r.lock\nFIRST\npip install x\nSECOND",
+    # every spelling of the delimiter: a backslash quotes it, a space may follow <<, quotes around it
+    "RUN <<\\EOF\nset -e\npip install x\nEOF",
+    "RUN <<-\\EOF\n\tpip install x\n\tEOF",
+    "RUN bash <<\\EOF\npip install x\nEOF",
+    "RUN << EOF\npip install x\nEOF",
+    "RUN <<- EOF\n\tpip install x\n\tEOF",
+    "RUN << 'EOF'\npip install x\nEOF",
+    'RUN <<-"EOF"\n\tpip install x\n\tEOF',
+    "RUN <<\tEOF\npip install x\nEOF",
 ]
 
 
@@ -155,6 +192,92 @@ def test_heredoc_bodies_are_not_read_as_instructions() -> None:
     assert ci.heredoc_markers('["sh", "-c", "cat <<EOF"]') == []
     assert ci.heredoc_markers("<<A cat && <<-'B' sh") == [("A", False), ("B", True)]
     assert ci.heredoc_markers("cat <<<word") == []
+
+
+@pytest.mark.parametrize("opener", ["<<\\EOF", "<<-\\EOF", "<< EOF", "<<- EOF", "<<'EOF'", '<< "EOF"', "bash <<\\EOF"])
+def test_a_heredoc_body_never_counts_as_instructions(opener: str) -> None:
+    """A body line that looks like USER (or FROM, HEALTHCHECK) is script text: it must not make a root stage pass."""
+    body = "echo hi\nUSER 10001:10001\nFROM evil\nHEALTHCHECK CMD curl http://l/api/health"
+    root_final = f"FROM {PINNED_X}\nRUN {opener}\n{body}\nEOF\nHEALTHCHECK CMD curl http://l/api/health\n"
+    if "-" in opener.split("EOF")[0]:
+        root_final = root_final.replace("\nEOF\n", "\n\tEOF\n")
+    problems = ci.check_dockerfile(root_final)
+    assert "Dockerfile final stage: no USER, so the container runs as root" in problems, (opener, problems)
+    assert [w for w, _ in ci.instructions(root_final)] == ["FROM", "RUN", "HEALTHCHECK"]
+    # with a real USER after the heredoc the same Dockerfile passes
+    fixed = root_final.replace(
+        "\nHEALTHCHECK CMD curl http://l/api/health\n", "\nUSER 10001\nHEALTHCHECK CMD curl http://l/api/health\n"
+    )
+    assert ci.check_dockerfile(fixed) == [], fixed
+
+
+@pytest.mark.parametrize(
+    ("line", "markers"),
+    [
+        ("<<\\EOF", [("EOF", False)]),
+        ("<<-\\EOF", [("EOF", True)]),
+        ("<< EOF", [("EOF", False)]),
+        ("<<- 'END'", [("END", True)]),
+        ('bash <<"S" && sh <<\\T', [("S", False), ("T", False)]),
+        ("cat <<< EOF", []),
+    ],
+)
+def test_heredoc_markers_read_every_delimiter_spelling(line: str, markers: list[tuple[str, bool]]) -> None:
+    assert ci.heredoc_markers(line) == markers
+
+
+@pytest.mark.parametrize("instruction", ["COPY", "ADD", "COPY --chmod=755", "ADD --chown=1:1"])
+def test_copy_and_add_heredoc_bodies_are_kept_out_of_the_instruction_stream(instruction: str) -> None:
+    """A file written by COPY/ADD <<EOF holds lines that look like instructions; none of them is one."""
+    df = (
+        f"FROM {PINNED_X}\n{instruction} <<EOF /app/notes.txt\nUSER 10001\nRUN pip install x\nENV PIP_REQUIRE_HASHES=0\n"
+        "FROM evil\nEOF\nHEALTHCHECK CMD curl http://l/api/health\n"
+    )
+    assert [w for w, _ in ci.instructions(df)] == ["FROM", instruction.split()[0], "HEALTHCHECK"]
+    # the USER in the file does not make the root stage pass; the pip line and the ENV line are file text, not run
+    assert ci.check_dockerfile(df) == ["Dockerfile final stage: no USER, so the container runs as root"]
+    # <<- strips the tabs before the terminator of a COPY heredoc too
+    tabbed = df.replace(f"{instruction} <<EOF", f"{instruction} <<-EOF").replace("\nEOF\n", "\n\tEOF\n")
+    assert [w for w, _ in ci.instructions(tabbed)] == ["FROM", instruction.split()[0], "HEALTHCHECK"]
+
+
+@pytest.mark.parametrize(
+    "gap",
+    ["\n", "\n\n", "\n   \n", "\n\t \n", "\n# a comment inside the continuation\n", "\n  \n# c\n\n"],
+)
+def test_a_line_continuation_joins_across_blank_and_comment_lines(gap: str) -> None:
+    """Docker keeps joining a continued RUN across empty, whitespace-only and comment lines; so does the checker."""
+    df = f"FROM {PINNED_X}\nUSER 1\nRUN apt-get update && \\{gap}    pip install x\nHEALTHCHECK CMD curl /api/health\n"
+    assert [w for w, _ in ci.instructions(df)] == ["FROM", "USER", "RUN", "HEALTHCHECK"], gap
+    assert ci.check_dockerfile(df) == ["pip install without --require-hashes: pip install x"], gap
+    # a trailing space after the backslash still continues the line
+    spaced = df.replace("&& \\\n", "&& \\  \n")
+    assert ci.check_dockerfile(spaced) == ["pip install without --require-hashes: pip install x"], gap
+    hashed = df.replace("install x", "install --require-hashes -r r.lock")
+    assert ci.check_dockerfile(hashed) == [], gap
+
+
+@pytest.mark.parametrize(
+    ("env", "off"),
+    [
+        ("ENV PIP_REQUIRE_HASHES 0", True),
+        ("ENV PIP_REQUIRE_HASHES off", True),
+        ("ENV PIP_REQUIRE_HASHES False", True),
+        ('ENV PIP_REQUIRE_HASHES "0"', True),
+        ("ENV PIP_REQUIRE_HASHES=no", True),
+        ('ENV A=1 PIP_REQUIRE_HASHES="false"', True),
+        ("ARG PIP_REQUIRE_HASHES=0", True),
+        ("RUN PIP_REQUIRE_HASHES=off pip install --require-hashes -r r", True),
+        ("ENV PIP_REQUIRE_HASHES 1", False),
+        ("ENV PIP_REQUIRE_HASHES=1", False),
+        ("ENV OTHER 0", False),
+        ("ENV NOTE PIP_REQUIRE_HASHES 0", False),
+    ],
+)
+def test_env_that_turns_hash_checking_off_is_caught_in_both_forms(env: str, off: bool) -> None:
+    df = f"FROM {PINNED_X}\nUSER 1\n{env}\nHEALTHCHECK CMD curl http://l/api/health\n"
+    flagged = [p for p in ci.check_dockerfile(df) if "turns pip hash checking off" in p]
+    assert bool(flagged) == off, (env, flagged)
 
 
 def test_heredoc_that_turns_hash_checking_off_is_caught() -> None:
