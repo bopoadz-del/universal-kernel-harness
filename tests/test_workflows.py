@@ -300,6 +300,7 @@ def test_image_job_builds_twice_from_scratch_and_compares_ids(tmp_path: Path) ->
     for b in builds:
         assert "--no-cache" in b and "--provenance=false" in b and "rewrite-timestamp=true" in b
         assert "SOURCE_DATE_EPOCH=1700000000" in b
+        assert "--build-arg EXAMPLE_DATA=include" in b  # the deployed demo serves the example: an explicit opt-in
     assert {"name=kharness:repro1" in builds[0], "name=kharness:repro2" in builds[1]} == {True}
     assert f"image_id={same}" in (tmp_path / "out").read_text()
 

@@ -233,8 +233,15 @@ When every approved model fails, `/api/ask` returns 502 with `{"detail": {"messa
 docker buildx build --provenance=false --sbom=false --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
   --output type=docker,name=kharness,rewrite-timestamp=true .
 docker run --read-only --cap-drop ALL --tmpfs /tmp:mode=1777 -p 8080:8080 -v kharness-state:/var/lib/kharness \
+  -v "$PWD/example/data:/app/example/data:ro" \
   -e KHARNESS_ADMIN_TOKEN_SHA256=<hash> -e ANTHROPIC_API_KEY=... kharness
 ```
+
+The image holds no data by default: mount the data directory the config names (`deploy/harness.json` reads
+`/app/example/data`), read-only, as above. A build with `--build-arg EXAMPLE_DATA=include` copies `example/` into the
+image instead; CI's image job builds that way because the deployed demo serves the BOQ example, and
+`scripts/check_image.py` refuses a Dockerfile whose runtime stage copies a data directory from the build context or
+whose data staging defaults to anything but `exclude`.
 
 The container runs as uid 10001 and keeps state in `/var/lib/kharness`; mount a volume there to keep it across restarts. Its `HEALTHCHECK` uses `/api/health`. It needs no writable root filesystem and no Linux capability: run it `--read-only --cap-drop ALL` with `/tmp` (scratch) and `/var/lib/kharness` (state) as its only writable mounts. CI runs the image this way, and the CloudFormation task definition declares the same: `ReadonlyRootFilesystem: true`, `LinuxParameters: Capabilities: Drop: [ALL]`, and a task-local `tmp` volume on `/tmp` next to the EFS state volume (`tests/test_container_hardening.py` checks both).
 
@@ -249,7 +256,7 @@ docker buildx build --no-cache --provenance=false --sbom=false --build-arg SOURC
   --output type=docker,name=kharness:a,rewrite-timestamp=true .
 ```
 
-Two clean builds of the same commit give the same image ID; CI builds twice and fails if they differ. Provenance and SBOM attestations are off because they embed build-specific metadata. The image job in `checks.yml` builds with these flags; `scripts/deploy_aws.sh` never builds, it only pushes and deploys the image that job verified. Not covered: the Debian packages in the base image are whatever the pinned digest holds (bump the digest deliberately).
+Two clean builds of the same commit give the same image ID; CI builds twice and fails if they differ. Provenance and SBOM attestations are off because they embed build-specific metadata. The image job in `checks.yml` builds with these flags; `scripts/deploy_aws.sh` never builds, it only pushes and deploys the image that job verified. The runtime stage applies the Debian security updates published since the pinned digest was built (`apt-get upgrade`, with apt's lists, logs and caches removed), so two builds compared in the same job match, while a build on a later day may pick up newer fixes. The image job then scans the image with Trivy (a pinned release, checksum-verified) and fails on any HIGH or CRITICAL vulnerability that has a fix; the deploy jobs run only when that scan passed.
 
 ## Deploy to AWS (ECS Fargate)
 

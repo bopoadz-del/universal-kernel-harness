@@ -91,7 +91,7 @@ jobs:
           export SOURCE_DATE_EPOCH
           for n in 1 2; do
             docker buildx build --no-cache --provenance=false --sbom=false \
-              --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+              --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" --build-arg EXAMPLE_DATA=include \
               --output "type=docker,name=kharness:repro$n,rewrite-timestamp=true" .
           done
           a="$(docker image inspect --format '{{.Id}}' kharness:repro1)"

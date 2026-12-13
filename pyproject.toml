@@ -80,7 +80,7 @@ quote-style = "double"
 
 [tool.mypy]
 python_version = "3.12"
-files = ["kharness", "scripts/deploy_lib.py", "scripts/check_licenses.py", "scripts/boq_pack.py"]
+files = ["kharness", "scripts/deploy_lib.py", "scripts/check_licenses.py", "scripts/boq_pack.py", "scripts/check_image.py"]
 strict_optional = true
 check_untyped_defs = true
 disallow_untyped_defs = true

@@ -18,7 +18,10 @@
 3. the HEALTHCHECK must probe the real liveness route (the path of the API's liveness endpoint, /api/health),
 4. every FROM must name its image by digest (image@sha256:<64 hex>), after ARG defaults are substituted;
    a FROM that names an earlier build stage is not an image and needs none,
-5. (--image) the built image must hold no packaging tool: pip, setuptools and wheel are absent from every
+5. data stays out of the runtime image by default: the final stage may not COPY or ADD a data directory (DATA_DIRS)
+   from the build context, and a stage that stages one must declare ARG EXAMPLE_DATA with the default "exclude"
+   (the image gets the data only from a build that passes --build-arg EXAMPLE_DATA=include),
+6. (--image) the built image must hold no packaging tool: pip, setuptools and wheel are absent from every
    site-packages directory of the runtime interpreter (checked by running the image's own python, as root,
    with `docker run --entrypoint python`), and no pip executable is on its PATH.
 
@@ -35,11 +38,17 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 LIVENESS_PATH = "/api/health"  # tests/test_dockerfile.py checks this is the API's real liveness route
 ROOT_USERS = {"root"}  # user names that are uid 0; numeric uids are read as numbers
 DIGEST_REF = re.compile(r"@sha256:[0-9a-f]{64}$")
+# build-context directories that hold data, not code: in the runtime image only behind the opt-in build argument
+DATA_DIRS = ("example",)
+DATA_ARG = "EXAMPLE_DATA"
+DATA_ARG_DEFAULT = "exclude"
 PACKAGING_TOOLS = ("pip", "setuptools", "wheel")  # setuptools also ships pkg_resources and _distutils_hack
 _ARG_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _HASH_OFF = re.compile(r"--no-require-hashes|PIP_REQUIRE_HASHES\s*=\s*[\"']?(0|false|no|off)\b", re.IGNORECASE)
@@ -85,56 +94,95 @@ def heredoc_markers(line: str) -> list[tuple[str, bool]]:
     return found
 
 
-def parsed_instructions(text: str) -> list[tuple[str, str, list[str]]]:
-    """(INSTRUCTION, arguments, heredoc bodies) triples, with line continuations joined and comments dropped.
+@dataclass(frozen=True)
+class Instruction:
+    """One Dockerfile instruction as Docker reads it: the keyword (upper case), its arguments with line continuations
+    joined, the bodies of the heredocs it opens (RUN, COPY, ADD), and the line it starts on (1-based)."""
 
-    A RUN, COPY or ADD line that opens heredocs (`RUN <<EOF`, `RUN <<-EOF`, `RUN bash <<'EOF'`, several on one line)
-    takes the following lines, up to each terminator in turn, as the bodies of those heredocs, in order: they are not
+    keyword: str
+    args: str
+    heredocs: tuple[str, ...] = ()
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class Stage:
+    """A build stage: its FROM arguments' image, its alias (lower case, if it has one) and its instructions."""
+
+    image: str
+    alias: str | None
+    instructions: tuple[Instruction, ...]
+
+
+def parse_dockerfile(text: str) -> list[Instruction]:
+    """The instructions of a Dockerfile, read the way Docker reads it.
+
+    Blank and comment lines are skipped, also inside a line continuation (Docker keeps joining across them). A RUN,
+    COPY or ADD line that opens heredocs (`RUN <<EOF`, `RUN <<-EOF`, `RUN bash <<'EOF'`, several on one line) takes
+    the following lines, up to each terminator in turn, as the bodies of those heredocs, in order: they are never
     instructions of their own.
     """
-    out: list[tuple[str, str, list[str]]] = []
     lines = text.splitlines()
-    buf = ""
+    out: list[Instruction] = []
     i = 0
-
-    def finish(joined: str) -> None:
-        nonlocal i
+    while i < len(lines):
+        first = i
+        joined = ""
+        while i < len(lines):
+            line = lines[i].strip()
+            i += 1
+            if not line or line.startswith("#"):
+                if joined:
+                    continue
+                first = i
+                continue
+            if line.endswith("\\"):
+                joined += line[:-1] + " "
+                continue
+            joined += line
+            break
+        if not joined.strip():
+            break
         word, *tail = re.split(r"[ \t]+", joined.strip(), maxsplit=1)
-        word, rest = word.upper(), (tail[0] if tail else "").strip()
+        keyword, rest = word.upper(), (tail[0] if tail else "").strip()
         bodies: list[str] = []
-        if word in _HEREDOC_INSTRUCTIONS:
+        if keyword in _HEREDOC_INSTRUCTIONS:
             for name, strip_tabs in heredoc_markers(rest):
                 body: list[str] = []
                 while i < len(lines):
-                    raw = lines[i]
+                    seen = lines[i].lstrip("\t") if strip_tabs else lines[i]
                     i += 1
-                    seen = raw.lstrip("\t") if strip_tabs else raw
                     if seen.rstrip() == name:
                         break
                     body.append(seen)
                 bodies.append("\n".join(body))
-        out.append((word, rest, bodies))
-
-    while i < len(lines):
-        line = lines[i].strip()
-        i += 1
-        if not line or line.startswith("#"):
-            # blank and comment lines are skipped, also inside a continuation: Docker keeps joining across them
-            continue
-        if line.endswith("\\"):
-            buf += line[:-1] + " "
-            continue
-        buf += line
-        joined, buf = buf, ""
-        finish(joined)
-    if buf:
-        finish(buf)
+        out.append(Instruction(keyword, rest, tuple(bodies), first + 1))
     return out
+
+
+def split_stages(parsed: Sequence[Instruction]) -> list[Stage]:
+    """The build stages, in order: each FROM starts one (instructions before the first FROM belong to none)."""
+    stages: list[Stage] = []
+    current: list[Instruction] = []
+    image, alias = "", None
+    for ins in parsed:
+        if ins.keyword == "FROM":
+            if stages or current or image:
+                stages.append(Stage(image, alias, tuple(current)))
+            tokens = [t for t in ins.args.split() if not t.startswith("--")]
+            image = tokens[0] if tokens else ""
+            alias = tokens[2].lower() if len(tokens) >= 3 and tokens[1].lower() == "as" else None
+            current = []
+        elif image:
+            current.append(ins)
+    if image:
+        stages.append(Stage(image, alias, tuple(current)))
+    return stages
 
 
 def instructions(text: str) -> list[tuple[str, str]]:
     """(INSTRUCTION, arguments) pairs, with line continuations joined, comments and heredoc bodies dropped."""
-    return [(word, args) for word, args, _ in parsed_instructions(text)]
+    return [(ins.keyword, ins.args) for ins in parse_dockerfile(text)]
 
 
 def user_uid(user: str | None) -> int | None:
@@ -481,7 +529,9 @@ def check_dockerfile(text: str) -> list[str]:
     problems: list[str] = from_problems(text)
     final_user: str | None = None
     healthchecks: list[str] = []
-    for word, args, heredocs in parsed_instructions(text):
+    parsed = parse_dockerfile(text)
+    for ins in parsed:
+        word, args, heredocs = ins.keyword, ins.args, ins.heredocs
         if word == "FROM":
             final_user = None  # a new stage starts as root again
             healthchecks = []
@@ -502,6 +552,7 @@ def check_dockerfile(text: str) -> list[str]:
         problems.append(p)
     if not healthchecks:
         problems.append("Dockerfile final stage has no HEALTHCHECK")
+    problems += data_problems(split_stages(parsed))
     for hc in healthchecks:
         paths = _health_paths(hc)
         if paths != [LIVENESS_PATH]:
@@ -511,7 +562,59 @@ def check_dockerfile(text: str) -> list[str]:
     return problems
 
 
-def check_image_config(config: dict) -> list[str]:
+def _copy_sources(ins: Instruction) -> list[str] | None:
+    """The build-context sources of a COPY or ADD (None when it copies from a stage or image with --from)."""
+    words = shlex.split(ins.args)
+    if any(w.startswith("--from=") for w in words):
+        return None
+    paths = [w for w in words if not w.startswith("--")]
+    if paths[:1] and paths[0].startswith("["):
+        paths = json.loads(ins.args[ins.args.index("[") :])
+    return paths[:-1]
+
+
+def _data_sources(ins: Instruction) -> list[str]:
+    """The data directories (DATA_DIRS) a COPY or ADD takes from the build context."""
+    if ins.keyword not in ("COPY", "ADD"):
+        return []
+    sources = _copy_sources(ins) or []
+    return [src for src in sources if src.strip("./").split("/", 1)[0] in DATA_DIRS]
+
+
+def data_problems(stages: Sequence[Stage]) -> list[str]:
+    """Data directories (DATA_DIRS) reach the runtime image only through the opt-in build argument.
+
+    The final stage may not COPY or ADD a data directory from the build context. A stage that does (to stage the data
+    for the runtime image) must declare ARG DATA_ARG whose default (DATA_ARG_DEFAULT) stages nothing.
+    """
+    problems: list[str] = []
+    for n, stage in enumerate(stages):
+        copied = [(ins, src) for ins in stage.instructions for src in _data_sources(ins)]
+        if not copied:
+            continue
+        if n == len(stages) - 1:
+            problems += [
+                f"line {ins.line}: the runtime stage copies data directory {src!r} from the build context; "
+                f"stage it behind ARG {DATA_ARG} (default {DATA_ARG_DEFAULT}) instead"
+                for ins, src in copied
+            ]
+            continue
+        defaults = [
+            default if sep else ""
+            for ins in stage.instructions
+            if ins.keyword == "ARG"
+            for name, sep, default in (d.partition("=") for d in shlex.split(ins.args))
+            if name == DATA_ARG
+        ]
+        if defaults != [DATA_ARG_DEFAULT]:
+            problems.append(
+                f"line {copied[0][0].line}: stage {stage.alias or n} copies data directory {copied[0][1]!r} but does "
+                f"not declare ARG {DATA_ARG}={DATA_ARG_DEFAULT} once (found {defaults})"
+            )
+    return problems
+
+
+def check_image_config(config: dict[str, Any]) -> list[str]:
     """Checks on `docker image inspect` output (the image's .Config)."""
     problems = []
     if (p := _user_problem(str(config.get("User") or ""), "image")) is not None:
@@ -544,7 +647,7 @@ print(json.dumps({"site": sorted(dirs), "found": sorted(found), "on_path": on_pa
 """
 
 
-def probe_problems(report: dict) -> list[str]:
+def probe_problems(report: dict[str, Any]) -> list[str]:
     """Problems in the probe's report: any packaging tool left in site-packages or on PATH."""
     problems = []
     if not report.get("site"):
@@ -596,7 +699,8 @@ def main(argv: list[str]) -> int:
         print("FAIL:", p)
     if not problems:
         print(
-            "OK: digest-pinned base images, non-root user, hash-checked pip installs, liveness healthcheck"
+            "OK: digest-pinned base images, non-root user, hash-checked pip installs, liveness healthcheck,"
+            " data only behind the opt-in build argument"
             + (" (image too: config, and no pip/setuptools/wheel inside)" if args.image else "")
         )
     return 1 if problems else 0
