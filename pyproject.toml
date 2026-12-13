@@ -8,15 +8,15 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 # Ranges keep the package installable; deployments install the exact pins in requirements.lock.
 dependencies = [
-  "httpx>=0.27,<1",
-  "pydantic>=2.6,<3",
+  "httpx>=0.29.0,<1",
+  "pydantic>=2.14.4,<3",
   "fastapi>=0.110,<1",
-  "uvicorn>=0.29,<1",
+  "uvicorn>=0.56.0,<1",
   "openpyxl>=3.1,<4",
-  "pypdf>=4.0,<7",
+  "pypdf>=7.3.1,<8",
   "pypdfium2>=4.30,<6",
   "python-multipart>=0.0.9,<1",
-  "regex>=2024.11.6",
+  "regex>=2026.12.10",
 ]
 
 # The repository whose CI runs may vouch for a deployed image (scripts/deploy_aws.sh checks each run through the
@@ -25,8 +25,8 @@ dependencies = [
 Repository = "https://github.com/bopoadz-del/universal-kernel-harness"
 
 [project.optional-dependencies]
-test = ["pytest>=8,<10", "pytest-cov>=6,<8", "httpx>=0.27,<1", "httpx2"]
-dev = ["pytest>=8,<10", "pytest-cov>=6,<8", "httpx2", "ruff>=0.8,<1", "mypy>=1.13,<2", "zizmor>=1.0,<2", "pip-audit>=2.7,<3", "cfn-lint>=1.20,<2"]
+test = ["pytest>=8,<10", "pytest-cov>=6,<8", "httpx>=0.29.0,<1", "httpx2"]
+dev = ["pytest>=8,<10", "pytest-cov>=6,<8", "httpx2", "ruff>=0.8,<1", "mypy>=1.13,<2", "zizmor>=1.33.1,<2", "pip-audit>=2.7,<3", "cfn-lint>=1.20,<2"]
 
 [project.scripts]
 kharness = "kharness.cli:main"
