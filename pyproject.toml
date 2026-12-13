@@ -26,7 +26,7 @@ Repository = "https://github.com/bopoadz-del/universal-kernel-harness"
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10", "pytest-cov>=6,<8", "httpx>=0.29.0,<1", "httpx2"]
-dev = ["pytest>=8,<10", "pytest-cov>=6,<8", "httpx2", "ruff>=0.8,<1", "mypy>=1.13,<2", "zizmor>=1.33.1,<2", "pip-audit>=2.7,<3", "cfn-lint>=1.20,<2"]
+dev = ["pytest>=8,<10", "pytest-cov>=6,<8", "httpx2", "ruff>=0.17.6,<1", "mypy>=1.13,<2", "zizmor>=1.33.1,<2", "pip-audit>=2.7,<3", "cfn-lint>=1.20,<2"]
 
 [project.scripts]
 kharness = "kharness.cli:main"
