@@ -16,7 +16,7 @@ dependencies = [
   "pypdf>=4.0,<7",
   "pypdfium2>=4.30,<6",
   "python-multipart>=0.0.9,<1",
-  "regex>=2024.11.6",
+  "regex>=2026.12.8",
 ]
 
 # The repository whose CI runs may vouch for a deployed image (scripts/deploy_aws.sh checks each run through the
