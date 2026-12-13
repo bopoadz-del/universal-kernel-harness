@@ -8,6 +8,12 @@ from kharness.orchestrator import Budgets
 from kharness.router import ModelProfile, ModelRouter
 from kharness.types import ModelResponse, ToolCall, Usage
 
+# the owners that deployment()'s permissions name, as config users: a config over that data must declare them
+OWNER_USERS = [
+    {"id": "cfo", "groups": ["finance"], "token_sha256": hash_token("cfo-token")},
+    {"id": "hrd", "groups": ["hr"], "token_sha256": hash_token("hrd-token")},
+]
+
 
 class ScriptedAdapter:
     """Test double for a provider: replays scripted responses and records what it was sent."""

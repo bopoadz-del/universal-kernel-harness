@@ -9,6 +9,8 @@ import pytest
 from kharness.config import ConfigError, default_state_dir, orchestrator_ready, parse_config, read_config
 from kharness.harness import hash_token, load_config
 
+from .conftest import OWNER_USERS
+
 ROOT = Path(__file__).resolve().parents[1]
 GOOD = {
     "enterprise_name": "Enterprise",
@@ -21,7 +23,7 @@ GOOD = {
     "allowed_providers": ["cloud", "local"],
     "models": [{"name": "c", "provider": "cloud", "model": "m1"}, {"name": "l", "provider": "local", "model": "m2"}],
     "roles": {"orchestrator": ["c", "l"], "worker": ["l"]},
-    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
 }
 
 

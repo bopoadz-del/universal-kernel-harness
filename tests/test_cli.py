@@ -10,7 +10,7 @@ import pytest
 from kharness import cli
 from kharness.harness import hash_token
 
-from .conftest import make_harness
+from .conftest import OWNER_USERS, make_harness
 from .test_end_to_end import SCOPE_OK, margin_script
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +52,7 @@ def test_verify_audit(tmp_path, deployment, monkeypatch, capsys):
         "allowed_providers": ["local"],
         "models": [{"name": "l", "provider": "local", "model": "m"}],
         "roles": {"orchestrator": ["l"], "worker": ["l"]},
-        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
     }
     p = tmp_path / "h.json"
     p.write_text(json.dumps(cfg))
@@ -167,7 +167,7 @@ GOOD_CFG = {
     "allowed_providers": ["local"],
     "models": [{"name": "l", "provider": "local", "model": "m"}],
     "roles": {"orchestrator": ["l"], "worker": ["l"]},
-    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
 }
 
 

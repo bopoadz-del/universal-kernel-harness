@@ -106,12 +106,12 @@ Numbers are strict: `true` is not accepted where an integer is expected, and a s
 
 ```json
 {
-  "boq/boq.xlsx":   {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
-  "boq/":           {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
-  "boq/**":         {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
-  "boq/*.xlsx":     {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
-  "*/boq.xlsx":     {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"},
-  "**/boq*.xlsx":   {"owner": "demo", "readers": ["group:finance"], "data_class": "internal"}
+  "boq/boq.xlsx":   {"owner": "admin", "readers": ["group:finance"], "data_class": "internal"},
+  "boq/":           {"owner": "admin", "readers": ["group:finance"], "data_class": "internal"},
+  "boq/**":         {"owner": "admin", "readers": ["group:finance"], "data_class": "internal"},
+  "boq/*.xlsx":     {"owner": "admin", "readers": ["group:finance"], "data_class": "internal"},
+  "*/boq.xlsx":     {"owner": "admin", "readers": ["group:finance"], "data_class": "internal"},
+  "**/boq*.xlsx":   {"owner": "admin", "readers": ["group:finance"], "data_class": "internal"}
 }
 ```
 

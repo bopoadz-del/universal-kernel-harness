@@ -474,6 +474,22 @@ def build_router(cfg: HarnessConfig, client: httpx.Client | None = None) -> Mode
     return ModelRouter(adapters, profiles, {r: list(v) for r, v in cfg.roles.items()}, set(cfg.allowed_providers))
 
 
+def unknown_owners(data_dir: Path, user_ids: set[str] | dict[str, Any]) -> list[str]:
+    """Owners that the shipped permissions manifest names but the config does not declare as users.
+
+    An owner is a user id (the owner always reads the file), so a manifest naming one the config lacks is a mismatch
+    between the data and the config: boot and check-config refuse it. No manifest means no owners.
+    """
+    path = Path(data_dir) / "permissions.json"
+    if not path.exists():
+        return []
+    try:
+        rules = PermissionsManifest.from_file(path).rules
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+    return sorted({str(rule["owner"]) for rule in rules.values()} - set(user_ids))
+
+
 def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
     """Validate the config in full (schema, references, token hashes, directories), then boot the harness."""
     cfg = read_config(Path(path))
@@ -490,6 +506,9 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
         )
         for u in cfg.users
     }
+    owners = unknown_owners(data_dir, users)
+    if owners:
+        raise ConfigError(f"{data_dir / 'permissions.json'} names owners that are not users of this config: {owners}")
     settings = Settings(
         enterprise_name=cfg.enterprise_name,
         scope=cfg.scope,

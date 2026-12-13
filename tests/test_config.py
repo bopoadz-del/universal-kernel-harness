@@ -8,7 +8,7 @@ from kharness import cli
 from kharness.adapters.base import ProviderConfig
 from kharness.harness import hash_token, load_config
 
-from .conftest import make_harness
+from .conftest import OWNER_USERS, make_harness
 from .test_end_to_end import SCOPE_OK, margin_script
 
 
@@ -32,7 +32,7 @@ def write_config(tmp_path, data_dir, user):
             {"name": "l", "provider": "local", "model": "m2"},
         ],
         "roles": {"orchestrator": ["c", "l"], "worker": ["l"]},
-        "users": [user],
+        "users": [user, *OWNER_USERS],
     }
     p = tmp_path / "harness.json"
     p.write_text(json.dumps(cfg))

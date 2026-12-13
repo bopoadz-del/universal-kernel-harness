@@ -23,7 +23,7 @@ from kharness.router import ModelProfile, ModelRouter
 from kharness.sandbox import MAX_PATTERN_CHARS, Sandbox, SandboxError
 from kharness.types import ProviderError
 
-from .conftest import FORMULAS, make_harness
+from .conftest import FORMULAS, OWNER_USERS, make_harness
 from .test_end_to_end import FID, SCOPE_OK
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,7 +161,7 @@ def write_cfg(tmp_path, deployment, **extra):
         "allowed_providers": ["local"],
         "models": [{"name": "l", "provider": "local", "model": "m"}],
         "roles": {"orchestrator": ["l"], "worker": ["l"]},
-        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
         **extra,
     }
     path = tmp_path / "h.json"
@@ -228,7 +228,7 @@ TEST_CFG = {
     "allowed_providers": ["local"],
     "models": [{"name": "l", "provider": "local", "model": "m"}],
     "roles": {"orchestrator": ["l"], "worker": ["l"]},
-    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
 }
 
 

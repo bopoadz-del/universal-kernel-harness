@@ -68,8 +68,8 @@
   },
   "users": [
     {
-      "id": "demo",
-      "name": "Demo user",
+      "id": "admin",
+      "name": "Admin",
       "groups": [
         "finance"
       ],
