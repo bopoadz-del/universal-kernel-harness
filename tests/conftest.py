@@ -8,6 +8,12 @@ from kharness.orchestrator import Budgets
 from kharness.router import ModelProfile, ModelRouter
 from kharness.types import ModelResponse, ToolCall, Usage
 
+# the owners that deployment()'s permissions name, as config users: a config over that data must declare them
+OWNER_USERS = [
+    {"id": "cfo", "groups": ["finance"], "token_sha256": hash_token("cfo-token")},
+    {"id": "hrd", "groups": ["hr"], "token_sha256": hash_token("hrd-token")},
+]
+
 
 class ScriptedAdapter:
     """Test double for a provider: replays scripted responses and records what it was sent."""
@@ -20,19 +26,29 @@ class ScriptedAdapter:
     def available(self):
         return self.ready
 
-    def complete(self, model, messages, tools=None, max_tokens=4096):
-        self.seen.append({"model": model, "messages": messages, "tools": [t.name for t in tools or []]})
+    def complete(self, model, messages, tools=None, max_tokens=4096, timeout=None):
+        self.seen.append(
+            {
+                "model": model,
+                "messages": list(messages),
+                "tools": [t.name for t in tools or []],
+                "max_tokens": max_tokens,
+                "timeout": timeout,
+            }
+        )
         step = self.script.pop(0)
         if callable(step):
             step = step(messages)
+        if isinstance(step, ModelResponse):
+            return step
         if isinstance(step, str):
             return ModelResponse(text=step, tool_calls=[], usage=Usage(10, 5), model=model, provider="scripted")
         calls = [ToolCall(id=f"c{i}", name=n, arguments=a) for i, (n, a) in enumerate(step)]
         return ModelResponse(text="", tool_calls=calls, usage=Usage(10, 5), model=model, provider="scripted")
 
 
-SALES_CSV = "region,month,revenue_sar,cost_sar\nRiyadh,2026-10,1200000,900000\nJeddah,2026-10,800000,500000\n"
-HR_CSV = "employee,salary_sar\nA,50000\n"
+SALES_CSV = "region,month,revenue,cost\nNorth,2026-10,1200000,900000\nSouth,2026-10,800000,500000\n"
+HR_CSV = "employee,salary\nA,50000\n"
 
 FORMULAS = [
     {
@@ -40,7 +56,7 @@ FORMULAS = [
         "namespace": "enterprise",
         "quantity": "net_margin",
         "unit": "ratio",
-        "inputs": [{"name": "revenue", "unit": "SAR", "min": 0}, {"name": "cost", "unit": "SAR", "min": 0}],
+        "inputs": [{"name": "revenue", "unit": "USD", "min": 0}, {"name": "cost", "unit": "USD", "min": 0}],
         "expression": "(revenue - cost) / revenue",
         "tests": [{"inputs": {"revenue": 100, "cost": 75}, "expected": 0.25}],
         "author": "finance",
@@ -88,7 +104,13 @@ def deployment(tmp_path):
 
 
 def make_harness(
-    data_dir: Path, script, worker_script=None, cloud_classes=("public", "internal"), budgets=None, limits=None
+    data_dir: Path,
+    script,
+    worker_script=None,
+    cloud_classes=("public", "internal"),
+    budgets=None,
+    limits=None,
+    allow_state_reset=False,
 ):
     main = ScriptedAdapter(script)
     workers = ScriptedAdapter(worker_script or [])
@@ -109,7 +131,14 @@ def make_harness(
         "omar": User("omar", "Omar", {"hr"}, hash_token("omar-token"), admin=True),
     }
     h = Harness(
-        Settings("Acme", "finance and operations work", data_dir, data_dir.parent / "state", users),
+        Settings(
+            "Enterprise",
+            "finance and operations work",
+            data_dir,
+            data_dir.parent / "state",
+            users,
+            allow_state_reset=allow_state_reset,
+        ),
         router,
         budgets or Budgets(max_rounds=6),
         limits,

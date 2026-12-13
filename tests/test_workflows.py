@@ -130,6 +130,30 @@ def test_deploy_jobs_need_lint_test_and_image() -> None:
     assert {"gate"} <= upstream("ci.yml", "deploy")
 
 
+def test_ci_deploy_waits_for_every_other_job_in_its_run() -> None:
+    """The deploy is the last step of ci: every other job of the workflow, the live smoke included, gates it."""
+    all_jobs = set(jobs("ci.yml"))
+    for wf, jid in deploy_jobs():
+        if wf == "ci.yml":
+            assert all_jobs - {jid} <= upstream(wf, jid), sorted(all_jobs - {jid} - upstream(wf, jid))
+
+
+def _https_choices() -> set[str]:
+    """The settings deploy_aws.sh names when it refuses to deploy without a certificate."""
+    script = (ROOT / "scripts" / "deploy_aws.sh").read_text()
+    line = next(ln for ln in script.splitlines() if "die" in ln and "clear text" in ln)
+    return set(re.findall(r"KHARNESS_[A-Z_]+", line))
+
+
+def test_deploy_jobs_pass_every_https_choice_the_script_offers() -> None:
+    names = _https_choices()
+    assert len(names) >= 3, names
+    for wf, jid in deploy_jobs():
+        for step in jobs(wf)[jid].get("steps", []):
+            if "./scripts/deploy_aws.sh" in str(step.get("run", "")):
+                assert names <= set(step.get("env", {})), (wf, jid, sorted(names - set(step.get("env", {}))))
+
+
 def test_ci_deploys_only_on_push_to_main_with_secrets() -> None:
     cond = jobs("ci.yml")["deploy"]["if"]
     for part in (
@@ -207,6 +231,20 @@ def test_test_job_runs_pytest_and_the_licence_check() -> None:
     assert "python -m pytest" in runs and "scripts/check_licenses.py" in runs and "pip check" in runs
 
 
+def test_test_job_gates_coverage_and_fails_on_any_warning() -> None:
+    import tomllib
+
+    run = step_with("checks.yml", "test", "python -m pytest")["run"]
+    assert "--cov=kharness" in run
+    m = re.search(r"--cov-fail-under=(\d+)", run)
+    assert m and int(m.group(1)) >= 90, run
+    pytest_cfg = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]
+    assert pytest_cfg["filterwarnings"] == ["error"]  # no ignore entry: a warning is fixed where it starts
+    lock = (ROOT / "requirements-dev.lock").read_text()
+    for pkg in ("pytest-cov", "coverage", "httpx2"):  # httpx2: starlette's TestClient transport, no deprecation
+        assert re.search(rf"^{pkg}==[\w.]+ .*\\\n    --hash=sha256:[0-9a-f]{{64}}", lock, re.M), pkg
+
+
 def test_installs_are_hash_checked() -> None:
     for wf in WORKFLOWS:
         for jid, job in jobs(wf).items():
@@ -262,6 +300,7 @@ def test_image_job_builds_twice_from_scratch_and_compares_ids(tmp_path: Path) ->
     for b in builds:
         assert "--no-cache" in b and "--provenance=false" in b and "rewrite-timestamp=true" in b
         assert "SOURCE_DATE_EPOCH=1700000000" in b
+        assert "--build-arg EXAMPLE_DATA=include" in b  # the deployed demo serves the example: an explicit opt-in
     assert {"name=kharness:repro1" in builds[0], "name=kharness:repro2" in builds[1]} == {True}
     assert f"image_id={same}" in (tmp_path / "out").read_text()
 
@@ -424,7 +463,7 @@ def test_deploy_steps_verify_the_image_id() -> None:
     assert "KHARNESS_EXPECT_IMAGE_ID" in (ROOT / "scripts" / "deploy_aws.sh").read_text()
 
 
-LIVE_SMOKE_MIN_SCORE = 0.75  # the scored question set must keep at least this score on the real providers
+LIVE_SMOKE_MIN_SCORE = 0.9  # the scored question set must keep at least this score on the real providers
 
 
 def test_live_smoke_minimum_score_is_pinned_and_positive() -> None:
@@ -494,3 +533,86 @@ def test_apply_deploys_only_ci_verified_digests() -> None:
 def test_workflow_tests_run_in_the_normal_suite() -> None:
     assert os.path.basename(__file__).startswith("test_")
     assert "python -m pytest" in step_with("checks.yml", "test", "python -m pytest")["run"]
+
+
+# ---------------------------------------------------------------- image vulnerability scan
+
+
+def _image_step(name_part: str) -> dict[str, Any]:
+    found = [s for s in steps("checks.yml", "image") if name_part in str(s.get("name", ""))]
+    assert len(found) == 1, name_part
+    return found[0]
+
+
+def test_image_job_scans_the_built_image_before_it_is_run_or_saved() -> None:
+    ids = [s.get("id") or s.get("name") for s in steps("checks.yml", "image")]
+    install = _image_step("install the image scanner")
+    scan = _image_step("vulnerability scan")
+    order = [str(s.get("name", s.get("id"))) for s in steps("checks.yml", "image")]
+    assert ids.index("build") < order.index(install["name"]) < order.index(scan["name"])
+    assert order.index(scan["name"]) < order.index("save the verified image")
+    env = install["env"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", env["TRIVY_VERSION"])
+    assert re.fullmatch(r"[0-9a-f]{64}", env["TRIVY_SHA256"])
+    assert "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/" in install["run"]
+    assert "sha256sum --check --strict" in install["run"]
+    args = scan["run"]
+    for flag in ("--severity HIGH,CRITICAL", "--ignore-unfixed", "--exit-code 1", "kharness:repro1"):
+        assert flag in args, flag
+    assert jobs("checks.yml")["image"]["outputs"]["image_scan"] == "${{ steps.scan.outputs.result }}"
+    assert load("checks.yml")["on"]["workflow_call"]["outputs"]["image_scan"]["value"] == (
+        "${{ jobs.image.outputs.image_scan }}"
+    )
+
+
+def test_every_deploy_job_requires_the_passed_scan() -> None:
+    found = deploy_jobs()
+    assert {wf for wf, _ in found} == {"ci.yml", "deploy-aws.yml"}
+    for wf, jid in found:
+        job = jobs(wf)[jid]
+        assert "checks" in needs(job) and called(jobs(wf)["checks"]) == "checks.yml", (wf, jid)
+        assert "needs.checks.outputs.image_scan == 'passed'" in " ".join(str(job.get("if", "")).split()), (wf, jid)
+
+
+def _scanner_install_env(tmp_path: Path, payload: bytes, sha: str) -> tuple[dict[str, str], Path]:
+    bin_dir = tmp_path / "bin"
+    (tmp_path / "payload").write_bytes(payload)
+    stub(bin_dir, "curl", f'while [ "$1" != "-o" ]; do shift; done; cp "{tmp_path}/payload" "$2"\n')
+    stub(
+        bin_dir,
+        "tar",
+        'while [ "$1" != "-C" ]; do shift; done; printf "#!/bin/bash\\necho trivy 0\\n" > "$2/trivy"; chmod +x "$2/trivy"\n',
+    )
+    env = dict(_image_step("install the image scanner")["env"])
+    env.update({"RUNNER_TEMP": str(tmp_path), "TRIVY_SHA256": sha})
+    return env, bin_dir
+
+
+@pytest.mark.parametrize("payload", [b"a tampered archive", b"another download"])
+def test_scanner_install_refuses_an_archive_whose_checksum_differs(tmp_path: Path, payload: bytes) -> None:
+    import hashlib
+
+    script = _image_step("install the image scanner")["run"]
+    env, bin_dir = _scanner_install_env(tmp_path, payload, "0" * 64)
+    r = run_step(script, env, tmp_path, [bin_dir])
+    assert r.returncode != 0 and not (tmp_path / "trivy" / "trivy").exists()
+    ok = tmp_path / "ok"
+    ok.mkdir()
+    env, bin_dir = _scanner_install_env(ok, payload, hashlib.sha256(payload).hexdigest())
+    r = run_step(script, env, ok, [bin_dir])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (ok / "trivy" / "trivy").exists()
+
+
+@pytest.mark.parametrize(("status", "passed"), [(0, True), (1, False)])
+def test_scan_step_reports_passed_only_when_the_scanner_finds_nothing(
+    tmp_path: Path, status: int, passed: bool
+) -> None:
+    script = _image_step("vulnerability scan")["run"]
+    (tmp_path / "trivy").mkdir()
+    stub(tmp_path / "trivy", "trivy", f'echo "$@" > "{tmp_path}/args"; exit {status}\n')
+    out = tmp_path / "out"
+    r = run_step(script, {"RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(out)}, tmp_path)
+    assert (r.returncode == 0) is passed
+    assert ("result=passed" in (out.read_text() if out.exists() else "")) is passed
+    assert "--exit-code 1" in (tmp_path / "args").read_text()

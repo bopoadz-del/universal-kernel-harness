@@ -27,6 +27,16 @@ class Message:
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_call_id: str | None = None  # for role == "tool"
     tool_name: str | None = None  # for role == "tool"
+    # An assistant turn exactly as the provider returned it (thinking blocks, signatures and all), with the adapter
+    # kind that produced it. The same kind of adapter replays it unchanged; any other kind uses content/tool_calls.
+    provider_blocks: list[dict[str, Any]] | None = None
+    provider_kind: str | None = None
+
+
+FINISH_COMPLETE = "complete"
+FINISH_TRUNCATED = "truncated"  # the reply hit the output-token limit; its text or tool calls may be cut short
+FINISH_REFUSED = "refused"  # the provider declined or filtered the reply
+FINISHES = (FINISH_COMPLETE, FINISH_TRUNCATED, FINISH_REFUSED)
 
 
 @dataclass
@@ -54,7 +64,20 @@ class ModelResponse:
     usage: Usage
     model: str
     provider: str
-    stop_reason: str = ""
+    stop_reason: str = ""  # the provider's own word for why it stopped
+    finish: str = FINISH_COMPLETE  # that word mapped onto FINISHES by the adapter
+    provider_blocks: list[dict[str, Any]] | None = None
+    provider_kind: str | None = None
+
+    def as_message(self) -> Message:
+        """The assistant turn to put back into the conversation, keeping the provider's own blocks for replay."""
+        return Message(
+            "assistant",
+            self.text,
+            list(self.tool_calls),
+            provider_blocks=self.provider_blocks,
+            provider_kind=self.provider_kind,
+        )
 
 
 DATA_CLASSES = ("public", "internal", "confidential", "restricted")
@@ -79,7 +102,7 @@ class ProviderError(Exception):
         failures: list[dict[str, Any]] | None = None,
     ):
         super().__init__(f"{kind}: {message}")
-        # "rate_limit" | "timeout" | "server" | "auth" | "bad_request" | "network" | "bad_response"
+        # "rate_limit" | "timeout" | "server" | "auth" | "bad_request" | "network" | "bad_response" | "deadline"
         self.kind = kind
         self.message = message
         self.status = status

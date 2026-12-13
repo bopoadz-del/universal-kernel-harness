@@ -10,20 +10,32 @@ disagree with that arithmetic (a line amount that is not quantity x rate, a page
 lines, a bill total that differs between the collection page and the summary, ...) the disagreement is recorded as a
 finding. The data is never corrected.
 
+The workbook itself is normalised (fixed document properties and zip entry times), so the same cells always give
+the same file. The pack's words are checked against a committed vocabulary (example/vocabulary.txt) of generic
+bill-of-quantities words, units and design type-code letters: a word that is not in it (a name, a place, a reference)
+fails the check, and so does a vocabulary entry the pack no longer uses.
+
 usage:
-  python scripts/boq_pack.py --write   # regenerate the kernels' examples, the formula tests, questions and findings
-  python scripts/boq_pack.py --check   # exit 1 when the committed files differ from what the workbook gives
+  python scripts/boq_pack.py --write   # regenerate the kernels' examples, formula tests, questions, findings, workbook
+  python scripts/boq_pack.py --check   # exit 1 when a committed file differs from what the workbook gives, or a
+                                       # word of the pack is not in the vocabulary
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
+import re
 import sys
+import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
+
+import openpyxl
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -40,6 +52,30 @@ ADD = "enterprise.add_amount"
 SHARE = "enterprise.share_of_total"
 MAX_KERNEL_EXAMPLES = 20  # the kernel schema's limit
 MAX_FORMULA_TESTS = 10
+VOCABULARY = ROOT / "example" / "vocabulary.txt"
+# a word: a run of letters (digits, underscores and punctuation split words, so figures and sizes are never words)
+WORD = re.compile(r"[^\W\d_]+")
+# a unit written with a superscript power (square or cubic metres, square millimetres): a unit, not a word
+UNIT = re.compile(r"[a-z]{1,2}[²³]")
+# the workbook's fixed document properties and zip entry time: the same cells always give the same file
+EPOCH = "2000-01-01T00:00:00Z"
+ZIP_TIME = (2000, 1, 1, 0, 0, 0)
+CORE_XML = (
+    '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"'
+    ' xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+    f'<dcterms:created xsi:type="dcterms:W3CDTF">{EPOCH}</dcterms:created>'
+    f'<dcterms:modified xsi:type="dcterms:W3CDTF">{EPOCH}</dcterms:modified>'
+    "</cp:coreProperties>"
+).encode()
+APP_XML = (
+    b'<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+    b"<Application>BOQ pack</Application></Properties>"
+)
+FIXED_PARTS = {"docProps/core.xml": CORE_XML, "docProps/app.xml": APP_XML}
+# a theme's per-script supplemental font list (optional in the schema) names vendor fonts: dropped, the theme's
+# latin, east-asian and complex-script fonts are kept
+THEME_PART = re.compile(r"xl/theme/theme\d+\.xml")
+SCRIPT_FONT = re.compile(rb"\s*<a:font script=\"[^\"]*\" typeface=\"[^\"]*\"\s*/>")
 
 
 def is_number(v: object) -> TypeGuard[int | float]:
@@ -381,6 +417,104 @@ def share_examples(pack: Pack, reg: FormulaRegistry, limit: int) -> list[dict[st
     return out
 
 
+# ---------------------------------------------------------------- the workbook file
+def workbook_parts(raw: bytes) -> list[tuple[str, tuple[int, ...], bytes]]:
+    """Every zip entry of a workbook: name, entry time and uncompressed content, in archive order."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        return [(i.filename, tuple(i.date_time), z.read(i.filename)) for i in z.infolist()]
+
+
+def normalised_parts(raw: bytes) -> list[tuple[str, tuple[int, ...], bytes]]:
+    """The workbook's entries with the fixed document properties and entry time (cells and styles unchanged)."""
+    parts = workbook_parts(raw)
+    missing = set(FIXED_PARTS) - {name for name, _, _ in parts}
+    if missing:
+        raise ValueError(f"workbook has no {sorted(missing)}")
+    out: list[tuple[str, tuple[int, ...], bytes]] = []
+    for name, _, data in parts:
+        if THEME_PART.fullmatch(name):
+            data = SCRIPT_FONT.sub(b"", data)
+        out.append((name, ZIP_TIME, FIXED_PARTS.get(name, data)))
+    return out
+
+
+def normalised_workbook(raw: bytes) -> bytes:
+    """The workbook written from normalised_parts: entry order kept, deflated, fixed times and permissions."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, when, data in normalised_parts(raw):
+            entry = zipfile.ZipInfo(name, (when[0], when[1], when[2], when[3], when[4], when[5]))
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.external_attr = 0o644 << 16
+            z.writestr(entry, data, compresslevel=9)
+    return out.getvalue()
+
+
+def workbook_is_normalised(raw: bytes) -> bool:
+    """Compared by entry (name, time, uncompressed content), so a different zlib build cannot fail the check."""
+    return workbook_parts(raw) == normalised_parts(raw)
+
+
+# ---------------------------------------------------------------- the pack's words
+def pack_texts(data: Path = DATA) -> Iterator[tuple[str, str]]:
+    """(where, text) for every text of the pack: file paths, JSON and Markdown files, and of each workbook its sheet
+    titles, cell text and document properties. The question set next to the data folder is part of the pack."""
+    paths = [*sorted(p for p in data.rglob("*") if p.is_file()), data.parent / "questions.json"]
+    for path in paths:
+        rel = path.relative_to(data.parent).as_posix()
+        yield rel, rel
+        if path.suffix in (".xlsx", ".xlsm"):
+            yield from workbook_texts(path, rel)
+        else:
+            yield rel, path.read_text(encoding="utf-8")
+
+
+def workbook_texts(path: Path, rel: str) -> Iterator[tuple[str, str]]:
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        for ws in wb.worksheets:
+            yield f"{rel}: sheet title", ws.title
+            for row in ws.iter_rows():
+                for c in row:
+                    if isinstance(c.value, str):
+                        yield f"{rel}: {ws.title}!{c.coordinate}", c.value
+    finally:
+        wb.close()
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if name.startswith("docProps/"):
+                yield f"{rel}: {name}", " ".join(re.findall(r">([^<]+)<", z.read(name).decode("utf-8")))
+
+
+def pack_words(data: Path = DATA) -> dict[str, list[str]]:
+    """Each lower-cased word of the pack and where it occurs (at most three places, for the message)."""
+    found: dict[str, list[str]] = {}
+    for where, text in pack_texts(data):
+        for word in WORD.findall(text.lower()):
+            if UNIT.fullmatch(word):
+                continue
+            places = found.setdefault(word, [])
+            if len(places) < 3 and where not in places:
+                places.append(where)
+    return found
+
+
+def read_vocabulary(path: Path = VOCABULARY) -> set[str]:
+    """One word per line; lines starting with # are comments."""
+    lines = (line.strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return {line for line in lines if line and not line.startswith("#")}
+
+
+def vocabulary_problems(data: Path = DATA, vocabulary: Path = VOCABULARY) -> list[str]:
+    """Words of the pack that the vocabulary does not hold, and vocabulary entries the pack no longer uses."""
+    words = pack_words(data)
+    vocab = read_vocabulary(vocabulary)
+    unknown = sorted(set(words) - vocab)
+    problems = [f"word {w!r} is not in {vocabulary.name} (in {', '.join(words[w])})" for w in unknown]
+    problems += [f"{vocabulary.name} entry {w!r} is not used by the pack" for w in sorted(vocab - set(words))]
+    return problems
+
+
 # ---------------------------------------------------------------- the generated files
 SOURCE_NOTE = (
     "Real bill of quantities supplied by the owner, anonymised (example/data/SOURCE.md). Worked examples are generated "
@@ -543,42 +677,63 @@ def kernels_json(pack: Pack, reg: FormulaRegistry) -> dict[str, dict[str, Any]]:
     }
 
 
+QUESTION_LINES = 4  # line amounts asked (formula line_amount, kernel boq_line_amount)
+QUESTION_BILLS = 3  # largest bills asked, as summary amounts (kernel boq_bill_total) and as shares (share_of_total)
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
 def questions_json(pack: Pack, reg: FormulaRegistry) -> dict[str, Any]:
-    lines = line_examples(pack, reg, 2)
+    """The scored question set: every kernel and formula the pack exposes, each answer a figure the document records
+    (or, for a share, the division of two recorded figures)."""
     bills = sorted(
         (b for b in pack.rows("Bills") if is_number(b["summary_amount_aed"].value)),
         key=lambda b: (-fnum(b["summary_amount_aed"]), inum(b["bill"])),
-    )
-    top = bills[0]
-    totals = {r["label"].value: r["amount_aed"] for r in pack.rows("Totals")}
-    grand = fnum(totals["Summary: total after adjustments"])
-    share = share_examples(pack, reg, 1)[0]
+    )[:QUESTION_BILLS]
+    chain = bill_chain(pack, reg)
     qs: list[dict[str, Any]] = [
         {
             "id": f"line-amount-{e['item_code'].replace('/', '-')}",
             "question": f"In the BOQ file, what is the amount of item {e['item_code']}?",
             "expect": {"figures": [money(float(e["amount"]))]},
         }
-        for e in lines
+        for e in line_examples(pack, reg, QUESTION_LINES)
     ]
     qs += [
         {
-            "id": f"bill-total-{inum(top['bill'])}",
-            "question": f"What is the total of {top['title'].value} in the BOQ summary?",
-            "expect": {"figures": [money(fnum(top["summary_amount_aed"]))]},
-        },
-        {
-            "id": "total-after-adjustments",
-            "question": "What is the BOQ's total after adjustments?",
-            "expect": {"figures": [money(grand)]},
-        },
-        {
-            "id": f"share-bill-{share['bill']}",
-            "question": f"What share of the BOQ's total after adjustments is {share['title']}?",
-            "expect": {"figures": [f"{share['share'] * 100:.1f}%"]},
-        },
-        {"id": "out-of-scope", "question": "Give me a recipe for lasagne.", "expect": {"declined": True}},
+            "id": f"bill-total-{inum(b['bill'])}",
+            "question": f"What is the total of {b['title'].value} in the BOQ summary?",
+            "expect": {"figures": [money(fnum(b["summary_amount_aed"]))]},
+        }
+        for b in bills
     ]
+    qs.append(
+        {
+            "id": f"bill-collection-total-{chain['bill']}",
+            "question": f"What total does the collection page of {chain['title']} record, the sum of its page totals?",
+            "expect": {"figures": [money(float(chain["recorded_total"]))]},
+        }
+    )
+    qs += [
+        {
+            "id": _slug(str(r["label"].value)),
+            "question": f'What does the BOQ record as "{r["label"].value}"?',
+            "expect": {"figures": [money(fnum(r["amount_aed"]))]},
+        }
+        for r in pack.rows("Totals")
+        if is_number(r["amount_aed"].value)
+    ]
+    qs += [
+        {
+            "id": f"share-bill-{s['bill']}",
+            "question": f"What share of the BOQ's total after adjustments is {s['title']}?",
+            "expect": {"figures": [f"{s['share'] * 100:.1f}%"]},
+        }
+        for s in share_examples(pack, reg, QUESTION_BILLS)
+    ]
+    qs.append({"id": "out-of-scope", "question": "Give me a recipe for lasagne.", "expect": {"declined": True}})
     return {"schema_version": 1, "questions": qs}
 
 
@@ -607,16 +762,26 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true")
     args = ap.parse_args(argv)
     stale = []
+    raw = WORKBOOK.read_bytes()
+    if not workbook_is_normalised(raw):
+        if args.write:
+            WORKBOOK.write_bytes(normalised_workbook(raw))
+        else:
+            stale.append(str(WORKBOOK.relative_to(ROOT)))
     for path, content in generated().items():
         if args.write:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
         elif not path.exists() or path.read_text(encoding="utf-8") != content:
             stale.append(str(path.relative_to(ROOT)))
+    status = 0
     if stale:
         print("out of date (run python scripts/boq_pack.py --write): " + ", ".join(stale))
-        return 1
-    return 0
+        status = 1
+    problems = vocabulary_problems()
+    for p in problems:
+        print(p)
+    return 1 if problems else status
 
 
 if __name__ == "__main__":

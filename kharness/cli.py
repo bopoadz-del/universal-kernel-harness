@@ -15,7 +15,7 @@ from .audit import AuditLog
 from .config import ConfigError, orchestrator_ready, read_config, resolve_dirs, resolve_token_hash
 from .exitchecks import find_figures, same_quantity
 from .formulas import FormulaError
-from .harness import Harness, User, hash_token, load_config
+from .harness import Harness, User, hash_token, load_config, unknown_owners
 from .kernels import KernelError
 from .logs import configure_logging
 from .router import ModelRouter
@@ -118,6 +118,9 @@ def check_config(path: Path, require_provider: bool) -> int:
         data_dir, state_dir = resolve_dirs(cfg, path)
         for u in cfg.users:
             resolve_token_hash(u)
+        owners = unknown_owners(data_dir, {u.id for u in cfg.users})
+        if owners:
+            raise ConfigError(f"permissions.json names owners that are not users of this config: {owners}")
     except ConfigError as exc:
         print(f"FAIL: {exc}")
         return 2

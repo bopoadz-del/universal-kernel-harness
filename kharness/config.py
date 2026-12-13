@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -27,6 +30,17 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
+def is_loopback_host(host: str) -> bool:
+    """True for a host that never leaves this machine: localhost (and *.localhost) or a loopback IP literal."""
+    host = host.strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class ProviderSpec(_Strict):
     name: Name
     kind: Literal["openai_compat", "anthropic", "gemini"]
@@ -34,6 +48,18 @@ class ProviderSpec(_Strict):
     api_key_env: EnvVar | None = None
     timeout: Annotated[float, Field(gt=0, le=600)] = 120.0
     extra_headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _no_key_over_plain_http(self) -> ProviderSpec:
+        # a key (or any header that may carry one) sent over plain HTTP to another machine travels in clear text
+        url = urlsplit(self.base_url)
+        sends_secrets = self.api_key_env is not None or bool(self.extra_headers)
+        if url.scheme == "http" and sends_secrets and not is_loopback_host(url.hostname or ""):
+            raise ValueError(
+                f"provider {self.name}: base_url {self.base_url} is plain http to a remote host, so its key would be "
+                "sent in clear text; use https, or http only to a loopback host (localhost, 127.0.0.1, ::1)"
+            )
+        return self
 
 
 class ModelSpec(_Strict):
@@ -58,6 +84,38 @@ class ModelSpec(_Strict):
         return v
 
 
+def parse_expiry(value: str) -> datetime:
+    """An ISO 8601 date-time with a UTC offset (``2027-01-31T00:00:00+00:00``); a naive time is refused."""
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{value!r} is not an ISO 8601 date-time") from None
+    if when.tzinfo is None:
+        raise ValueError(f"{value!r} has no UTC offset; write it as e.g. 2027-01-31T00:00:00+00:00")
+    return when
+
+
+class TokenSpec(_Strict):
+    """One more token a user may sign in with (to rotate: add the new token here, then drop the old one)."""
+
+    sha256: str
+    expires: str | None = None
+
+    @field_validator("sha256")
+    @classmethod
+    def _hash(cls, v: str) -> str:
+        if not HEX64.match(v.strip().lower()):
+            raise ValueError("sha256 must be a sha256 hex hash (run `kharness token`)")
+        return v.strip().lower()
+
+    @field_validator("expires")
+    @classmethod
+    def _expires(cls, v: str | None) -> str | None:
+        if v is not None:
+            parse_expiry(v)
+        return v
+
+
 class UserSpec(_Strict):
     id: Name
     name: str | None = None
@@ -65,6 +123,8 @@ class UserSpec(_Strict):
     admin: bool = False
     token_sha256: str | None = None
     token_sha256_env: EnvVar | None = None
+    token_expires: str | None = None  # the main token stops working at this time (ISO 8601 with offset)
+    tokens: list[TokenSpec] = Field(default_factory=list)  # further tokens, each with its own expiry
 
     @model_validator(mode="after")
     def _one_token_source(self) -> UserSpec:
@@ -72,6 +132,11 @@ class UserSpec(_Strict):
             raise ValueError(f"user {self.id}: give exactly one of token_sha256 or token_sha256_env")
         if self.token_sha256 is not None and not HEX64.match(self.token_sha256.strip().lower()):
             raise ValueError(f"user {self.id}: token_sha256 must be a sha256 hex hash (run `kharness token`)")
+        if self.token_expires is not None:
+            try:
+                parse_expiry(self.token_expires)
+            except ValueError as exc:
+                raise ValueError(f"user {self.id}: token_expires: {exc}") from None
         return self
 
 
@@ -90,6 +155,9 @@ class LimitsSpec(_Strict):
     max_history_turns: Annotated[int, Field(ge=1, le=200)] = 5
     max_conversations_per_user: Annotated[int, Field(ge=1, le=10_000)] = 50
     conversation_ttl_seconds: Annotated[float, Field(gt=0, le=30 * 86_400)] = 86_400.0
+    max_cells: Annotated[int, Field(ge=1, le=100_000_000)] = 2_000_000
+    max_pdf_pages: Annotated[int, Field(ge=1, le=100_000)] = 2_000
+    max_unzipped_bytes: Annotated[int, Field(ge=1, le=16 * 1024**3)] = 512 * 1024 * 1024
 
 
 class HarnessConfig(_Strict):
@@ -103,6 +171,7 @@ class HarnessConfig(_Strict):
     roles: dict[str, list[Name]]
     users: list[UserSpec] = Field(min_length=1)
     allow_missing_permissions: bool = False
+    allow_state_reset: bool = False  # see Settings.allow_state_reset: off, a corrupt state file stops boot
     budgets: BudgetSpec = Field(default_factory=BudgetSpec)
     limits: LimitsSpec = Field(default_factory=LimitsSpec)
 

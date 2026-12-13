@@ -164,7 +164,7 @@ def test_spaced_l_without_a_currency_is_litres(money):
 
 
 def test_iso_list_ships_with_the_package():
-    assert {"USD", "EUR", "SAR", "INR", "AED"} <= CODES and "ABC" not in CODES and "XXX" not in CODES
+    assert {"USD", "EUR", "GBP", "INR", "JPY"} <= CODES and "ABC" not in CODES and "XXX" not in CODES
     assert all(len(c) == 3 and c.isupper() for c in CODES)
 
 
@@ -175,13 +175,13 @@ def test_identifier_is_not_a_currency_with_a_negative_figure():
     assert usd.base == -5 and usd.unit == "USD"
     (spaced,) = find_figures("ABC 5m")  # ABC is no currency: the glued m stays ambiguous
     assert spaced.unverifiable and spaced.scale is None
-    (real,) = find_figures("SAR 5m")
-    assert real.scale == 1e6 and real.unit == "SAR"
+    (real,) = find_figures("EUR 5m")
+    assert real.scale == 1e6 and real.unit == "EUR"
 
 
 @pytest.mark.parametrize(
     ("figure", "item", "code"),
-    [("2 Cr INR", "crore", "INR"), ("5 lacs INR", "lakh", "INR"), ("5m SAR", "big", "SAR")],
+    [("2 Cr INR", "crore", "INR"), ("5 lacs INR", "lakh", "INR"), ("5m EUR", "big", "EUR")],
 )
 def test_currency_code_after_a_scaled_figure_must_be_iso_4217(money, figure, item, code):
     """A code written after the figure makes it a currency only when it is an ISO 4217 code: the same scaled figure
@@ -213,10 +213,10 @@ def test_identifier_from_the_question_is_exempt(money):
     ("question", "answer"),
     [
         ("How are the 5 projects doing?", "All 5 sites are on schedule."),
-        ("We sold 1,200 units.", "Revenue came from 1,200 SAR of sales."),
-        ("Is 1,200 SAR the price?", "Yes, 1,200 is the price."),
+        ("We sold 1,200 units.", "Revenue came from 1,200 EUR of sales."),
+        ("Is 1,200 EUR the price?", "Yes, 1,200 is the price."),
         ("Is the budget 2.1 billion?", "The budget is 2,100,000,000."),
-        ("Is the budget SAR 2.1 billion?", "The budget is SAR 2,100,000,000."),
+        ("Is the budget EUR 2.1 billion?", "The budget is EUR 2,100,000,000."),
         ("Did margin reach 25%?", "It reached 25."),
         ("Five regions report.", "There are 5 regions."),
         ("Is it 5 Cr?", "It is 5 Cr."),
@@ -230,7 +230,7 @@ def test_question_figure_is_exempt(money, question, answer):
 @pytest.mark.parametrize(
     ("question", "answer"),
     [
-        ("Is 1,200 USD the price?", "It is 1,200 SAR."),  # both carry a currency: they must be the same
+        ("Is 1,200 USD the price?", "It is 1,200 EUR."),  # both carry a currency: they must be the same
         ("Is it 5 kg?", "It is 5 km."),  # both carry a unit
         ("How are the 5 projects doing?", "There are 5 million sites."),  # same digits, another magnitude
         ("Did margin reach 25%?", "It reached 0.25."),  # another number
@@ -247,10 +247,10 @@ def test_in_question_reads_value_and_units():
     (q,) = find_figures("5 projects")
     (a,) = find_figures("5 sites")
     assert q.noun and a.noun and in_question(a, [q])
-    (sar,) = find_figures("1,200 SAR")
+    (eur,) = find_figures("1,200 EUR")
     (units,) = find_figures("1,200 units")
     (usd,) = find_figures("USD 1,200")
-    assert sar.unit == "SAR" and units.unit is None and usd.unit == "USD"
-    assert in_question(sar, [units]) and in_question(units, [sar]) and not in_question(sar, [usd])
+    assert eur.unit == "EUR" and units.unit is None and usd.unit == "USD"
+    assert in_question(eur, [units]) and in_question(units, [eur]) and not in_question(eur, [usd])
     (mil,) = find_figures("5 mil")  # a scale-like abbreviation is never a plain noun
     assert not mil.noun and not in_question(mil, [find_figures("5")[0]])

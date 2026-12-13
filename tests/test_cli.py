@@ -10,7 +10,7 @@ import pytest
 from kharness import cli
 from kharness.harness import hash_token
 
-from .conftest import make_harness
+from .conftest import OWNER_USERS, make_harness
 from .test_end_to_end import SCOPE_OK, margin_script
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +27,7 @@ def test_check_config(monkeypatch, capsys):
     monkeypatch.setenv("KHARNESS_ADMIN_TOKEN_SHA256", hash_token("t"))
     with pytest.raises(SystemExit) as e:
         cli.main(["check-config", "--config", str(ROOT / "example" / "harness.json")])
-    assert e.value.code == 0 and "OK: Example Co" in capsys.readouterr().out
+    assert e.value.code == 0 and "OK: Enterprise" in capsys.readouterr().out
     for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(SystemExit) as e:
@@ -45,14 +45,14 @@ def test_check_config(monkeypatch, capsys):
 
 def test_verify_audit(tmp_path, deployment, monkeypatch, capsys):
     cfg = {
-        "enterprise_name": "Acme",
+        "enterprise_name": "Enterprise",
         "scope": "finance",
         "data_dir": str(deployment),
         "providers": [{"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
         "allowed_providers": ["local"],
         "models": [{"name": "l", "provider": "local", "model": "m"}],
         "roles": {"orchestrator": ["l"], "worker": ["l"]},
-        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
     }
     p = tmp_path / "h.json"
     p.write_text(json.dumps(cfg))
@@ -73,7 +73,7 @@ def test_smoke_through_main(deployment, monkeypatch, capsys):
     h, _, _ = make_harness(deployment, margin_script())
     monkeypatch.setattr(cli, "load_config", lambda path: h)
     with pytest.raises(SystemExit) as e:
-        cli.main(["smoke", "--user", "sara", "--question", "What was Riyadh's net margin in October?"])
+        cli.main(["smoke", "--user", "sara", "--question", "What was North's net margin in October?"])
     assert e.value.code == 0 and "PASS" in capsys.readouterr().out
     with pytest.raises(SystemExit) as e:
         cli.main(["smoke", "--user", "nobody", "--question", "q"])
@@ -87,7 +87,7 @@ def write_questions(tmp_path, questions):
 
 
 def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
-    script = [*margin_script(), SCOPE_OK, "Riyadh net margin was 31%.", '{"in_scope": false, "reason": "food"}']
+    script = [*margin_script(), SCOPE_OK, "North net margin was 31%.", '{"in_scope": false, "reason": "food"}']
     h, _main, _ = make_harness(deployment, script)
     monkeypatch.setattr(cli, "load_config", lambda path: h)
     qs = write_questions(
@@ -95,10 +95,10 @@ def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
         [
             {
                 "id": "good",
-                "question": "Riyadh net margin?",
-                "expect": {"figures": ["25%", "1.2 million"], "contains": ["Riyadh"]},
+                "question": "North net margin?",
+                "expect": {"figures": ["25%", "1.2 million"], "contains": ["North"]},
             },
-            {"id": "invented", "question": "Riyadh net margin again?", "expect": {"figures": ["25%"]}},
+            {"id": "invented", "question": "North net margin again?", "expect": {"figures": ["25%"]}},
             {"id": "recipe", "question": "Lasagne?", "expect": {"declined": True}},
         ],
     )
@@ -114,7 +114,7 @@ def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
 def test_eval_fails_below_pass_mark_and_restricts_to_one_model(tmp_path, deployment, monkeypatch, capsys):
     h, main, _ = make_harness(deployment, [SCOPE_OK, "I cannot find that."])
     monkeypatch.setattr(cli, "load_config", lambda path: h)
-    qs = write_questions(tmp_path, [{"question": "Riyadh revenue?", "expect": {"figures": ["1,200,000"]}}])
+    qs = write_questions(tmp_path, [{"question": "North revenue?", "expect": {"figures": ["1,200,000"]}}])
     with pytest.raises(SystemExit) as e:
         cli.main(["eval", "--questions", str(qs), "--model", "local-main"])
     out = capsys.readouterr().out
@@ -131,7 +131,11 @@ def test_question_set_format_is_validated(tmp_path):
     with pytest.raises(ValueError, match="expect"):
         cli.load_question_set(write_questions(tmp_path, [{"question": "q", "expect": {"answer": "x"}}]))
     shipped = cli.load_question_set(ROOT / "example" / "questions.json")
-    assert len(shipped) == 6 and shipped[-1]["expect"]["declined"] is True
+    assert len(shipped) >= 15 and shipped[-1]["expect"]["declined"] is True
+    ids = [q["id"] for q in shipped]
+    for kind in ("line-amount-", "bill-total-", "bill-collection-total-", "share-bill-"):  # each kernel and formula
+        assert [i for i in ids if i.startswith(kind)], kind
+    assert sum(i.startswith(("summary-", "general-summary-")) for i in ids) >= 3
     assert all(q["expect"].get("figures") for q in shipped[:-1])  # every in-scope question expects a figure
 
 
@@ -161,13 +165,13 @@ def test_console_entry_point_runs():
 
 
 GOOD_CFG = {
-    "enterprise_name": "Acme",
+    "enterprise_name": "Enterprise",
     "scope": "finance",
     "providers": [{"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
     "allowed_providers": ["local"],
     "models": [{"name": "l", "provider": "local", "model": "m"}],
     "roles": {"orchestrator": ["l"], "worker": ["l"]},
-    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
 }
 
 
@@ -182,7 +186,7 @@ def run_cli(*args):
     [
         "missing",  # no such file
         "{not json",
-        '{"enterprise_name": "Acme"}',  # breaks the schema
+        '{"enterprise_name": "Enterprise"}',  # breaks the schema
     ],
 )
 def test_bad_config_is_one_clean_line_not_a_traceback(tmp_path, cmd, config):

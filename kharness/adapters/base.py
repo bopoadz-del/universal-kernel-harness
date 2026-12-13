@@ -6,10 +6,11 @@ import os
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import httpx
 
-from ..types import Message, ModelResponse, ProviderError, ToolSpec
+from ..types import FINISH_COMPLETE, Message, ModelResponse, ProviderError, ToolSpec
 
 
 @dataclass
@@ -35,6 +36,9 @@ class ProviderConfig:
 
 
 class ModelAdapter(ABC):
+    # The provider's stop reasons that mean anything other than a complete reply, mapped onto types.FINISHES.
+    FINISH_REASONS: ClassVar[dict[str, str]] = {}
+
     def __init__(self, config: ProviderConfig, client: httpx.Client | None = None):
         self.config = config
         self.client = client or httpx.Client(timeout=config.timeout)
@@ -51,14 +55,24 @@ class ModelAdapter(ABC):
     @abstractmethod
     def _parse_response(self, model: str, data: dict) -> ModelResponse: ...
 
+    def finish_for(self, stop_reason: str) -> str:
+        return self.FINISH_REASONS.get(stop_reason, FINISH_COMPLETE)
+
     def complete(
-        self, model: str, messages: list[Message], tools: list[ToolSpec] | None = None, max_tokens: int = 4096
+        self,
+        model: str,
+        messages: list[Message],
+        tools: list[ToolSpec] | None = None,
+        max_tokens: int = 4096,
+        timeout: float | None = None,
     ) -> ModelResponse:
+        """One request. timeout, when given, caps this call below the provider's own timeout (a turn deadline)."""
         url, headers, body = self._build_request(model, messages, tools or [], max_tokens)
         headers = {**headers, **self.config.extra_headers}
+        limit = self.config.timeout if timeout is None else max(0.001, min(self.config.timeout, timeout))
         started = time.monotonic()
         try:
-            resp = self.client.post(url, headers=headers, json=body)
+            resp = self.client.post(url, headers=headers, json=body, timeout=limit)
         except httpx.TimeoutException as exc:
             raise ProviderError("timeout", str(exc)) from exc
         except httpx.HTTPError as exc:
@@ -80,6 +94,9 @@ class ModelAdapter(ABC):
                 "bad_response", f"malformed response ({type(exc).__name__}: {exc}): {str(data)[:200]}"
             ) from exc
         result.usage.seconds = time.monotonic() - started
+        if result.finish == FINISH_COMPLETE:  # a parser that saw a refusal directly has already said so
+            result.finish = self.finish_for(result.stop_reason)
+        result.provider_kind = self.config.kind
         return result
 
 
@@ -116,6 +133,17 @@ def build_adapter(config: ProviderConfig, client: httpx.Client | None = None) ->
     if config.kind not in kinds:
         raise ValueError(f"unknown provider kind {config.kind!r}; expected one of {sorted(kinds)}")
     return kinds[config.kind](config, client)
+
+
+def merge_turn(out: list[dict], role: str, key: str, blocks: list[dict]) -> None:
+    """Append a turn, merging it into the previous turn of the same role so roles still alternate."""
+    if out and out[-1]["role"] == role:
+        prev = out[-1][key]
+        if isinstance(prev, str):
+            prev = [{"type": "text", "text": prev}] if prev else []
+        out[-1][key] = [*prev, *blocks]
+    else:
+        out.append({"role": role, key: blocks})
 
 
 def as_arguments(raw: object) -> dict:

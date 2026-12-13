@@ -16,7 +16,7 @@ def ctx(deployment):
     c.ingest_all()
     sb = Sandbox(c, "sara", {"finance"})
     fid = c.file_id_for("finance/sales.csv")
-    row = sb.read_rows(fid, where={"region": "Riyadh"})["rows"][0]
+    row = sb.read_rows(fid, where={"region": "North"})["rows"][0]
     reg = FormulaRegistry()
     reg.load(FORMULAS)
     return c, sb, reg, row
@@ -58,7 +58,7 @@ def test_every_kind_of_untagged_figure_is_removed(ctx, figure):
 
 def test_scaled_and_currency_figures_verify_against_their_cell(ctx):
     _, _, _, row = ctx
-    ptr = row["revenue_sar"]["pointer"]
+    ptr = row["revenue"]["pointer"]
     for figure in ("1.2M", "1.2 million", "SAR1,200,000", "1,200k", "one million two hundred thousand", "1.2e6"):
         out = check(ctx, f"Revenue was {figure} [[src:{ptr}]].")
         assert out.removed == [] and "[1]" in out.text, (figure, out)
@@ -68,7 +68,7 @@ def test_scaled_and_currency_figures_verify_against_their_cell(ctx):
 
 def test_negative_figure_does_not_match_positive_source(ctx):
     _, _, _, row = ctx
-    out = check(ctx, f"Revenue fell by -1,200,000 [[src:{row['revenue_sar']['pointer']}]].")
+    out = check(ctx, f"Revenue fell by -1,200,000 [[src:{row['revenue']['pointer']}]].")
     assert out.removed and "does not match" in out.removed[0]["reason"]
 
 
@@ -88,17 +88,17 @@ def test_text_source_is_compared_figure_by_figure_not_by_substring(deployment):
 
 def test_figure_in_table_far_from_its_tag_is_removed(ctx):
     _, _, _, row = ctx
-    ptr = row["revenue_sar"]["pointer"]
-    table = f"| region | revenue | source |\n| Riyadh | 1,200,000 | see the sales file, column C [[src:{ptr}]] |"
+    ptr = row["revenue"]["pointer"]
+    table = f"| region | revenue | source |\n| North | 1,200,000 | see the sales file, column C [[src:{ptr}]] |"
     out = check(ctx, table)
     assert [r["figure"] for r in out.removed] == ["1,200,000"]
-    near = check(ctx, f"| Riyadh | 1,200,000 | [[src:{ptr}]] |")
+    near = check(ctx, f"| North | 1,200,000 | [[src:{ptr}]] |")
     assert near.removed == []
 
 
 def test_second_figure_cannot_share_a_tag(ctx):
     _, _, _, row = ctx
-    out = check(ctx, f"Revenue 999 and 1,200,000 [[src:{row['revenue_sar']['pointer']}]].")
+    out = check(ctx, f"Revenue 999 and 1,200,000 [[src:{row['revenue']['pointer']}]].")
     assert [r["figure"] for r in out.removed] == ["999"]
 
 
@@ -110,7 +110,7 @@ def test_figures_inside_an_unverified_tag_never_reach_the_answer(ctx):
 def test_exit_check_rechecks_readability(ctx, deployment):
     """A value the user saw earlier is not a source once the user can no longer read its file."""
     c, sb, reg, row = ctx
-    ptr = row["revenue_sar"]["pointer"]
+    ptr = row["revenue"]["pointer"]
     answer = f"Revenue was 1,200,000 [[src:{ptr}]]."
     assert check_answer(answer, "", sb.evidence, reg, set(), c, "sara", {"finance"}).removed == []
     out = check_answer(answer, "", sb.evidence, reg, set(), c, "sara", set())  # left the finance group
@@ -176,7 +176,7 @@ def test_formula_tag_and_percent(ctx):
     _c, _sb, reg, _ = ctx
     rec = reg.call(
         "enterprise.net_margin",
-        {"revenue": {"value": 1200000, "unit": "SAR"}, "cost": {"value": 900000, "unit": "SAR"}},
+        {"revenue": {"value": 1200000, "unit": "USD"}, "cost": {"value": 900000, "unit": "USD"}},
         "sara",
     )
     for figure in ("25%", "0.25", "twenty-five percent", "25 per cent"):

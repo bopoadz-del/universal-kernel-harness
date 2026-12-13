@@ -24,6 +24,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -222,16 +223,45 @@ class AuditLog:
         return {"anchor": self.read_anchor(), "tail_error": self.tail_error, "anchor_created": self.anchor_created}
 
     def tail(self, n: int = 50, user_id: str | None = None) -> list[dict]:
-        if not self.path.exists():
+        """The newest n entries (for one user, when given), oldest first.
+
+        Reads the file backwards in blocks and stops once n matching entries are found, so the cost follows n and
+        the size of those entries, not the size of the whole log.
+        """
+        if n <= 0 or not self.path.exists():
             return []
-        entries = []
-        for raw in self.path.read_bytes().split(b"\n"):
+        found: list[dict] = []
+        for raw in _lines_from_end(self.path):
             e = _parse(raw) if raw.strip() else None
-            if e is not None:
-                entries.append(e)
-        if user_id:
-            entries = [e for e in entries if isinstance(e.get("record"), dict) and e["record"].get("user") == user_id]
-        return entries[-n:]
+            if e is None:
+                continue
+            if user_id and not (isinstance(e.get("record"), dict) and e["record"].get("user") == user_id):
+                continue
+            found.append(e)
+            if len(found) == n:
+                break
+        return found[::-1]
+
+
+TAIL_BLOCK = 64 * 1024
+
+
+def _lines_from_end(path: Path) -> Iterator[bytes]:
+    """The file's lines, newest first, read in blocks from the end."""
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        rest = b""
+        while pos > 0:
+            step = min(TAIL_BLOCK, pos)
+            pos -= step
+            fh.seek(pos)
+            chunk = fh.read(step) + rest
+            lines = chunk.split(b"\n")
+            rest = lines[0]
+            yield from reversed(lines[1:])
+        if rest:
+            yield rest
 
 
 def _anchor_problem(anchor: dict[str, Any], hashes: list[str]) -> str | None:

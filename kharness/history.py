@@ -1,4 +1,9 @@
-"""In-memory conversation history, bounded: turns per conversation, conversations per user, and an idle TTL."""
+"""In-memory conversation history, bounded: turns per conversation, conversations per user, and an idle TTL.
+
+Each recorded turn keeps the data classes of everything the turn read. A later turn in the same conversation replays
+that turn's text to a model, so it inherits those classes: restricted text read in turn 1 is only ever sent, in turn 2,
+to a model allowed restricted data.
+"""
 
 from __future__ import annotations
 
@@ -6,8 +11,16 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from .types import Message
+
+
+@dataclass(frozen=True)
+class Turn:
+    question: str
+    answer: str
+    data_classes: frozenset[str]
 
 
 class ConversationStore:
@@ -31,7 +44,7 @@ class ConversationStore:
         self.max_conversations = max_conversations
         self.ttl_seconds = ttl_seconds
         self.clock = clock
-        self._users: dict[str, OrderedDict[str, tuple[float, list[Message]]]] = {}
+        self._users: dict[str, OrderedDict[str, tuple[float, list[Turn]]]] = {}
         self._lock = threading.Lock()
 
     def _expire(self, now: float) -> None:
@@ -42,26 +55,39 @@ class ConversationStore:
             if not convs:
                 del self._users[user]
 
-    def history(self, user_id: str, conversation_id: str) -> list[Message]:
-        """A copy of the conversation's messages, oldest first (empty for a new or expired conversation)."""
+    def context(self, user_id: str, conversation_id: str) -> tuple[list[Message], set[str]]:
+        """The conversation's messages, oldest first, and the union of the data classes of the turns they come from.
+
+        Both are empty for a new or expired conversation. Whoever replays the messages to a model must route under
+        those classes too.
+        """
         with self._lock:
             now = self.clock()
             self._expire(now)
             convs = self._users.get(user_id)
             if not convs or conversation_id not in convs:
-                return []
+                return [], set()
             convs.move_to_end(conversation_id)
-            return list(convs[conversation_id][1])
+            turns = convs[conversation_id][1]
+            messages = [m for t in turns for m in (Message("user", t.question), Message("assistant", t.answer))]
+            classes: set[str] = set().union(*(t.data_classes for t in turns))
+            return messages, classes
 
-    def record(self, user_id: str, conversation_id: str, question: str, answer: str) -> None:
+    def history(self, user_id: str, conversation_id: str) -> list[Message]:
+        """A copy of the conversation's messages, oldest first (empty for a new or expired conversation)."""
+        return self.context(user_id, conversation_id)[0]
+
+    def record(
+        self, user_id: str, conversation_id: str, question: str, answer: str, data_classes: set[str] | frozenset[str]
+    ) -> None:
+        """Keep one turn with the data classes of everything it read (and inherited); the oldest turns drop first."""
         with self._lock:
             now = self.clock()
             self._expire(now)
             convs = self._users.setdefault(user_id, OrderedDict())
-            _, messages = convs.pop(conversation_id, (now, []))
-            messages = [*messages, Message("user", question), Message("assistant", answer)]
-            messages = messages[-2 * self.max_turns :]
-            convs[conversation_id] = (now, messages)
+            _, turns = convs.pop(conversation_id, (now, []))
+            turns = [*turns, Turn(question, answer, frozenset(data_classes))][-self.max_turns :]
+            convs[conversation_id] = (now, turns)
             while len(convs) > self.max_conversations:
                 convs.popitem(last=False)
 

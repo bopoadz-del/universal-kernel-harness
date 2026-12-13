@@ -5,6 +5,7 @@ Which model serves which role, under the enterprise's allowlist and data residen
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -27,6 +28,20 @@ def redact(text: str, secrets: list[str]) -> str:
         if value and len(value) >= 4:
             text = text.replace(value, "[redacted]")
     return _BEARER.sub(lambda m: m.group(1) + "[redacted]", text)
+
+
+MAX_BACKOFF_SECONDS = 30.0  # the longest any back-off sleeps, whatever Retry-After a provider sends
+OUTPUT_RESERVE = 1024  # context tokens kept free for the reply when deciding whether a request fits a model
+CHARS_PER_TOKEN = 3  # a deliberately high estimate of tokens per character of request text
+
+
+def estimate_tokens(messages: list[Message], tools: list[ToolSpec]) -> int:
+    """A cautious token estimate for a request: its message text, tool calls and tool schemas, in characters / 3."""
+    chars = sum(
+        len(m.content) + sum(len(c.name) + len(json.dumps(c.arguments)) for c in m.tool_calls) for m in messages
+    )
+    chars += sum(len(t.name) + len(t.description) + len(json.dumps(t.parameters)) for t in tools)
+    return chars // CHARS_PER_TOKEN + 1
 
 
 @dataclass
@@ -53,6 +68,7 @@ class ModelRouter:
         allowed_providers: set[str],
         max_retries: int = 2,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.adapters = adapters
         self.profiles = {p.name: p for p in profiles}
@@ -60,6 +76,7 @@ class ModelRouter:
         self.allowed_providers = allowed_providers
         self.max_retries = max_retries
         self._sleep = sleep
+        self.clock = clock
         for role, names in roles.items():
             for n in names:
                 if n not in self.profiles:
@@ -67,22 +84,38 @@ class ModelRouter:
                 if self.profiles[n].provider not in adapters:
                     raise ValueError(f"model {n!r} uses provider {self.profiles[n].provider!r} which has no adapter")
 
-    def candidates(self, role: str, data_classes: set[str]) -> list[ModelProfile]:
+    def candidates(
+        self, role: str, data_classes: set[str], needs_tools: bool = True, request_tokens: int = 0
+    ) -> list[ModelProfile]:
+        """The approved profiles for a role, in order, that may take this request.
+
+        A profile is skipped when its provider is not allowed or not configured, it may not receive one of the data
+        classes, the request needs tools it does not support, or the request will not fit its context window.
+        """
         if role not in self.roles:
             raise PolicyError(f"no models configured for role {role!r}")
-        out = []
+        out: list[ModelProfile] = []
+        too_small: list[str] = []
         for name in self.roles[role]:
             p = self.profiles[name]
             if p.provider not in self.allowed_providers:
                 continue
             if not data_classes <= p.data_classes:
                 continue
-            if not p.supports_tools:
+            if needs_tools and not p.supports_tools:
                 continue
             if not self.adapters[p.provider].available():
                 continue
+            if request_tokens + min(p.max_output_tokens, OUTPUT_RESERVE) > p.context_tokens:
+                too_small.append(f"{p.name} ({p.context_tokens} tokens)")
+                continue
             out.append(p)
         if not out:
+            if too_small:
+                raise PolicyError(
+                    f"the request (about {request_tokens} tokens) does not fit the context window of any approved "
+                    f"model for role {role!r}: " + ", ".join(too_small)
+                )
             raise PolicyError(
                 f"no approved, configured model for role {role!r} may receive data classes {sorted(data_classes)}"
             )
@@ -95,26 +128,49 @@ class ModelRouter:
         tools: list[ToolSpec],
         data_classes: set[str],
         max_tokens: int | None = None,
+        deadline: float | None = None,
     ) -> tuple[ModelResponse, ModelProfile]:
+        """Call the first approved model that answers, retrying and falling back on provider failures.
+
+        deadline is a time on the router's clock. No call starts after it, each call's timeout is cut to the time
+        left, and no back-off sleeps past it: a turn's time budget holds inside a single model call.
+        """
         failures: list[dict[str, Any]] = []
-        candidates = self.candidates(role, data_classes)
+        candidates = self.candidates(
+            role, data_classes, needs_tools=bool(tools), request_tokens=estimate_tokens(messages, tools)
+        )
         for n, profile in enumerate(candidates):
             adapter = self.adapters[profile.provider]
             for attempt in range(self.max_retries + 1):
-                try:
-                    resp = adapter.complete(
-                        profile.model,
-                        messages,
-                        tools,
-                        max_tokens=min(max_tokens or profile.max_output_tokens, profile.max_output_tokens),
+                remaining = None if deadline is None else deadline - self.clock()
+                if remaining is not None and remaining <= 0:
+                    failures.append(
+                        {
+                            "provider": profile.provider,
+                            "model": profile.name,
+                            "kind": "deadline",
+                            "status": None,
+                            "reason": "the turn's time budget ran out",
+                        }
                     )
+                    raise ProviderError(
+                        "deadline", "the turn's time budget ran out before a model answered", failures=failures
+                    )
+                try:
+                    limit = min(max_tokens or profile.max_output_tokens, profile.max_output_tokens)
+                    if remaining is None:
+                        resp = adapter.complete(profile.model, messages, tools, max_tokens=limit)
+                    else:
+                        resp = adapter.complete(profile.model, messages, tools, max_tokens=limit, timeout=remaining)
                     resp.usage.cost = (
                         resp.usage.input_tokens * profile.input_cost_per_mtok
                         + resp.usage.output_tokens * profile.output_cost_per_mtok
                     ) / 1_000_000
                     return resp, profile
                 except ProviderError as exc:
-                    retry = exc.retryable and attempt < self.max_retries
+                    wait = min(exc.retry_after if exc.retry_after is not None else 2**attempt, MAX_BACKOFF_SECONDS)
+                    left = None if deadline is None else deadline - self.clock()
+                    retry = exc.retryable and attempt < self.max_retries and (left is None or wait < left)
                     record = {
                         "provider": profile.provider,
                         "model": profile.name,
@@ -131,11 +187,17 @@ class ModelRouter:
                         then = "give up"
                     log.warning(
                         "provider call failed",
-                        extra={**record, "role": role, "attempt": attempt + 1, "next": then},
+                        extra={
+                            **record,
+                            "role": role,
+                            "attempt": attempt + 1,
+                            "next": then,
+                            "backoff": wait if retry else 0,
+                        },
                     )
                     if not retry:
                         break
-                    self._sleep(exc.retry_after if exc.retry_after is not None else min(2**attempt, 30))
+                    self._sleep(wait)
         summary = "; ".join(
             f"{f['model']} ({f['provider']}): {f['kind']}" + (f" {f['status']}" if f["status"] else "")
             for f in failures

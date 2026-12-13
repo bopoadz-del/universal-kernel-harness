@@ -13,6 +13,9 @@ on:
       image_id:
         description: "Image ID of the verified, reproducible image"
         value: ${{ jobs.image.outputs.image_id }}
+      image_scan:
+        description: "\"passed\" once the vulnerability scan found no fixable HIGH or CRITICAL vulnerability in the image"
+        value: ${{ jobs.image.outputs.image_scan }}
 
 permissions: {}
 
@@ -65,7 +68,8 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e .
       - run: python -m pip check
       - run: python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock
-      - run: python -m pytest -q
+      - name: tests, warnings as errors, with the coverage gate
+        run: python -m pytest -q --cov=kharness --cov-report=term --cov-fail-under=92
 
   image:
     runs-on: ubuntu-24.04
@@ -74,6 +78,7 @@ jobs:
       contents: read
     outputs:
       image_id: ${{ steps.build.outputs.image_id }}
+      image_scan: ${{ steps.scan.outputs.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,7 +91,7 @@ jobs:
           export SOURCE_DATE_EPOCH
           for n in 1 2; do
             docker buildx build --no-cache --provenance=false --sbom=false \
-              --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+              --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" --build-arg EXAMPLE_DATA=include \
               --output "type=docker,name=kharness:repro$n,rewrite-timestamp=true" .
           done
           a="$(docker image inspect --format '{{.Id}}' kharness:repro1)"
@@ -100,10 +105,29 @@ jobs:
           echo "::notice title=kharness-verified-image::$a"
       - name: image config (non-root user, liveness healthcheck) and Dockerfile checks
         run: python3 scripts/check_image.py --image kharness:repro1
+      # the scanner is a pinned release binary checked against its published sha256 (no third-party action)
+      - name: install the image scanner (Trivy, pinned release, checksum verified)
+        env:
+          TRIVY_VERSION: "0.69.3"
+          TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
+        run: |
+          archive="$RUNNER_TEMP/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $archive" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/trivy"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/trivy" trivy
+          "$RUNNER_TEMP/trivy/trivy" --version
+      - name: vulnerability scan (fails on any HIGH or CRITICAL vulnerability that has a fix)
+        id: scan
+        run: |
+          "$RUNNER_TEMP/trivy/trivy" image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress kharness:repro1
+          echo "result=passed" >> "$GITHUB_OUTPUT"
       - name: container liveness, readiness and UI
         run: |
           H="$(python3 -c "import hashlib;print(hashlib.sha256(b'ci-token').hexdigest())")"
-          docker run -d --name kh -p 8080:8080 -e KHARNESS_ADMIN_TOKEN_SHA256="$H" kharness:repro1
+          docker run -d --name kh --read-only --cap-drop ALL --tmpfs /tmp:mode=1777 --tmpfs /var/lib/kharness:uid=10001,gid=10001,mode=0700 -p 8080:8080 -e KHARNESS_ADMIN_TOKEN_SHA256="$H" kharness:repro1
           for _ in $(seq 1 30); do curl -fs localhost:8080/api/health >/dev/null && break; sleep 1; done
           curl -fsS localhost:8080/api/health
           # no provider key in this job: readiness must say 503, not 200

@@ -6,12 +6,25 @@ OpenAI, vLLM, Ollama, llama.cpp, Together, Mistral and any compatible endpoint t
 from __future__ import annotations
 
 import json
+from typing import ClassVar
 
-from ..types import Message, ModelResponse, ProviderError, ToolCall, ToolSpec, Usage
+from ..types import (
+    FINISH_COMPLETE,
+    FINISH_REFUSED,
+    FINISH_TRUNCATED,
+    Message,
+    ModelResponse,
+    ProviderError,
+    ToolCall,
+    ToolSpec,
+    Usage,
+)
 from .base import ModelAdapter, as_arguments, token_count
 
 
 class OpenAICompatAdapter(ModelAdapter):
+    FINISH_REASONS: ClassVar[dict[str, str]] = {"length": FINISH_TRUNCATED, "content_filter": FINISH_REFUSED}
+
     def _build_request(
         self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int
     ) -> tuple[str, dict, dict]:
@@ -80,4 +93,5 @@ class OpenAICompatAdapter(ModelAdapter):
             model=model,
             provider=self.config.name,
             stop_reason=choice.get("finish_reason") or "",
+            finish=FINISH_REFUSED if msg.get("refusal") else FINISH_COMPLETE,
         )

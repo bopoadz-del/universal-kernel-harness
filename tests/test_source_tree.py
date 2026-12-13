@@ -26,7 +26,7 @@ def test_serving_the_shipped_config_leaves_the_tree_untouched(tmp_path, monkeypa
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("KHARNESS_ADMIN_TOKEN_SHA256", hash_token("t"))
     h = load_config(ROOT / "deploy" / "harness.json")
-    assert h.state_dir == tmp_path / "xdg" / "kharness" / "example-co"
+    assert h.state_dir == tmp_path / "xdg" / "kharness" / "enterprise"
     c = TestClient(create_app(h))
     up = c.post(
         "/api/files",

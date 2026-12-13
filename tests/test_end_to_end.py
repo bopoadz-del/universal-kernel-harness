@@ -25,8 +25,8 @@ def margin_script():
                 {
                     "name": "enterprise.net_margin",
                     "inputs": {
-                        "revenue": {"value": row["revenue_sar"]["value"], "unit": "SAR"},
-                        "cost": {"value": row["cost_sar"]["value"], "unit": "SAR"},
+                        "revenue": {"value": row["revenue"]["value"], "unit": "USD"},
+                        "cost": {"value": row["cost"]["value"], "unit": "USD"},
                     },
                 },
             )
@@ -36,13 +36,13 @@ def margin_script():
         row = tool_results(msgs, "read_rows")[-1]["rows"][0]
         calc = tool_results(msgs, "call_formula")[-1]
         return (
-            f"Riyadh revenue in October was 1,200,000 SAR [[src:{row['revenue_sar']['pointer']}]] against cost of "
-            f"900,000 SAR [[src:{row['cost_sar']['pointer']}]], so net margin was 25% [[calc:{calc['call_id']}]]."
+            f"North revenue in October was 1,200,000 USD [[src:{row['revenue']['pointer']}]] against cost of "
+            f"900,000 USD [[src:{row['cost']['pointer']}]], so net margin was 25% [[calc:{calc['call_id']}]]."
         )
 
     return [
         SCOPE_OK,
-        [("load_kernel", {"name": "regional_margin"}), ("read_rows", {"file_id": FID, "where": {"region": "Riyadh"}})],
+        [("load_kernel", {"name": "regional_margin"}), ("read_rows", {"file_id": FID, "where": {"region": "North"}})],
         call_formula,
         answer,
     ]
@@ -51,7 +51,7 @@ def margin_script():
 def test_full_turn_with_kernel_formula_sources_and_audit(deployment):
     h, main, _ = make_harness(deployment, margin_script())
     sara = h.settings.users["sara"]
-    r = h.ask(sara, "What was Riyadh's net margin in October?", "c1")
+    r = h.ask(sara, "What was North's net margin in October?", "c1")
     assert r.removed == [] and not r.declined
     assert "25% [3]" in r.answer and len(r.sources) == 3
     assert r.sources[2]["formula"] == "enterprise.net_margin"
@@ -102,8 +102,8 @@ def test_workers_return_verified_values_only(deployment):
                 "values": [
                     {
                         "label": "revenue",
-                        "value": row["revenue_sar"]["value"],
-                        "pointer": row["revenue_sar"]["pointer"],
+                        "value": row["revenue"]["value"],
+                        "pointer": row["revenue"]["pointer"],
                     },
                     {"label": "fake", "value": 7, "pointer": "f_x@1:Sheet1!A1"},
                 ],
@@ -111,10 +111,10 @@ def test_workers_return_verified_values_only(deployment):
             }
         )
 
-    orch = [SCOPE_OK, [("spawn_workers", {"tasks": [{"task": "revenue for Jeddah", "file_ids": [FID]}]})], "Done."]
-    workers = [[("read_rows", {"file_id": FID, "where": {"region": "Jeddah"}})], worker_answer]
+    orch = [SCOPE_OK, [("spawn_workers", {"tasks": [{"task": "revenue for South", "file_ids": [FID]}]})], "Done."]
+    workers = [[("read_rows", {"file_id": FID, "where": {"region": "South"}})], worker_answer]
     h, _, w = make_harness(deployment, orch, workers)
-    r = h.ask(h.settings.users["sara"], "Jeddah revenue?", "c1")
+    r = h.ask(h.settings.users["sara"], "South revenue?", "c1")
     result = json.loads(r.trace[-1]["result"])["results"][0]
     assert [v["label"] for v in result["values"]] == ["revenue"] and result["rejected"][0]["label"] == "fake"
     assert w.seen[0]["model"] == "small-model" and "spawn_workers" not in w.seen[0]["tools"]
@@ -127,10 +127,10 @@ def test_user_kernel_and_formula_proposals_need_approval(deployment):
             (
                 "propose_kernel",
                 {
-                    "name": "riyadh_margin",
-                    "purpose": "Riyadh monthly margin",
+                    "name": "north_margin",
+                    "purpose": "North monthly margin",
                     "when_to_use": "monthly review",
-                    "steps": ["read Riyadh row", "call enterprise.net_margin"],
+                    "steps": ["read North row", "call enterprise.net_margin"],
                     "examples": [
                         {
                             "formula": "enterprise.net_margin",
@@ -146,7 +146,7 @@ def test_user_kernel_and_formula_proposals_need_approval(deployment):
                     "name": "cost_ratio",
                     "quantity": "cost_ratio",
                     "unit": "ratio",
-                    "inputs": [{"name": "spend", "unit": "SAR"}, {"name": "budget", "unit": "SAR"}],
+                    "inputs": [{"name": "spend", "unit": "USD"}, {"name": "budget", "unit": "USD"}],
                     "expression": "spend / budget",
                     "tests": [{"inputs": {"spend": 50, "budget": 100}, "expected": 0.5}],
                 },
@@ -157,10 +157,10 @@ def test_user_kernel_and_formula_proposals_need_approval(deployment):
     h, _, _ = make_harness(deployment, script)
     sara = h.settings.users["sara"]
     h.ask(sara, "Save this as a kernel and a formula", "c1")
-    assert "riyadh_margin" not in [k["name"] for k in h.kernels.index("sara")]
-    h.kernels.approve("user", "riyadh_margin", "sara", "sara")
-    assert "riyadh_margin" in [k["name"] for k in h.kernels.index("sara")]
-    assert "riyadh_margin" not in [k["name"] for k in h.kernels.index("omar")]
+    assert "north_margin" not in [k["name"] for k in h.kernels.index("sara")]
+    h.kernels.approve("user", "north_margin", "sara", "sara")
+    assert "north_margin" in [k["name"] for k in h.kernels.index("sara")]
+    assert "north_margin" not in [k["name"] for k in h.kernels.index("omar")]
     draft = next(iter(h.drafts))
     assert h.approve_formula_draft(sara, draft).qualified == "user.sara.cost_ratio"
 

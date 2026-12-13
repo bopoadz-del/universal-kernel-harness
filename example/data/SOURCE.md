@@ -11,8 +11,15 @@ company, consultant, client, contractor, supplier or manufacturer, a city or cou
 number, a letter, addendum or tender-query reference, initials or a date. Bill titles keep their function only (a
 title of the form "<project> BOQ, <design stage>, BILL NR 1 - A GENERAL REQUIREMENTS" became "Bill 1 - A General
 Requirements"), and descriptions keep the work, sizes, finishes and design type codes while those names and
-references were taken out. `tests/test_example_anonymised.py` fails if any of the source's identifying words appears
-in a tracked file; it holds only salted hashes of them.
+references were taken out; a product or maker named in a description became the generic material or item (for
+example a branded insulation became "mineral wool insulation"). The workbook's document properties are fixed (created
+and modified both 2000-01-01T00:00:00Z, application "BOQ pack"), so it carries no date or tool name.
+
+The check needs no list of the removed words: every word of the pack (file paths, JSON and Markdown text, the
+workbook's sheet titles, cell text and document properties, and `../questions.json`) must be in the committed
+vocabulary `../vocabulary.txt` of generic bill-of-quantities words, units and design type-code letters, and every
+vocabulary entry must still be used. A name, place or reference added to the pack is a word the vocabulary does not
+hold, so `python scripts/boq_pack.py --check` (and `tests/test_example_anonymised.py`) fails on it.
 
 What was kept is the bill's function: item letters, descriptions, units, quantities, rates, amounts, the currency
 (AED), the bill and page structure, the adjustments and the totals. Every figure is the document's own, unchanged:

@@ -32,6 +32,10 @@ class StateError(Exception):
     """A state file that cannot be understood."""
 
 
+class CorruptStateError(StateError):
+    """A saved state file is unreadable and the operator has not allowed starting over from the seed."""
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """Write a file so that a crash leaves either the old or the new content, never a torn mix."""
     path = Path(path)
@@ -100,7 +104,7 @@ def quarantine(path: Path, reason: str) -> Path:
     dest = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}")
     os.replace(path, dest)
     log.error(
-        "state file unreadable; moved aside and falling back to the seed",
+        "state file unreadable; moved aside and falling back to the seed (allow_state_reset is set)",
         extra={"file": str(path), "moved_to": str(dest), "reason": reason},
     )
     return dest
@@ -110,8 +114,18 @@ def backup_path(path: Path, version: int) -> Path:
     return Path(path).with_name(f"{Path(path).name}.v{version}.bak")
 
 
-def read_state(path: Path, kind: str, parse: Callable[[Any], Any]) -> Any | None:
-    """Return ``parse(items)``, or None when the file is missing or corrupt (a corrupt file is quarantined).
+def read_state(
+    path: Path,
+    kind: str,
+    parse: Callable[[Any], Any],
+    on_reset: Callable[[Path, Path, str], None] | None = None,
+) -> Any | None:
+    """Return ``parse(items)``, or None when the file is missing.
+
+    A corrupt file stops the caller: CorruptStateError, with the file left where it is, because falling back to the
+    seed would silently drop every saved formula, kernel or permission change. Only when the operator allows a reset
+    (``on_reset`` is given) is the file moved aside and None returned; ``on_reset(path, moved_to, reason)`` then
+    records the reset (the harness writes an audit entry).
 
     A file of an older schema version is copied to ``<name>.v<N>.bak`` before it is migrated.
     """
@@ -136,7 +150,14 @@ def read_state(path: Path, kind: str, parse: Callable[[Any], Any]) -> Any | None
             )
         return items
     except (ValueError, TypeError, KeyError, AttributeError, StateError) as exc:
-        quarantine(path, f"{type(exc).__name__}: {exc}")
+        reason = f"{type(exc).__name__}: {exc}"
+        if on_reset is None:
+            raise CorruptStateError(
+                f"state file {path} is unreadable ({reason}). Restore it from a backup, or set "
+                '"allow_state_reset": true in the config to move it aside and start again from the seed'
+            ) from exc
+        moved = quarantine(path, reason)
+        on_reset(path, moved, reason)
         return None
 
 

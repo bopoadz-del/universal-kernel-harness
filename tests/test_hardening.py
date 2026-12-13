@@ -23,7 +23,7 @@ from kharness.router import ModelProfile, ModelRouter
 from kharness.sandbox import MAX_PATTERN_CHARS, Sandbox, SandboxError
 from kharness.types import ProviderError
 
-from .conftest import FORMULAS, make_harness
+from .conftest import FORMULAS, OWNER_USERS, make_harness
 from .test_end_to_end import FID, SCOPE_OK
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,8 +63,8 @@ def test_pattern_length_is_capped(sandbox):
 
 
 def test_ordinary_grep_still_finds_values(sandbox):
-    hits = sandbox.grep("riyadh")
-    assert hits and hits[0]["value"] == "Riyadh" and hits[0]["pointer"]
+    hits = sandbox.grep("north")
+    assert hits and hits[0]["value"] == "North" and hits[0]["pointer"]
 
 
 def test_catastrophic_grep_from_the_model_is_a_tool_error(deployment, monkeypatch):
@@ -154,14 +154,14 @@ def test_deep_expression_approval_is_a_4xx_not_a_500(deployment):
 # ---------------------------------------------------------------- seeds
 def write_cfg(tmp_path, deployment, **extra):
     cfg = {
-        "enterprise_name": "Acme",
+        "enterprise_name": "Enterprise",
         "scope": "finance",
         "data_dir": str(deployment),
         "providers": [{"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
         "allowed_providers": ["local"],
         "models": [{"name": "l", "provider": "local", "model": "m"}],
         "roles": {"orchestrator": ["l"], "worker": ["l"]},
-        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+        "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
         **extra,
     }
     path = tmp_path / "h.json"
@@ -221,14 +221,14 @@ def test_booleans_and_strings_are_not_integers(section, key, value):
 
 
 TEST_CFG = {
-    "enterprise_name": "Acme",
+    "enterprise_name": "Enterprise",
     "scope": "finance",
     "data_dir": "data",
     "providers": [{"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
     "allowed_providers": ["local"],
     "models": [{"name": "l", "provider": "local", "model": "m"}],
     "roles": {"orchestrator": ["l"], "worker": ["l"]},
-    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}],
+    "users": [{"id": "ops", "admin": True, "token_sha256": hash_token("t")}, *OWNER_USERS],
 }
 
 
@@ -329,25 +329,25 @@ def test_502_body_says_which_providers_failed_and_why(deployment):
 def test_turns_per_conversation_are_capped():
     s = ConversationStore(max_turns=2, max_conversations=5, ttl_seconds=100)
     for i in range(5):
-        s.record("u", "c", f"q{i}", f"a{i}")
+        s.record("u", "c", f"q{i}", f"a{i}", set())
     assert [m.content for m in s.history("u", "c")] == ["q3", "a3", "q4", "a4"]
 
 
 def test_conversations_per_user_are_lru_evicted():
     s = ConversationStore(max_turns=5, max_conversations=2, ttl_seconds=100)
-    s.record("u", "c1", "q", "a")
-    s.record("u", "c2", "q", "a")
+    s.record("u", "c1", "q", "a", set())
+    s.record("u", "c2", "q", "a", set())
     s.history("u", "c1")  # touching c1 makes c2 the least recently used
-    s.record("u", "c3", "q", "a")
+    s.record("u", "c3", "q", "a", set())
     assert s.conversations("u") == ["c1", "c3"]
-    s.record("v", "c1", "q", "a")  # other users have their own allowance
+    s.record("v", "c1", "q", "a", set())  # other users have their own allowance
     assert len(s) == 3
 
 
 def test_idle_conversations_expire():
     now = [0.0]
     s = ConversationStore(max_turns=5, max_conversations=5, ttl_seconds=10, clock=lambda: now[0])
-    s.record("u", "c", "q", "a")
+    s.record("u", "c", "q", "a", set())
     now[0] = 5
     assert s.history("u", "c")
     now[0] = 16

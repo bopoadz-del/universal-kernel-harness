@@ -11,3 +11,5 @@ state/
 *.corrupt-*
 *.torn-*
 Dockerfile.local
+.coverage
+.coverage.*

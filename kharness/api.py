@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import os
 import re
@@ -26,6 +28,40 @@ from .types import PolicyError, ProviderError
 UI = Path(__file__).parent / "ui" / "index.html"
 log = logging.getLogger("kharness.api")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_INLINE = re.compile(r"<(script|style)>(.*?)</\1>", re.S)
+HSTS = "max-age=31536000; includeSubDomains"
+
+
+def content_security_policy(html: str) -> str:
+    """A strict CSP for the page: only its own inline <script> and <style> blocks run, by their sha256 hashes.
+
+    Inline event handlers and style attributes are never allowed, nor any other origin; the page may only call
+    this server's API, and may not be framed.
+    """
+    hashes: dict[str, list[str]] = {"script": [], "style": []}
+    for tag, body in _INLINE.findall(html):
+        digest = base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
+        hashes[tag].append(f"'sha256-{digest}'")
+    script = " ".join(hashes["script"]) or "'none'"
+    style = " ".join(hashes["style"]) or "'none'"
+    return (
+        f"default-src 'none'; script-src {script}; style-src {style}; connect-src 'self'; img-src 'self' data:; "
+        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    )
+
+
+def security_headers(request: Request, csp: str) -> dict[str, str]:
+    """The headers every response carries; HSTS only when the request reached us over HTTPS (or via a TLS proxy)."""
+    headers = {
+        "Content-Security-Policy": csp,
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+    }
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if request.url.scheme == "https" or forwarded == "https":
+        headers["Strict-Transport-Security"] = HSTS
+    return headers
 
 
 class AskBody(BaseModel):
@@ -63,6 +99,7 @@ class RateLimiter:
 def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     app = FastAPI(title="Universal Kernel Harness")
     limiter = limiter or RateLimiter(harness.limits.rate_limit_per_minute)
+    csp = content_security_policy(UI.read_text(encoding="utf-8"))
 
     @app.middleware("http")
     async def access_log(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -94,6 +131,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             level = logging.WARNING  # 502/503: a provider or readiness problem, not a crash
         log.log(level, "request", extra=fields)
         response.headers["X-Request-ID"] = rid
+        response.headers.update(security_headers(request, csp))
         return response
 
     def user(request: Request, authorization: str = Header(default="")) -> User:
@@ -123,24 +161,38 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     def index() -> FileResponse:
         return FileResponse(UI)
 
+    def signed_in(authorization: str = Header(default="")) -> User | None:
+        """The caller when a valid token came with the request, else None (no error: the route is public)."""
+        token = authorization.removeprefix("Bearer ").strip()
+        return harness.authenticate(token) if token else None
+
     @app.get("/api/health")
-    def health() -> dict:
-        """Liveness: the process is up and serving. Whether it can answer is /api/ready."""
-        v = harness.versions()
+    def health(u: User | None = Depends(signed_in)) -> dict:
+        """Liveness: the process is up and serving. Whether it can answer is /api/ready.
+
+        Without a valid token it says only that; the models, providers and file count need a signed-in caller.
+        """
         ready, _ = harness.ready()
-        return {
-            "ok": True,
-            "ready": ready,
-            "files": len(harness.catalogue.entries),
-            "models": v["roles"],
-            "providers_ready": v["providers_ready"],
-        }
+        body: dict[str, Any] = {"ok": True, "ready": ready}
+        if u is not None:
+            v = harness.versions()
+            body |= {
+                "files": len(harness.catalogue.entries),
+                "models": v["roles"],
+                "providers_ready": v["providers_ready"],
+            }
+        return body
 
     @app.get("/api/ready")
-    def ready() -> JSONResponse:
-        """Readiness: 200 only when at least one approved orchestrator model can be called now."""
+    def ready(u: User | None = Depends(signed_in)) -> JSONResponse:
+        """Readiness: 200 only when at least one approved orchestrator model can be called now.
+
+        The reason and the provider list go only to a signed-in caller; a load balancer needs just the status.
+        """
         ok, detail = harness.ready()
-        body = {"ready": ok, "detail": detail, "providers_ready": harness.versions()["providers_ready"]}
+        body: dict[str, Any] = {"ready": ok}
+        if u is not None:
+            body |= {"detail": detail, "providers_ready": harness.versions()["providers_ready"]}
         return JSONResponse(body, status_code=200 if ok else 503)
 
     @app.get("/api/me")
@@ -156,7 +208,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.get("/api/files")
     def files(u: User = Depends(user)) -> list[dict]:
         ids = harness.catalogue.permitted(u.id, u.groups, u.admin)
-        out = [asdict(harness.catalogue.entries[i]) for i in ids]
+        out = [asdict(harness.catalogue.entry(i)) for i in ids]
         for e in out:
             e.pop("readers", None)
             e["version"] = e["version"][:12]
@@ -313,7 +365,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
                 "recovery": harness.audit.recovery,
                 **harness.audit.status(),
             },
-            "parse_failures": harness.catalogue.failures,
+            "parse_failures": harness.catalogue.failure_list(),
             "files_without_permission_rule": sorted(harness.catalogue.unmatched),
             "pending_formula_reviews": pending,
             "flagged_kernels": flagged,
