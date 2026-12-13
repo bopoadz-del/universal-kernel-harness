@@ -425,9 +425,10 @@ def read_catalogue_drawing(harness: Harness, user: User, path: str, page: int, z
         raise VisionNotConfigured("no vision model is configured (add a vision section to the config)")
     record: dict[str, Any] = {"user": user.id, "file": path, "page": page, "zone": list(zone), "name": name}
     try:
-        permitted = harness.catalogue.permitted(user.id, user.groups, user.admin)
-        entries = harness.catalogue.entries
-        entry = next((entries[i] for i in permitted if entries[i].path == path), None)
+        catalogue = harness.catalogue
+        with catalogue.lock:  # ingest may change the entries from another thread; read them under its lock
+            permitted = catalogue.permitted(user.id, user.groups, user.admin)
+            entry = next((catalogue.entry(i) for i in sorted(permitted) if catalogue.entry(i).path == path), None)
         if entry is None:
             raise LookupError(f"no file {path!r} that you can read")
         record["data_class"] = entry.data_class

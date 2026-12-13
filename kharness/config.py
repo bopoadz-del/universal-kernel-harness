@@ -196,6 +196,17 @@ class VisionSpec(_Strict):
             raise ValueError("vision: unit_scales must include 1 (the number as written)")
         return self
 
+    @model_validator(mode="after")
+    def _no_key_over_plain_http(self) -> VisionSpec:
+        # the vision call always carries the key named by api_key_env, so plain http may only reach this machine
+        url = urlsplit(self.base_url)
+        if url.scheme == "http" and not is_loopback_host(url.hostname or ""):
+            raise ValueError(
+                f"vision: base_url {self.base_url} is plain http to a remote host, so its key would be sent in clear "
+                "text; use https, or http only to a loopback host (localhost, 127.0.0.1, ::1)"
+            )
+        return self
+
 
 class HarnessConfig(_Strict):
     enterprise_name: Annotated[str, Field(min_length=1)]

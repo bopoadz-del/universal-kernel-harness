@@ -719,3 +719,64 @@ def test_refused_reads_are_audited_with_the_reason(api):
     assert refused[0]["data_class"] == "restricted" and "data_class" not in refused[3]
     assert fake.requests == []  # no refused read reached the model
     assert not any(e["kind"] == "drawing_read" for e in h.audit.tail(30, None))
+
+
+# ---------- catalogue lock and plain http ----------
+
+
+class DepthLock:
+    """Wraps the catalogue's RLock and records how deeply this thread holds it."""
+
+    def __init__(self, inner):
+        self.inner, self.depth = inner, 0
+
+    def __enter__(self):
+        self.inner.acquire()
+        self.depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        self.inner.release()
+
+
+@pytest.mark.parametrize("path", ["finance/sheet.pdf", "finance/none.pdf"])
+def test_file_lookup_holds_the_catalogue_lock_across_permission_and_match(api, monkeypatch, path):
+    _, h, _ = api
+    lock = DepthLock(h.catalogue.lock)
+    monkeypatch.setattr(h.catalogue, "lock", lock)
+    seen = []
+    real_entry = h.catalogue.entry
+
+    def entry(file_id):
+        seen.append(lock.depth)
+        return real_entry(file_id)
+
+    monkeypatch.setattr(h.catalogue, "entry", entry)
+    sara = h.authenticate("sara-token")
+    try:
+        drawings.read_catalogue_drawing(h, sara, path, 1, ZONE_A, "a")
+    except LookupError:
+        assert path.endswith("none.pdf")
+    # every match runs inside the outer hold taken before permitted(), so an ingest can't change the set between
+    assert seen and all(d >= 1 for d in seen)
+    assert lock.depth == 0
+
+
+@pytest.mark.parametrize(
+    ("base_url", "ok"),
+    [
+        ("http://vision.example.test/v1", False),
+        ("http://10.0.0.5:8000/v1", False),
+        ("http://localhost:8000/v1", True),
+        ("http://127.0.0.1:8000/v1", True),
+        ("https://vision.example.test/v1", True),
+    ],
+)
+def test_vision_key_never_goes_over_plain_http_to_a_remote_host(tmp_path, base_url, ok):
+    cfg = config_dict(tmp_path, {**VISION, "base_url": base_url})
+    if ok:
+        assert parse_config(cfg).vision.base_url == base_url
+    else:
+        with pytest.raises(ConfigError, match="plain http to a remote host"):
+            parse_config(cfg)
