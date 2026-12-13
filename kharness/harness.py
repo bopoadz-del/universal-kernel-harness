@@ -11,7 +11,7 @@ import hmac
 import json
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +36,7 @@ from .config import (
 from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
 from .history import ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
+from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .router import ModelProfile, ModelRouter
 from .state import read_state, write_state
@@ -69,6 +70,8 @@ class Limits:
     max_history_turns: int = 5
     max_conversations_per_user: int = 50
     conversation_ttl_seconds: float = 86_400.0
+    notebook_max_records: int = 200  # live records per notebook scope (permanent, chat)
+    notebook_max_bytes: int = 32 * 1024  # serialised size of one scope's live records
     max_cells: int = ParseLimits.max_cells
     max_pdf_pages: int = ParseLimits.max_pages
     max_unzipped_bytes: int = ParseLimits.max_unzipped_bytes
@@ -136,8 +139,35 @@ class Harness:
         # formula drafts waiting for their owner's approval: kept in drafts.json, so a restart does not lose them
         self.drafts: dict[str, tuple[str, Formula]] = self._read_state("drafts.json", "drafts", _draft_items) or {}
         lim = self.limits
+        # the model's notebook; the project is this deployment (its enterprise name), never a model argument
+        on_reset = self._state_reset if settings.allow_state_reset else None
+        self.notebook = Notebook(
+            self.state_dir / "notebook",
+            settings.enterprise_name,
+            lim.notebook_max_records,
+            lim.notebook_max_bytes,
+            on_reset,
+        )
+        # renaming enterprise_name leaves the permanent notebooks under the old name: say so, never mix them in
+        for old, count in self.notebook.foreign_projects().items():
+            log.warning(
+                "%d permanent notebook(s) belong to the earlier project name %r and are not read under %r; "
+                "to keep them, run: kharness rekey-notebook --config <config> --from %r",
+                count,
+                old,
+                settings.enterprise_name,
+                old,
+            )
+            self.audit.append("notebooks_under_other_project", {"project": old, "count": count})
+        # conversations live in memory, so none survives a restart: neither does any chat notebook
+        cleared = self.notebook.end_all_chats()
+        if cleared:
+            self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
         self.conversations = ConversationStore(
-            lim.max_history_turns, lim.max_conversations_per_user, lim.conversation_ttl_seconds
+            lim.max_history_turns,
+            lim.max_conversations_per_user,
+            lim.conversation_ttl_seconds,
+            on_drop=self._conversation_dropped,
         )
         self._load_formulas()
         self._load_kernels()
@@ -245,8 +275,33 @@ class Harness:
                 return u
         return None
 
-    def session(self, user: User) -> Session:
-        return Session(self, user.id, user.groups, user.admin)
+    def session(self, user: User, conversation_id: str | None = None) -> Session:
+        return Session(self, user.id, user.groups, user.admin, conversation_id)
+
+    def _conversation_dropped(self, user_id: str, conversation_id: str) -> None:
+        if self.notebook.end_chat(user_id, conversation_id):
+            self.audit.append("chat_notebook_cleared", {"user": user_id, "conversation": conversation_id})
+
+    def end_conversation(self, user: User, conversation_id: str) -> bool:
+        """End a chat: its history and its chat notebook are dropped; the permanent notebook stays."""
+        kept = self.conversations.end(user.id, conversation_id)
+        self.audit.append("conversation_ended", {"user": user.id, "conversation": conversation_id})
+        return kept
+
+    def notes(self, user_id: str, conversation_id: str | None, scopes: Iterable[str] = SCOPES) -> list[Note]:
+        """The live notes of a user's notebook, read after the conversation store drops every expired chat, so an
+        expired chat's notes are gone at once, not only at the next ask."""
+        self.conversations.sweep()
+        return self.notebook.notes(user_id, conversation_id, scopes)
+
+    def resolve_document(self, user_id: str, groups: set[str], admin: bool, ref: str) -> str | None:
+        """The path of the file a note names (by file id or path), when this user may read it; else None."""
+        with self.catalogue.lock:
+            for fid in self.catalogue.permitted(user_id, groups, admin):
+                entry = self.catalogue.entry(fid)
+                if ref in (fid, entry.path):
+                    return entry.path
+        return None
 
     def ask(self, user: User, question: str, conversation_id: str) -> TurnResult:
         if not question.strip():
@@ -254,7 +309,7 @@ class Harness:
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
         history, classes = self.conversations.context(user.id, conversation_id)
-        session = self.session(user)
+        session = self.session(user, conversation_id)
         result = session.ask(question, history, classes)
         self.conversations.record(user.id, conversation_id, question, result.answer, session.data_classes())
         return result
@@ -527,16 +582,18 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
         settings,
         build_router(cfg, client),
         Budgets(b.max_rounds, b.max_tokens, b.max_seconds, b.worker_rounds, b.max_workers),
-        Limits(
-            lim.max_question_chars,
-            lim.rate_limit_per_minute,
-            lim.max_upload_bytes,
-            lim.max_history_turns,
-            lim.max_conversations_per_user,
-            lim.conversation_ttl_seconds,
-            lim.max_cells,
-            lim.max_pdf_pages,
-            lim.max_unzipped_bytes,
+        Limits(  # by keyword, so a field added to Limits can never shift another's value
+            max_question_chars=lim.max_question_chars,
+            rate_limit_per_minute=lim.rate_limit_per_minute,
+            max_upload_bytes=lim.max_upload_bytes,
+            max_history_turns=lim.max_history_turns,
+            max_conversations_per_user=lim.max_conversations_per_user,
+            conversation_ttl_seconds=lim.conversation_ttl_seconds,
+            notebook_max_records=lim.notebook_max_records,
+            notebook_max_bytes=lim.notebook_max_bytes,
+            max_cells=lim.max_cells,
+            max_pdf_pages=lim.max_pdf_pages,
+            max_unzipped_bytes=lim.max_unzipped_bytes,
         ),
     )
     h.vision, h.http_client = cfg.vision, client

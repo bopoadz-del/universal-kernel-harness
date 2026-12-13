@@ -111,6 +111,7 @@ def make_harness(
     budgets=None,
     limits=None,
     allow_state_reset=False,
+    enterprise="Enterprise",
 ):
     main = ScriptedAdapter(script)
     workers = ScriptedAdapter(worker_script or [])
@@ -132,7 +133,7 @@ def make_harness(
     }
     h = Harness(
         Settings(
-            "Enterprise",
+            enterprise,
             "finance and operations work",
             data_dir,
             data_dir.parent / "state",

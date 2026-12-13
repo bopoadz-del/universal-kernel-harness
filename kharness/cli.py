@@ -21,12 +21,13 @@ from .formulas import FormulaError
 from .harness import Harness, User, hash_token, load_config, unknown_owners
 from .kernels import KernelError
 from .logs import configure_logging
+from .notebook import Notebook, NotebookError
 from .router import ModelRouter
 from .state import StateError, downgrade_state_dir, upgrade_state_dir
 from .types import PolicyError, ProviderError, check_data_class
 
 # what a bad config, seed, question set or state file raises: reported as one line, never as a traceback
-USER_ERRORS = (ConfigError, ValueError, OSError, FormulaError, KernelError, StateError, PolicyError)
+USER_ERRORS = (NotebookError, ConfigError, ValueError, OSError, FormulaError, KernelError, StateError, PolicyError)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -63,6 +64,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     m.add_argument("--config", default="harness.json")
     m.add_argument("--down", action="store_true", help="rewrite the state as schema version 1 (kharness 0.1.0)")
     m.add_argument("--from-backup", action="store_true", help="with --down: restore the .v1.bak copies instead")
+    n = sub.add_parser(
+        "rekey-notebook", help="move permanent notebooks saved under an earlier enterprise name to the current one"
+    )
+    n.add_argument("--config", default="harness.json")
+    n.add_argument("--from", dest="old_project", required=True, help="the earlier enterprise name")
     r = sub.add_parser("read-drawing", help="read one zone of a PDF drawing with the vision model, numbers checked")
     r.add_argument("--config", default="harness.json")
     r.add_argument("--pdf", required=True, help="the drawing (PDF)")
@@ -100,6 +106,11 @@ def run(args: argparse.Namespace) -> None:
         lines = downgrade_state_dir(state_dir, args.from_backup) if args.down else upgrade_state_dir(state_dir)
         for line in lines:
             print(f"{state_dir}/{line}")
+    elif args.cmd == "rekey-notebook":
+        cfg = read_config(Path(args.config))
+        _, state_dir = resolve_dirs(cfg, Path(args.config))
+        moved = Notebook(state_dir / "notebook", cfg.enterprise_name).rekey(args.old_project)
+        print(f"moved {moved} permanent notebook(s) from {args.old_project!r} to {cfg.enterprise_name!r}")
     elif args.cmd == "read-drawing":
         raise SystemExit(read_drawing(args))
     elif args.cmd == "smoke":
