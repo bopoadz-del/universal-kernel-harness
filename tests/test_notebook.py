@@ -680,6 +680,27 @@ def test_rekey_refuses_the_current_name_and_never_overwrites(deployment, old):
     assert h.notebook.foreign_projects() == {"Old name": 1}
 
 
+@pytest.mark.parametrize(
+    ("old", "moved", "other", "kept", "current"),
+    [
+        ("Old name", ["sara"], "Earlier deployment", ["omar"], ["lina"]),
+        ("Earlier deployment", ["omar", "lina"], "Old name", ["sara", "nadia"], ["ops"]),
+    ],
+)
+def test_rekey_moves_only_the_named_earlier_project(deployment, old, moved, other, kept, current):
+    saved_under(deployment, old, moved)
+    saved_under(deployment, other, kept)
+    saved_under(deployment, "Enterprise", current)
+    h, _, _ = make_harness(deployment, [])
+    assert h.notebook.rekey(old) == len(moved)
+    assert h.notebook.foreign_projects() == {other: len(kept)}
+    for user in moved + current:
+        assert [n.content for n in h.notebook.notes(user, None)] == [{"preference": f"for {user}"}]
+    assert all(h.notebook.notes(user, None) == [] for user in kept)
+    earlier = Notebook(h.notebook.root, other)
+    assert [[n.content for n in earlier.notes(u, None)] for u in kept] == [[{"preference": f"for {u}"}] for u in kept]
+
+
 @pytest.mark.parametrize(("field", "value"), [("project", "Another deployment"), ("user", "omar")])
 def test_a_notebook_file_for_another_project_or_user_is_not_read(deployment, field, value):
     saved_under(deployment, "Enterprise", ["sara"])
