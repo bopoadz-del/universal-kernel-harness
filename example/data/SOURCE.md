@@ -1,24 +1,64 @@
 # Example data: provenance
 
-`files/finance/sales.csv` is **synthetic test data**: an invented two-row demo (two regions, one month) written for
-this repository to exercise the harness end to end. It is not a published dataset and its figures describe no real
-company.
+## What it is
 
-The seed formula (`formulas.json`) and kernel (`kernels/enterprise/regional_margin.json`) say the same in their
-`source` fields. Their test case and worked example are computed from the demo rows, not taken from a publication,
-and `example/questions.json` expects figures read or computed from those rows.
+`files/boq/boq.xlsx` is a **real bill of quantities supplied by the owner, anonymised**. It is the pack named "BOQ".
+The original document (a priced bill for a building's civil, architectural and engineering works, in AED) is not in
+this repository; only the derived workbook is.
 
-A real public dataset could not be fetched from the environment this release was built in. On 2026-12-11 each
-official source below was tried once, in this order, and each host was refused by that environment's network proxy
-(HTTP 403 on CONNECT) before any data was read:
+Anonymised means: the cover sheet is gone, and nothing in the workbook names the project, the building or plot, any
+company, consultant, client, contractor, supplier or manufacturer, a city or country, a drawing, schedule or document
+number, a letter, addendum or tender-query reference, initials or a date. Bill titles keep their function only (a
+title of the form "<project> BOQ, <design stage>, BILL NR 1 - A GENERAL REQUIREMENTS" became "Bill 1 - A General
+Requirements"), and descriptions keep the work, sizes, finishes and design type codes while those names and
+references were taken out. `tests/test_example_anonymised.py` fails if any of the source's identifying words appears
+in a tracked file; it holds only salted hashes of them.
 
-- US Census Bureau, Value of Construction Put in Place (www.census.gov/construction/c30/): refused
-- UK Office for National Statistics, construction output price indices (www.ons.gov.uk): refused
-- Australian Bureau of Statistics, building activity (www.abs.gov.au): refused
-- Eurostat, construction production index API (ec.europa.eu/eurostat): refused
-- data.gov and data.gov.uk catalogues (catalog.data.gov, www.data.gov.uk): refused
+What was kept is the bill's function: item letters, descriptions, units, quantities, rates, amounts, the currency
+(AED), the bill and page structure, the adjustments and the totals. Every figure is the document's own, unchanged:
+a quantity the document stores as text (such as "3,048") is still text, a note such as "Included" or "Not Used" in
+an amount cell is still that note, and no amount was recomputed or rounded.
 
-So the demo stays, labelled as synthetic everywhere it is used. Replacing it with one of those files, stored unchanged
-under `files/<publisher>/` with its publisher, URL, retrieval date, licence and sha256 recorded here, formulas and
-kernels citing the publisher's definitions, worked examples and `questions.json` answers taken from figures the
-publisher states in the same release, is how to make the example real.
+Left out besides the names: the per-page repeated header rows and page-reference stamps, and preamble paragraphs of
+more than 100 characters that carry no figure (the last short heading above a line is kept in its `heading` column).
+
+## Where each figure is (sheet, column; data from row 2, row 1 is the header)
+
+| Sheet | Columns | From the document |
+| --- | --- | --- |
+| `Items` (2,225 lines) | A `bill`, B `page`, C `item` (the line's letter), D `item_code` (`page/letter`, or `bill/letter` where the bill has no page breaks; `.2`, `.3` mark a repeated letter), E `heading`, F `description`, G `unit`, H `qty`, I `rate_aed`, J `amount_aed` | the bill pages: one row per line, in document order |
+| `Pages` (80 pages) | A `bill`, B `page`, C `page_total_aed` | each page's "To Collection" total |
+| `Bills` (33 bills) | A `bill`, B `title`, C `collection_total_aed`, D `summary_amount_aed` | C: the total on the bill's collection page (blank where the document records none); D: the bill's amount on the summary (a number, or the summary's note "Not Used" / "Excluded") |
+| `Adjustments` (5 rows) | A `ref`, B `description`, C `amount_aed` | the summary's "less adjustment" lines (value engineering and discount), amounts negative as recorded |
+| `Totals` (5 rows) | A `label`, B `amount_aed` | B2 the summary's page total of bills 1 to 24, B3 the summary total after adjustments, B4 and B5 the general summary's two sections, B6 the amount carried to the form of tender |
+
+Units, as the `unit` column records them (count of lines): nr 1,427; m² 259; m 208; Item 170; m³ 77; kg 32; t 28;
+Set 8; sqm 3; item 2; Rmt 1; Note 1. Of the lines, 906 carry a numeric quantity, rate and amount; 89 carry an amount
+only (lump sums and items); the rest are unpriced in this bill (the engineering bills 16 to 28 are quantities only:
+their amounts are stated per bill on the summary).
+
+One placement decision: the row that closes bill 30's collection page carries bill 29's title in the document; its
+figure is recorded under bill 30, whose page reference that collection page lists.
+
+## Formulas, kernels, worked examples, questions and findings
+
+- `formulas.json`: `enterprise.line_amount` (qty x rate, AED; the quantity's unit is the line's own unit from
+  column G and cancels against the rate, AED per unit), `enterprise.add_amount` (a running total: a page, bill or
+  summary total is the sum of its amounts, added one at a time) and `enterprise.share_of_total` (amount / total).
+- `kernels/enterprise/`: `boq_line_amount`, `boq_bill_total`, `boq_grand_total`, `boq_share_of_total`.
+- `../questions.json`: the scored question set.
+- `findings.json`: every place where the document's recorded figures disagree with its own arithmetic.
+
+All of these are generated by `python scripts/boq_pack.py --write` from the workbook; none is written by hand.
+Worked examples and formula tests are lines, pages, bills and totals whose **recorded** figures (column J, the page
+totals, the bill totals, the summary totals) the harness reproduces, chosen by a fixed rule (round-robin across bills;
+the bill with the most page totals that fit in one kernel; the summary's own page total onward). The expected value
+of every example that ends at a document figure is that figure, compared within 0.005 AED. Shares are not recorded in
+the document, so their expected ratios are the harness's division of two recorded figures.
+
+The script loads these formulas into the harness's own `FormulaRegistry` and recomputes every priced line, every page
+total, every bill total (from its pages, and against the summary) and every summary total. A recorded figure that the
+recomputation does not reproduce is a finding in `findings.json`, with its cells; the data is never corrected. In this
+bill every priced line, page total and summary total reproduces; the one finding is bill 30, whose collection page
+records 0 while the summary records 1,635,788 AED for it. `python scripts/boq_pack.py --check` (run by the test
+suite) fails when any generated file no longer matches the workbook.

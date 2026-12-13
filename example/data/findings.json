@@ -1,0 +1,21 @@
+{
+  "counts": {
+    "lines": 2225,
+    "priced_lines_checked": 906,
+    "lines_amount_only": 89,
+    "lines_unpriced": 1230
+  },
+  "findings": [
+    {
+      "check": "bill total on the collection page = bill amount in the summary",
+      "bill": 30,
+      "cells": [
+        "Bills!C31",
+        "Bills!D31"
+      ],
+      "recorded": 1635788,
+      "computed": 0,
+      "difference": 1635788.0
+    }
+  ]
+}

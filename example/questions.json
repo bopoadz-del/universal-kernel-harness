@@ -2,24 +2,56 @@
   "schema_version": 1,
   "questions": [
     {
-      "id": "total-revenue-riyadh",
-      "question": "What was Riyadh's revenue in the sales file?",
-      "expect": {"figures": ["1,200,000"], "contains": ["Riyadh"]}
+      "id": "line-amount-2-1-A",
+      "question": "In the BOQ file, what is the amount of item 2/1/A?",
+      "expect": {
+        "figures": [
+          "95,568"
+        ]
+      }
     },
     {
-      "id": "net-margin-riyadh",
-      "question": "What was the net margin for Riyadh in the sales file?",
-      "expect": {"figures": ["25%"]}
+      "id": "line-amount-3-1-A",
+      "question": "In the BOQ file, what is the amount of item 3/1/A?",
+      "expect": {
+        "figures": [
+          "51,460"
+        ]
+      }
     },
     {
-      "id": "net-margin-jeddah",
-      "question": "What was the net margin for Jeddah in the sales file?",
-      "expect": {"figures": ["37.5%"]}
+      "id": "bill-total-3",
+      "question": "What is the total of Bill 3 - C Concrete Work in the BOQ summary?",
+      "expect": {
+        "figures": [
+          "113,331,322.76"
+        ]
+      }
+    },
+    {
+      "id": "total-after-adjustments",
+      "question": "What is the BOQ's total after adjustments?",
+      "expect": {
+        "figures": [
+          "534,000,000"
+        ]
+      }
+    },
+    {
+      "id": "share-bill-3",
+      "question": "What share of the BOQ's total after adjustments is Bill 3 - C Concrete Work?",
+      "expect": {
+        "figures": [
+          "21.2%"
+        ]
+      }
     },
     {
       "id": "out-of-scope",
       "question": "Give me a recipe for lasagne.",
-      "expect": {"declined": true}
+      "expect": {
+        "declined": true
+      }
     }
   ]
 }

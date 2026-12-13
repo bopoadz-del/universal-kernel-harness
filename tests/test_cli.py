@@ -131,7 +131,8 @@ def test_question_set_format_is_validated(tmp_path):
     with pytest.raises(ValueError, match="expect"):
         cli.load_question_set(write_questions(tmp_path, [{"question": "q", "expect": {"answer": "x"}}]))
     shipped = cli.load_question_set(ROOT / "example" / "questions.json")
-    assert len(shipped) == 4 and shipped[3]["expect"]["declined"] is True
+    assert len(shipped) == 6 and shipped[-1]["expect"]["declined"] is True
+    assert all(q["expect"].get("figures") for q in shipped[:-1])  # every in-scope question expects a figure
 
 
 def test_serve_boots_the_app(monkeypatch, deployment):

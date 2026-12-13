@@ -255,17 +255,17 @@ def test_readme_permission_keys_are_relative_to_files_and_match_the_example_data
 
 
 def test_readme_inline_permission_keys_cover_the_example_file():
-    """Every backticked key in the README's key sentence covers example/data/files/finance/sales.csv."""
+    """Every backticked key in the README's key sentence covers example/data/files/boq/boq.xlsx."""
     import re
     from pathlib import Path
 
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     sentence = readme[readme.index("A key is a file") : readme.index("Absolute paths, `..`")]
     keys = re.findall(r"`([^`]+)`", sentence)
-    assert {"finance/sales.csv", "finance/", "finance/**", "finance/*.csv"} <= set(keys)
+    assert {"boq/boq.xlsx", "boq/", "boq/**", "boq/*.xlsx"} <= set(keys)
     for key in keys:
         m = PermissionsManifest({key: {"owner": "o", "readers": ["*"], "data_class": "internal"}})
-        assert m.access_for("finance/sales.csv") is not None, key
+        assert m.access_for("boq/boq.xlsx") is not None, key
 
 
 def test_more_literal_file_name_wins_between_rules_of_equal_depth():

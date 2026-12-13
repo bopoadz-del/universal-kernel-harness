@@ -101,7 +101,7 @@ jobs:
           export KHARNESS_ADMIN_TOKEN_SHA256
           kharness check-config --config deploy/harness.json --require-provider
           kharness smoke --config deploy/harness.json \
-            --question "What was total revenue in the sales file, and what was the net margin for the first region listed?"
+            --question "What is the BOQ's total after adjustments, and what share of it is the largest bill?"
           kharness eval --config deploy/harness.json --questions example/questions.json --min-score 0.75 --report eval-report.json
 
   deploy:
