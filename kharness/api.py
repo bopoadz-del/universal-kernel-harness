@@ -20,6 +20,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from .drawings import DrawingError, VisionNotConfigured, read_catalogue_drawing
 from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
@@ -67,6 +68,13 @@ def security_headers(request: Request, csp: str) -> dict[str, str]:
 class AskBody(BaseModel):
     question: str
     conversation_id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")] = "default"
+
+
+class DrawingBody(BaseModel):
+    file: Annotated[str, Field(min_length=1, max_length=1024)]
+    page: Annotated[int, Field(ge=1)]
+    zone: Annotated[list[float], Field(min_length=4, max_length=4)]
+    name: Annotated[str, Field(min_length=1, max_length=200)]
 
 
 class ReviewBody(BaseModel):
@@ -343,6 +351,25 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
                 502, {"message": "every approved model failed; nothing was answered", "failures": exc.failures}
             ) from None
         return asdict(r)
+
+    @app.post("/api/drawings/read")
+    def read_drawing(body: DrawingBody, u: User = Depends(rate_limited)) -> dict:
+        """Read one zone of a PDF drawing with the declared vision model; numbers checked against its text layer."""
+        try:
+            x0, y0, x1, y1 = body.zone
+            return read_catalogue_drawing(harness, u, body.file, body.page, (x0, y0, x1, y1), body.name)
+        except VisionNotConfigured as exc:
+            raise HTTPException(503, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except DrawingError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except PolicyError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ProviderError as exc:
+            raise HTTPException(
+                502, {"message": "every vision model failed; nothing was read", "failures": exc.failures}
+            ) from None
 
     @app.get("/api/audit")
     def audit(u: User = Depends(user)) -> list[dict]:

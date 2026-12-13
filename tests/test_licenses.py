@@ -30,3 +30,21 @@ def test_installed_runtime_dependencies_pass(tmp_path):
     assert check["main"]([str(lock)]) == 0
     lock.write_text("pydantic==0.0.1\n")
     assert check["main"]([str(lock)]) == 1
+
+
+def test_grouped_expressions_and_reviewed_free_text():
+    allowed = check["allowed"]
+    assert allowed("(MIT OR GPL-3.0-only) AND BSD-3-Clause")
+    assert allowed("Apache-2.0 WITH LLVM-exception AND (BSD-3-Clause OR Apache-2.0)")
+    for bad in ("(GPL-3.0-only OR AGPL-3.0) AND MIT", "MIT AND (GPL-2.0)", "GPL-2.0 WITH Classpath-exception-2.0"):
+        assert not allowed(bad), bad
+    # a free-text licence counts only as the exact text that was reviewed; any other text stays unknown
+    name, (text, expression) = next(iter(check["REVIEWED"].items()))
+    assert allowed(expression)
+
+    class Dist:
+        def __init__(self, licence):
+            self.metadata = {"Name": name, "License": licence}
+
+    assert check["licence_of"](Dist(text)) == expression
+    assert not allowed(check["licence_of"](Dist(text + " and more")))

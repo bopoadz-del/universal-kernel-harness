@@ -25,6 +25,15 @@ class ConfigError(ValueError):
     """The config file is missing, unreadable or breaks the schema."""
 
 
+def check_data_classes(v: list[str]) -> list[str]:
+    bad = [c for c in v if c not in DATA_CLASSES]
+    if bad:
+        raise ValueError(f"unknown data classes {bad}; expected some of {list(DATA_CLASSES)}")
+    if len(set(v)) != len(v):
+        raise ValueError("data_classes lists a class twice")
+    return v
+
+
 class _Strict(BaseModel):
     # strict: no coercion, so `true` is not accepted where an integer is required, nor "5" for 5
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -76,12 +85,7 @@ class ModelSpec(_Strict):
     @field_validator("data_classes")
     @classmethod
     def _classes(cls, v: list[str]) -> list[str]:
-        bad = [c for c in v if c not in DATA_CLASSES]
-        if bad:
-            raise ValueError(f"unknown data classes {bad}; expected some of {list(DATA_CLASSES)}")
-        if len(set(v)) != len(v):
-            raise ValueError("data_classes lists a class twice")
-        return v
+        return check_data_classes(v)
 
 
 def parse_expiry(value: str) -> datetime:
@@ -160,6 +164,39 @@ class LimitsSpec(_Strict):
     max_unzipped_bytes: Annotated[int, Field(ge=1, le=16 * 1024**3)] = 512 * 1024 * 1024
 
 
+class VisionSpec(_Strict):
+    """The vision model that reads drawing zones: a named, declared provider, never one picked in code."""
+
+    provider: Name
+    base_url: Annotated[str, Field(pattern=r"^https?://[^\s/]+")]
+    api_key_env: EnvVar
+    model: Annotated[str, Field(min_length=1)]
+    fallback_models: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    # data classes a drawing may hold and still be sent to this provider (the same residency rule as models)
+    data_classes: list[str] = Field(default_factory=lambda: ["public", "internal"], min_length=1)
+    render_scale: Annotated[float, Field(gt=0, le=16)] = 4.0
+    timeout_s: Annotated[float, Field(gt=0, le=600)] = 120.0
+    max_zone_pixels: Annotated[int, Field(gt=0, le=200_000_000)] = 16_000_000
+    max_output_tokens: Annotated[int, Field(gt=0, le=1_000_000)] = 4096
+    # declared unit normalisation: a read number is confirmed when it equals a text-layer number times one of
+    # these factors either way (1 and 1000 cover the same length written in metres and in millimetres)
+    unit_scales: list[Annotated[int, Field(ge=1)]] = Field(default_factory=lambda: [1, 1000], min_length=1)
+
+    @field_validator("data_classes")
+    @classmethod
+    def _classes(cls, v: list[str]) -> list[str]:
+        return check_data_classes(v)
+
+    @model_validator(mode="after")
+    def _models(self) -> VisionSpec:
+        names = [self.model, *self.fallback_models]
+        if len(set(names)) != len(names):
+            raise ValueError("vision: model and fallback_models must name each model once")
+        if 1 not in self.unit_scales:
+            raise ValueError("vision: unit_scales must include 1 (the number as written)")
+        return self
+
+
 class HarnessConfig(_Strict):
     enterprise_name: Annotated[str, Field(min_length=1)]
     scope: Annotated[str, Field(min_length=1)]
@@ -174,6 +211,7 @@ class HarnessConfig(_Strict):
     allow_state_reset: bool = False  # see Settings.allow_state_reset: off, a corrupt state file stops boot
     budgets: BudgetSpec = Field(default_factory=BudgetSpec)
     limits: LimitsSpec = Field(default_factory=LimitsSpec)
+    vision: VisionSpec | None = None
 
     @field_validator("enterprise_name", "scope", "data_dir")
     @classmethod
@@ -209,8 +247,10 @@ class HarnessConfig(_Strict):
         dupes("model", [m.name for m in self.models])
         dupes("user", [u.id for u in self.users])
         dupes("allowed provider", list(self.allowed_providers))
-        providers = {p.name for p in self.providers}
+        providers = {p.name for p in self.providers} | ({self.vision.provider} if self.vision else set())
         models = {m.name: m for m in self.models}
+        if self.vision and self.vision.provider not in self.allowed_providers:
+            problems.append(f"vision provider {self.vision.provider!r} is not in allowed_providers")
         allowed = set(self.allowed_providers)
         for name in self.allowed_providers:
             if name not in providers:

@@ -51,7 +51,7 @@ Open http://localhost:8080 and sign in with the token.
 | `requirements-dev.lock` | runtime + test + dev tools (ruff, mypy, zizmor, cfn-lint, pip-audit) | the same with `--extra test --extra dev -o requirements-dev.lock` |
 | `requirements-build.lock` | setuptools (>= 84.1, the release that fixes the known path-traversal advisory), to build the package without build isolation | edit the pin, then `uv pip compile` it with `--generate-hashes` |
 
-`python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock` checks that every locked dependency is installed at its locked version under a permissive licence (MIT, MIT-0, BSD, Apache-2.0, PSF, CNRI-Python, ISC, MPL-2.0 used unmodified); CI runs it. CI also runs `pip-audit --require-hashes --disable-pip -r requirements.lock -r requirements-dev.lock -r requirements-build.lock` and fails on any known vulnerability in a locked version.
+`python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock` checks that every locked dependency is installed at its locked version under a permissive licence (MIT, MIT-0, BSD, Apache-2.0, PSF, CNRI-Python, ISC, MPL-2.0 used unmodified, and the permissive licences of the native libraries bundled in pypdfium2's wheels: Zlib, Libpng, IJG, FTL, libtiff, Unicode-3.0, BSL-1.0, HPND, Apache-2.0 with the LLVM exception); a package that declares free text instead of an SPDX expression passes only through `REVIEWED`, which maps the exact text of the reviewed release to the expression read from its licence files, so a new release with other text fails until reviewed; CI runs it. CI also runs `pip-audit --require-hashes --disable-pip -r requirements.lock -r requirements-dev.lock -r requirements-build.lock` and fails on any known vulnerability in a locked version.
 
 The package version has one source, `kharness/__init__.py` (`__version__`); `pyproject.toml` reads it from there.
 
@@ -65,6 +65,7 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 | `kharness smoke --question ...` | one real question through the configured models; fails if the exit check removed any figure or the answer cites no source |
 | `kharness eval --questions example/questions.json [--model M] [--min-score 0.9] [--report r.json]` | runs a scored question set (below) |
 | `kharness verify-audit` | checks the audit hash chain and its anchor, read-only (exit 1 on a break) |
+| `kharness read-drawing --pdf F --page N --zone x0,y0,x1,y1 --name Z [--data-class C]` | reads one zone of a PDF drawing with the declared vision model and prints the verified JSON (see [Drawing reader](#drawing-reader)); exit 1 when every vision model failed |
 | `kharness migrate-state [--down [--from-backup]]` | upgrades the state files to this release's schema; `--down` rewrites them for release 0.1.0 (see [Rolling back a release](#rolling-back-a-release)) |
 
 A bad config, a bad question-set file or a broken seed file makes any command print one line, `kharness <command>: error: <what and where>`, and exit 2; no traceback.
@@ -205,6 +206,31 @@ The catalogue records each cell's display: `read_rows` returns `"display": "perc
 
 A crash during a state write leaves the previous file intact (the rename is atomic).
 
+## Drawing reader
+
+Python cuts the image, a vision model reads the text, Python and the kernels do the math. `kharness/drawings.py` renders one zone of a PDF page to PNG (pypdfium2, permissive licence), sends it to the vision model the config declares with an instruction to return only `{"extracted_items": [{"text", "type": "dimension" | "label" | "note", "confidence": "high" | "low" | "unreadable"}]}` (`response_format: json_object`), and holds the reply strictly to that shape: anything else is a `malformed_reply` failure, never a silent default. On an error or a malformed reply it tries each fallback model in order; the result and the audit record name the provider, the endpoint and the model that actually answered, plus every failed attempt.
+
+Every item is then checked against the PDF's own text layer inside the same zone: each number in it must be present there, or the item is `unconfirmed` (with the missing numbers listed); an item with no number is checked word by word; items the model marked `unreadable` are kept and flagged. Numbers are compared as values under one declared rule: `.` and `,` are separators, either all grouping thousands (three-digit groups) or the last one the decimal mark, so `3,400` can be 3400 or 3.4 and `1.234,5` is 1234.5; a value also matches a text-layer value times any factor in `unit_scales` (default `[1, 1000]`: the same length in metres and in millimetres). A scanned page with no text layer confirms nothing (`text_layer_chars` is 0). Only `confirmed` numbers should feed a kernel.
+
+Zones are `x0,y0,x1,y1` in PDF points from the top-left corner of the page as displayed (after the page's own rotation); pages count from 1. The drawing's data class must be one the vision provider may receive (the API uses the file's class from `permissions.json`; the CLI takes `--data-class`, default `internal`), and the vision provider must be in `allowed_providers`.
+
+```json
+"vision": {
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com/v1",
+  "api_key_env": "DEEPSEEK_API_KEY",
+  "model": "deepseek-v4-flash-vision-exp",
+  "fallback_models": ["deepseek-flash"],
+  "data_classes": ["public", "internal"],
+  "render_scale": 4,
+  "timeout_s": 120,
+  "max_zone_pixels": 16000000,
+  "unit_scales": [1, 1000]
+}
+```
+
+`api_key_env` names the environment variable that holds the key (never the key); a vision section without it, with a model listed twice, or with `unit_scales` lacking 1 fails at boot. The endpoint must speak the OpenAI chat-completions format with `image_url` content parts. `max_output_tokens` (default 4096) caps the reply.
+
 ## HTTP API
 
 | Route | |
@@ -217,6 +243,7 @@ A crash during a state write leaves the previous file intact (the rename is atom
 | `GET /api/formulas`, `POST /api/formulas/drafts/{id}/approve` | formulas; only a draft's owner may approve it |
 | `POST /api/formulas/review`, `POST /api/admin/formulas` | admin: clear near-duplicates; publish an enterprise formula (re-verifies dependent kernels and flags any that fail) |
 | `POST /api/ask` | ask (413 over the length cap, 429 over the per-user rate limit, 409 policy refusal, 502 when every provider failed) |
+| `POST /api/drawings/read` | read one zone of a catalogued PDF the user may read: `{"file", "page", "zone": [x0, y0, x1, y1], "name"}` (404 for a file the user cannot read, 400 for a bad page or zone, 409 when the file's data class may not go to the vision provider, 502 when every vision model failed, 503 with no vision section); audited as `drawing_read` or `drawing_read_failed` |
 | `GET /api/audit`, `GET /api/admin/status` | audit tail; admin status (audit chain and anchor, recovery, flagged kernels, files without a permission rule, versions) |
 
 Every response carries `Content-Security-Policy` (no inline script or style except the page's own blocks, by hash; no framing), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`; `Strict-Transport-Security` is added only when the request came over HTTPS (directly or, at the load balancer, by `X-Forwarded-Proto`).
