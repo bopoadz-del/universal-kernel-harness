@@ -26,6 +26,7 @@ from .catalogue import Catalogue, CatalogueEntry, FileAccess, ParseLimits, Permi
 from .config import (
     ConfigError,
     HarnessConfig,
+    VisionSpec,
     ensure_outside,
     parse_expiry,
     read_config,
@@ -144,6 +145,9 @@ class Harness:
         self.kernels.reverify_all(cause="boot")
         self.save_state()
         self.catalogue.ingest_all()
+        # the drawing reader's declared vision model (None: not configured) and the HTTP client it is called with
+        self.vision: VisionSpec | None = None
+        self.http_client: httpx.Client | None = None
 
     # ---------- loading and persistence ----------
     def _read_state(self, name: str, kind: str, parse: Callable[[Any], Any]) -> Any | None:
@@ -535,6 +539,7 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             lim.max_unzipped_bytes,
         ),
     )
+    h.vision, h.http_client = cfg.vision, client
     log.info(
         "harness booted",
         extra={

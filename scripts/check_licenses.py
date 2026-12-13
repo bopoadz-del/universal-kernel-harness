@@ -25,6 +25,16 @@ ALLOWED = {
     "ISC",
     "MPL-2.0",
     "Unlicense",
+    # permissive licences of the native libraries bundled in pypdfium2's wheels (see REVIEWED)
+    "Zlib",
+    "Libpng",
+    "IJG",
+    "FTL",
+    "libtiff",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "HPND",
+    "Apache-2.0 WITH LLVM-exception",
 }
 CLASSIFIERS = {
     "MIT License": "MIT",
@@ -41,11 +51,27 @@ ALIASES = {
     "APACHE 2.0": "Apache-2.0",
     "APACHE-2.0": "Apache-2.0",
 }
+# Packages whose metadata gives a free-text licence that was read by hand: the exact text the reviewed version
+# declares, and the SPDX expression of what its wheel ships. A different text (a new release) fails until reviewed.
+REVIEWED = {
+    # pypdfium2: its own code BSD-3-Clause or Apache-2.0; the PDFium binary bundles abseil, highway, LLVM libc
+    # (Apache-2.0 / with LLVM exception), libopenjpeg (BSD-2-Clause), fast_float, simdutf, harfbuzz, lcms
+    # (MIT), zlib, libpng, libjpeg-turbo (IJG, BSD-3-Clause), FreeType (FTL), libtiff, ICU (Unicode-3.0),
+    # dragonbox (BSL-1.0) and Anti-Grain Geometry 2.3 (a permission notice, HPND)
+    "pypdfium2": (
+        "BSD-3-Clause, Apache-2.0, dependency licenses",
+        "(BSD-3-Clause OR Apache-2.0) AND Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND MIT"
+        " AND Zlib AND Libpng AND IJG AND FTL AND libtiff AND Unicode-3.0 AND BSL-1.0 AND HPND",
+    ),
+}
 PIN = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s;\\]+)")
 
 
 def licence_of(dist: md.Distribution) -> str:
     meta = dist.metadata
+    reviewed = REVIEWED.get((meta.get("Name") or "").lower())
+    if reviewed and (meta.get("License") or "").strip() == reviewed[0]:
+        return reviewed[1]
     expr = meta.get("License-Expression")
     if expr:
         return expr.strip()
@@ -60,12 +86,38 @@ def licence_of(dist: md.Distribution) -> str:
     return "UNKNOWN"
 
 
+def _strip_groups(expr: str) -> str:
+    """The expression with every parenthesised group blanked out, so only top-level operators remain."""
+    out, depth = [], 0
+    for ch in expr:
+        depth += ch == "("
+        out.append(ch if depth == 0 else " ")
+        depth -= ch == ")"
+    return "".join(out)
+
+
+def _top_level(expr: str, op: str) -> list[str]:
+    """Split at the top-level occurrences of `op` (never inside parentheses)."""
+    flat, parts, start = _strip_groups(expr), [], 0
+    i = flat.find(op)
+    while i != -1:
+        parts.append(expr[start:i])
+        start = i + len(op)
+        i = flat.find(op, start)
+    parts.append(expr[start:])
+    return parts
+
+
 def allowed(expr: str) -> bool:
-    expr = expr.strip().strip("()")
-    if " OR " in expr:
-        return any(allowed(p) for p in expr.split(" OR "))
-    if " AND " in expr:
-        return all(allowed(p) for p in expr.split(" AND "))
+    """SPDX expression check: OR binds looser than AND, parentheses group, WITH stays part of its licence."""
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")") and not _strip_groups(expr).strip():
+        expr = expr[1:-1].strip()
+    flat = _strip_groups(expr)
+    if " OR " in flat:
+        return any(allowed(p) for p in _top_level(expr, " OR "))
+    if " AND " in flat:
+        return all(allowed(p) for p in _top_level(expr, " AND "))
     return expr in ALLOWED
 
 

@@ -11,8 +11,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from .audit import AuditLog
 from .config import ConfigError, orchestrator_ready, read_config, resolve_dirs, resolve_token_hash
+from .drawings import parse_zone, verify_zone
 from .exitchecks import find_figures, same_quantity
 from .formulas import FormulaError
 from .harness import Harness, User, hash_token, load_config, unknown_owners
@@ -20,7 +23,7 @@ from .kernels import KernelError
 from .logs import configure_logging
 from .router import ModelRouter
 from .state import StateError, downgrade_state_dir, upgrade_state_dir
-from .types import PolicyError, ProviderError
+from .types import PolicyError, ProviderError, check_data_class
 
 # what a bad config, seed, question set or state file raises: reported as one line, never as a traceback
 USER_ERRORS = (ConfigError, ValueError, OSError, FormulaError, KernelError, StateError, PolicyError)
@@ -60,6 +63,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     m.add_argument("--config", default="harness.json")
     m.add_argument("--down", action="store_true", help="rewrite the state as schema version 1 (kharness 0.1.0)")
     m.add_argument("--from-backup", action="store_true", help="with --down: restore the .v1.bak copies instead")
+    r = sub.add_parser("read-drawing", help="read one zone of a PDF drawing with the vision model, numbers checked")
+    r.add_argument("--config", default="harness.json")
+    r.add_argument("--pdf", required=True, help="the drawing (PDF)")
+    r.add_argument("--page", type=int, required=True, help="page number, counted from 1")
+    r.add_argument("--zone", required=True, help="x0,y0,x1,y1 in PDF points from the displayed page's top-left")
+    r.add_argument("--name", required=True, help="a name for the zone, kept in the result")
+    r.add_argument("--data-class", default="internal", help="the drawing's data class (default internal)")
     args = p.parse_args(argv)
     try:
         run(args)
@@ -90,6 +100,8 @@ def run(args: argparse.Namespace) -> None:
         lines = downgrade_state_dir(state_dir, args.from_backup) if args.down else upgrade_state_dir(state_dir)
         for line in lines:
             print(f"{state_dir}/{line}")
+    elif args.cmd == "read-drawing":
+        raise SystemExit(read_drawing(args))
     elif args.cmd == "smoke":
         raise SystemExit(smoke(Path(args.config), args.user, args.question, args.allow_no_sources))
     elif args.cmd == "eval":
@@ -110,6 +122,27 @@ def run(args: argparse.Namespace) -> None:
 
         configure_logging(args.log_level)
         uvicorn.run(create_app(load_config(Path(args.config))), host=args.host, port=args.port, log_config=None)
+
+
+def vision_client(timeout: float) -> httpx.Client:
+    return httpx.Client(timeout=timeout)
+
+
+def read_drawing(args: argparse.Namespace) -> int:
+    """Print the verified reading as JSON; 1 when every vision model failed."""
+    cfg = read_config(Path(args.config))
+    if cfg.vision is None:
+        raise ConfigError(f"{args.config} declares no vision section; the drawing reader needs one")
+    check_data_class(args.data_class)
+    zone = parse_zone(args.zone)
+    with vision_client(cfg.vision.timeout_s) as client:
+        try:
+            result = verify_zone(Path(args.pdf), args.page, zone, args.name, cfg.vision, client, args.data_class)
+        except ProviderError as exc:
+            print(f"kharness read-drawing: {exc}", file=sys.stderr)
+            return 1
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
 
 
 def check_config(path: Path, require_provider: bool) -> int:

@@ -78,7 +78,7 @@ class ModelAdapter(ABC):
         except httpx.HTTPError as exc:
             raise ProviderError("network", str(exc)) from exc
         if resp.status_code >= 400:
-            raise _error_from_status(resp)
+            raise error_from_status(resp)
         try:
             data = resp.json()
         except ValueError as exc:
@@ -100,7 +100,8 @@ class ModelAdapter(ABC):
         return result
 
 
-def _error_from_status(resp: httpx.Response) -> ProviderError:
+def error_from_status(resp: httpx.Response) -> ProviderError:
+    """The ProviderError kind for an HTTP error status (rate_limit, auth, timeout, server, bad_request)."""
     status = resp.status_code
     text = resp.text[:500]
     retry_after = None
