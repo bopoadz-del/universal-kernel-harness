@@ -11,7 +11,7 @@ import hmac
 import json
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,7 +36,7 @@ from .config import (
 from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
 from .history import ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
-from .notebook import Notebook
+from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .router import ModelProfile, ModelRouter
 from .state import read_state, write_state
@@ -148,6 +148,17 @@ class Harness:
             lim.notebook_max_bytes,
             on_reset,
         )
+        # renaming enterprise_name leaves the permanent notebooks under the old name: say so, never mix them in
+        for old, count in self.notebook.foreign_projects().items():
+            log.warning(
+                "%d permanent notebook(s) belong to the earlier project name %r and are not read under %r; "
+                "to keep them, run: kharness rekey-notebook --config <config> --from %r",
+                count,
+                old,
+                settings.enterprise_name,
+                old,
+            )
+            self.audit.append("notebooks_under_other_project", {"project": old, "count": count})
         # conversations live in memory, so none survives a restart: neither does any chat notebook
         cleared = self.notebook.end_all_chats()
         if cleared:
@@ -276,6 +287,12 @@ class Harness:
         kept = self.conversations.end(user.id, conversation_id)
         self.audit.append("conversation_ended", {"user": user.id, "conversation": conversation_id})
         return kept
+
+    def notes(self, user_id: str, conversation_id: str | None, scopes: Iterable[str] = SCOPES) -> list[Note]:
+        """The live notes of a user's notebook, read after the conversation store drops every expired chat, so an
+        expired chat's notes are gone at once, not only at the next ask."""
+        self.conversations.sweep()
+        return self.notebook.notes(user_id, conversation_id, scopes)
 
     def resolve_document(self, user_id: str, groups: set[str], admin: bool, ref: str) -> str | None:
         """The path of the file a note names (by file id or path), when this user may read it; else None."""
@@ -565,18 +582,18 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
         settings,
         build_router(cfg, client),
         Budgets(b.max_rounds, b.max_tokens, b.max_seconds, b.worker_rounds, b.max_workers),
-        Limits(
-            lim.max_question_chars,
-            lim.rate_limit_per_minute,
-            lim.max_upload_bytes,
-            lim.max_history_turns,
-            lim.max_conversations_per_user,
-            lim.conversation_ttl_seconds,
-            lim.notebook_max_records,
-            lim.notebook_max_bytes,
-            lim.max_cells,
-            lim.max_pdf_pages,
-            lim.max_unzipped_bytes,
+        Limits(  # by keyword, so a field added to Limits can never shift another's value
+            max_question_chars=lim.max_question_chars,
+            rate_limit_per_minute=lim.rate_limit_per_minute,
+            max_upload_bytes=lim.max_upload_bytes,
+            max_history_turns=lim.max_history_turns,
+            max_conversations_per_user=lim.max_conversations_per_user,
+            conversation_ttl_seconds=lim.conversation_ttl_seconds,
+            notebook_max_records=lim.notebook_max_records,
+            notebook_max_bytes=lim.notebook_max_bytes,
+            max_cells=lim.max_cells,
+            max_pdf_pages=lim.max_pdf_pages,
+            max_unzipped_bytes=lim.max_unzipped_bytes,
         ),
     )
     h.vision, h.http_client = cfg.vision, client

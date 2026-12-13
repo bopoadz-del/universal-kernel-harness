@@ -99,6 +99,12 @@ class ConversationStore:
                 evicted, _ = convs.popitem(last=False)
                 self._dropped(user_id, evicted)
 
+    def sweep(self) -> None:
+        """Drop every conversation idle past its time-to-live now (``on_drop`` runs for each), without waiting for the
+        next ask: a reader of what lives only as long as a conversation calls this first."""
+        with self._lock:
+            self._expire(self.clock())
+
     def _dropped(self, user_id: str, conversation_id: str) -> None:
         if self.on_drop is not None:
             self.on_drop(user_id, conversation_id)

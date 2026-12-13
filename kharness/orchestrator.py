@@ -312,6 +312,9 @@ class Session:
         self.models: list[str] = []
         # Classes of the earlier turns whose text this session replays to a model (see history.ConversationStore).
         self.inherited_classes: set[str] = set()
+        # what this chat has shown so far: the user's messages and the answers it showed after their exit check (the
+        # replayed history and this turn's question). A user_choice may record only figures stated here.
+        self.shown: list[str] = []
         self.clock = time.monotonic
         self.started = self.clock()
         # the same budget as a time on the router's clock, so it also bounds each model call and back-off
@@ -482,6 +485,7 @@ class Session:
                 self.turn_id,
                 self._classes(),
                 self._resolve_document,
+                self.shown,
             ),
         )
 
@@ -499,6 +503,7 @@ class Session:
                 self.turn_id,
                 self._classes(),
                 self._resolve_document,
+                self.shown,
             ),
         )
 
@@ -513,7 +518,7 @@ class Session:
         scopes = SCOPES if scope == "both" else (scope,)
         if scope != "both" and scope not in SCOPES:
             raise NotebookError(f"scope must be {PERMANENT}, {CHAT} or both; got {scope!r}")
-        notes = self.h.notebook.notes(self.user_id, self.conversation_id, scopes)
+        notes = self.h.notes(self.user_id, self.conversation_id, scopes)
         self.inherited_classes.update(c for n in notes for c in n.data_classes)
         return {"notes": [n.view() for n in notes]}
 
@@ -523,13 +528,13 @@ class Session:
         The notes carry the data classes of the turns that wrote them, so a model that sees them must be allowed
         those classes (the same rule as replayed history).
         """
-        notes = self.h.notebook.notes(self.user_id, self.conversation_id)
+        notes = self.h.notes(self.user_id, self.conversation_id)
         self.inherited_classes.update(c for n in notes for c in n.data_classes)
         return Message("system", render(notes))
 
     def user_choices(self) -> dict[str, dict]:
         """The live user_choice notes this turn may cite as the user's own figures, by id."""
-        notes = self.h.notebook.notes(self.user_id, self.conversation_id)
+        notes = self.h.notes(self.user_id, self.conversation_id)
         return {n.id: n.content for n in notes if n.type == USER_CHOICE}
 
     def _t_spawn_workers(self, tasks: list[dict]) -> dict:
@@ -614,6 +619,7 @@ class Session:
     ) -> TurnResult:
         b = self.h.budgets
         self.inherited_classes = set(history_classes or ())
+        self.shown = [m.content for m in history or () if m.role in ("user", "assistant")] + [question]
         started = time.monotonic()
         self.started = self.clock()
         self.deadline = self.h.router.clock() + b.max_seconds

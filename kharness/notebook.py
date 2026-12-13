@@ -7,6 +7,10 @@ save: it checks every write and refuses with a plain reason. What it checks:
 - the record type is one of ``NOTE_TYPES`` and its content has exactly that type's fields (``NOTE_FIELDS``);
 - the types in ``NO_FIGURES`` hold no digit in any field except a ``document`` field, which must name a file the user
   can read (it is an identifier, like a pointer, and is stored as the file's path);
+- a ``user_choice`` holds only figures this chat showed: every figure in ``chosen`` and in each ``over`` value
+  must be a figure stated in the user's own messages of this chat or in an answer this chat already showed after its
+  exit check (``shown``), compared with the exit check's own matcher (exitchecks.in_question), so a model cannot mint
+  a figure and pass it off as the user's;
 - the scope's live records stay within ``max_records`` and their serialised size within ``max_bytes``;
 - the turn id, user, project and conversation come from the session, never from the model's arguments.
 
@@ -20,11 +24,12 @@ import hashlib
 import json
 import threading
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .exitchecks import find_figures, in_question
 from .state import read_state, write_state
 
 PERMANENT = "permanent"
@@ -112,10 +117,37 @@ def _text(value: Any, where: str) -> str:
     return value.strip()
 
 
-def check_content(note_type: str, content: Any, resolve_document: Callable[[str], str | None]) -> dict[str, Any]:
+def unshown_figures(text: str, shown: Sequence[str]) -> list[str]:
+    """The figures in ``text`` that none of the ``shown`` texts states (the exit check's question-figure matcher)."""
+    stated = [f for t in shown for f in find_figures(t)]
+    return [f.text for f in find_figures(text) if not in_question(f, stated)]
+
+
+def check_choice(content: dict[str, Any], shown: Sequence[str]) -> None:
+    """A user_choice records the user's own figure: it must state one, and every figure in it must be one this chat
+    showed (the user's messages, or answers already shown after their exit check). Raises NotebookError otherwise."""
+    if not find_figures(content["chosen"]):
+        raise NotebookError("a user_choice records the figure the user chose: chosen must state that figure")
+    texts = [("chosen", content["chosen"])] + [(f"over[{i}].value", o["value"]) for i, o in enumerate(content["over"])]
+    for where, text in texts:
+        missing = unshown_figures(text, shown)
+        if missing:
+            raise NotebookError(
+                f"{where} holds {', '.join(missing)}, which neither the user nor an answer in this chat stated; "
+                "a user_choice records only figures the user has seen or said"
+            )
+
+
+def check_content(
+    note_type: str,
+    content: Any,
+    resolve_document: Callable[[str], str | None],
+    shown: Sequence[str] = (),
+) -> dict[str, Any]:
     """The content, checked against its type's fields; a document field is replaced by the file's path.
 
-    Raises NotebookError with the reason when anything is wrong.
+    ``shown`` is what this chat has shown so far (the user's messages and its checked answers); a user_choice may hold
+    only figures stated there. Raises NotebookError with the reason when anything is wrong.
     """
     if note_type not in NOTE_FIELDS:
         raise NotebookError(f"type must be one of {', '.join(NOTE_TYPES)}; got {note_type!r}")
@@ -157,6 +189,8 @@ def check_content(note_type: str, content: Any, resolve_document: Callable[[str]
             raise NotebookError(
                 f"a {note_type} records where or what, never a figure: remove the digits from {', '.join(with_digits)}"
             )
+    if note_type == USER_CHOICE:
+        check_choice(out, shown)
     return out
 
 
@@ -195,7 +229,13 @@ class Notebook:
     def _load(self, scope: str, user: str, conversation: str | None) -> list[Note]:
         path = self._path(scope, user, conversation)
         doc = read_state(path, KIND, _parse_document, self.on_reset)
-        return [] if doc is None else doc["records"]
+        if doc is None:
+            return []
+        if doc["project"] != self.project or doc["user"] != user:
+            # the file name is a hash of (project, user), so this is a file that was copied or edited by hand:
+            # never serve one project's or user's notes as another's
+            raise NotebookError(f"the notebook file {path.name} belongs to another project or user; it is not read")
+        return doc["records"]
 
     def _store(self, scope: str, user: str, conversation: str | None, notes: list[Note]) -> None:
         items = {
@@ -240,9 +280,10 @@ class Notebook:
         turn: str,
         classes: Iterable[str],
         resolve_document: Callable[[str], str | None],
+        shown: Sequence[str] = (),
     ) -> Note:
         scope = self._check_scope(scope)
-        checked = check_content(str(note_type), content, resolve_document)
+        checked = check_content(str(note_type), content, resolve_document, shown)
         note = Note(
             id="note_" + uuid.uuid4().hex[:12],
             scope=scope,
@@ -269,10 +310,11 @@ class Notebook:
         turn: str,
         classes: Iterable[str],
         resolve_document: Callable[[str], str | None],
+        shown: Sequence[str] = (),
     ) -> Note:
         """Replace a live note's type and content in full; it keeps its id and created turn."""
         scope = self._check_scope(scope)
-        checked = check_content(str(note_type), content, resolve_document)
+        checked = check_content(str(note_type), content, resolve_document, shown)
         with self._lock:
             notes = self._load(scope, user, conversation)
             old = self._live(notes, note_id, scope)
@@ -316,6 +358,40 @@ class Notebook:
             if n.id == note_id and not n.deleted:
                 return n
         raise NotebookError(f"there is no live note {note_id!r} in the {scope} notebook")
+
+    # ---------- the project is the deployment's name: a rename leaves the old notebooks under the old name ----------
+    def foreign_projects(self) -> dict[str, int]:
+        """Permanent notebooks stored under another project name (an earlier enterprise name), counted by name."""
+        counts: dict[str, int] = {}
+        with self._lock:
+            for path in sorted((self.root / PERMANENT).glob("*.json")):
+                doc = read_state(path, KIND, _parse_document, self.on_reset)
+                if doc is not None and doc["project"] != self.project:
+                    counts[doc["project"]] = counts.get(doc["project"], 0) + 1
+        return counts
+
+    def rekey(self, old_project: str) -> int:
+        """Move every permanent notebook of ``old_project`` to this project (the current name). Returns how many.
+
+        Refuses when a user already has a notebook under both names, so nothing is overwritten or merged silently.
+        """
+        if old_project == self.project:
+            raise NotebookError("the old project name is the current one; nothing to move")
+        with self._lock:
+            moves: list[tuple[Path, str, list[Note]]] = []
+            for path in sorted((self.root / PERMANENT).glob("*.json")):
+                doc = read_state(path, KIND, _parse_document, self.on_reset)
+                if doc is not None and doc["project"] == old_project:
+                    moves.append((path, doc["user"], doc["records"]))
+            clashes = [user for _, user, _ in moves if self._path(PERMANENT, user, None).exists()]
+            if clashes:
+                raise NotebookError(
+                    f"{len(clashes)} user(s) already have a notebook under {self.project!r}; nothing was moved"
+                )
+            for path, user, records in moves:
+                self._store(PERMANENT, user, None, records)
+                path.unlink()
+            return len(moves)
 
     # ---------- the chat scope ends with its chat ----------
     def end_chat(self, user: str, conversation: str) -> bool:

@@ -362,8 +362,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     ) -> dict:
         """What the model's notebook holds for this user: the permanent notes and this chat's notes."""
         return {
-            scope: [n.view() for n in harness.notebook.notes(u.id, conversation_id, (scope,))]
-            for scope in ("permanent", "chat")
+            scope: [n.view() for n in harness.notes(u.id, conversation_id, (scope,))] for scope in ("permanent", "chat")
         }
 
     @app.delete("/api/conversations/{conversation_id}")

@@ -6,11 +6,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from kharness.api import create_app
-from kharness.harness import Limits
+from kharness.harness import Limits, load_config
 from kharness.notebook import CHAT, PERMANENT, Note, Notebook, NotebookError, _parse_document, check_content, render
 
 from .conftest import make_harness
-from .test_end_to_end import FID, HR, SCOPE_OK, tool_results
+from .test_end_to_end import FID, HR, SCOPE_OK, margin_script, tool_results
 
 SALES = "finance/sales.csv"
 
@@ -80,7 +80,8 @@ def test_a_digit_is_refused_in_notes_that_record_words(deployment, note_type, co
 )
 def test_preferences_and_user_choices_may_hold_figures(deployment, note_type, content):
     h, _, _ = make_harness(deployment, [SCOPE_OK, save(PERMANENT, note_type, content), "Saved."])
-    r = ask(h, "sara", "Remember this", "c1")
+    stated = [content["chosen"]] + [o["value"] for o in content["over"]] if note_type == "user_choice" else []
+    r = ask(h, "sara", "Remember this: " + ", ".join(stated), "c1")
     saved = last_result(r)["note"]
     assert saved["type"] == note_type and saved["content"]["subject" if note_type == "user_choice" else "preference"]
     assert [n.id for n in h.notebook.notes("sara", "c1")] == [saved["id"]]
@@ -157,7 +158,7 @@ def test_a_user_choice_is_applied_in_a_new_chat_of_the_same_project_and_user(dep
         cite_choice(chosen),
     ]
     h, main, _ = make_harness(deployment, script)
-    ask(h, "sara", f"Use {chosen}", "c1")
+    ask(h, "sara", f"Use {chosen}, not {' or '.join(over)}", "c1")
     r = ask(h, "sara", "What budget figure do we use?", "c2")
     assert chosen in r.answer and r.removed == []
     assert r.sources[0]["kind"] == "user_choice" and r.sources[0]["chosen"] == chosen
@@ -168,7 +169,7 @@ def test_a_user_choice_is_applied_in_a_new_chat_of_the_same_project_and_user(dep
 def test_a_user_choice_is_not_visible_to_another_user_or_project(deployment, other_user, other_project):
     first = [SCOPE_OK, save(PERMANENT, "user_choice", choice("North revenue", "1,150,000 USD", ["1 USD"])), "Ok."]
     h, _, _ = make_harness(deployment, first)
-    ask(h, "sara", "Use 1,150,000 USD", "c1")
+    ask(h, "sara", "Use 1,150,000 USD, not 1 USD", "c1")
     second = [SCOPE_OK, [("list_notes", {"scope": "both"})], "Nothing saved."]
     h2, main2, _ = make_harness(deployment, second, enterprise=other_project)
     r = ask(h2, other_user, "What do you remember?", "c9")
@@ -208,7 +209,7 @@ def test_a_user_choice_figure_must_match_the_chosen_value(deployment, stated):
         cite_choice(stated),
     ]
     h, _, _ = make_harness(deployment, script)
-    ask(h, "sara", "Use the lower figure", "c1")
+    ask(h, "sara", "Use 1,150,000 USD, the lower figure, not 1,200,000 USD", "c1")
     r = ask(h, "sara", "North revenue?", "c2")
     assert stated.split()[0] not in r.answer and r.removed[0]["reason"].startswith("does not match")
 
@@ -490,3 +491,221 @@ def test_a_stored_record_is_checked_when_read(record):
 def test_a_stored_notebook_is_checked_when_read(items):
     with pytest.raises(ValueError):
         _parse_document(items)
+
+
+# ---------- a user_choice holds only figures this chat showed (the user's messages or its checked answers) ----------
+@pytest.mark.parametrize(
+    ("question", "chosen", "over"),
+    [
+        ("Use 1,150,000 USD for North revenue, not 1,200,000 USD", "1,150,000 USD", ["1,200,000 USD"]),
+        (
+            "South cost: take 480 thousand USD over 500,000 USD and 510,000 USD",
+            "480,000 USD",
+            ["500,000 USD", "510000"],
+        ),
+    ],
+)
+def test_a_user_choice_of_figures_the_user_stated_is_saved(deployment, question, chosen, over):
+    h, _, _ = make_harness(deployment, [SCOPE_OK, save(CHAT, "user_choice", choice("the figure", chosen, over)), "Ok."])
+    r = ask(h, "sara", question, "c1")
+    assert last_result(r)["note"]["content"]["chosen"] == chosen
+    assert [n.type for n in h.notebook.notes("sara", "c1")] == ["user_choice"]
+
+
+def minted(chosen, over):
+    """The grader's probe: in one turn the model saves a user_choice with a figure nobody stated and cites it."""
+
+    def answer(msgs):
+        return f"North revenue is {chosen} [[note:note_minted00000]]."
+
+    return [SCOPE_OK, save(PERMANENT, "user_choice", choice("North revenue", chosen, over)), answer]
+
+
+@pytest.mark.parametrize(("chosen", "over"), [("9,999,999 USD", ["1 USD"]), ("42 EUR", ["7 EUR"])])
+def test_a_user_choice_the_model_invented_is_refused_and_its_figure_removed(deployment, chosen, over):
+    h, _, _ = make_harness(deployment, minted(chosen, over))
+    r = ask(h, "sara", "What is North revenue?", "c1")
+    error = json.loads(r.trace[0]["result"])["error"]
+    assert "neither the user nor an answer in this chat stated" in error and "chosen" in error
+    assert h.notebook.notes("sara", "c1") == []
+    assert chosen.split()[0] not in r.answer and r.removed and r.removed[0]["reason"] == "source not verified"
+    assert [e["record"]["action"] for e in h.audit.tail(10) if e["kind"] == "notebook"] == ["saved_refused"]
+
+
+@pytest.mark.parametrize(
+    ("question", "over"),
+    [("Use 1,150,000 USD", ["1,200,000 USD"]), ("Use 1,150,000 USD, not 1,200,000 USD", ["1,200,000 USD", "9 USD"])],
+)
+def test_a_user_choice_over_a_figure_nobody_stated_is_refused(deployment, question, over):
+    content = choice("North revenue", "1,150,000 USD", over)
+    h, _, _ = make_harness(deployment, [SCOPE_OK, save(CHAT, "user_choice", content), "No."])
+    error = last_result(ask(h, "sara", question, "c1"))["error"]
+    assert f"over[{len(over) - 1}].value" in error and "neither the user nor an answer" in error
+
+
+@pytest.mark.parametrize("chosen", ["the lower one", "the revised sheet"])
+def test_a_user_choice_must_state_the_chosen_figure(deployment, chosen):
+    content = choice("North revenue", chosen, ["1,200,000 USD"])
+    h, _, _ = make_harness(deployment, [SCOPE_OK, save(CHAT, "user_choice", content), "No."])
+    error = last_result(ask(h, "sara", "Use the lower one, not 1,200,000 USD", "c1"))["error"]
+    assert "chosen must state that figure" in error
+
+
+@pytest.mark.parametrize(("chosen", "over"), [("1,200,000 USD", "900,000 USD"), ("900,000 USD", "1,200,000 USD")])
+def test_a_user_choice_may_take_figures_from_an_answer_this_chat_already_checked(deployment, chosen, over):
+    keep = save(CHAT, "user_choice", choice("the figure to use", chosen, [over]))
+    h, _, _ = make_harness(deployment, [*margin_script(), SCOPE_OK, keep, "Saved.", SCOPE_OK, keep, "No."])
+    first = ask(h, "sara", "What was North's margin in October?", "c1")
+    assert first.removed == [] and chosen.split()[0] in first.answer
+    r = ask(h, "sara", "Keep that one as my choice", "c1")
+    assert last_result(r)["note"]["content"]["chosen"] == chosen
+    # the same note in a chat that never showed those figures is refused
+    other = ask(h, "sara", "Keep that one as my choice", "c2")
+    assert "neither the user nor an answer" in last_result(other)["error"]
+
+
+@pytest.mark.parametrize("figure", ["1,150,000 USD", "480,000 USD"])
+def test_updating_a_user_choice_to_an_invented_figure_is_refused(deployment, figure):
+    def update(msgs):
+        rec = next(r for r in notebook_records(msgs) if r["type"] == "user_choice")
+        content = choice("North revenue", "7,777,777 USD", [figure])
+        return [("update_note", {"scope": PERMANENT, "id": rec["id"], "type": "user_choice", "content": content})]
+
+    script = [SCOPE_OK, save(PERMANENT, "user_choice", choice("North revenue", figure, ["1 USD"])), "Ok."]
+    h, _, _ = make_harness(deployment, [*script, SCOPE_OK, update, "No."])
+    ask(h, "sara", f"Use {figure}, not 1 USD", "c1")
+    r = ask(h, "sara", "Change it", "c2")
+    assert "neither the user nor an answer" in last_result(r)["error"]
+    assert [n.content["chosen"] for n in h.notebook.notes("sara", None)] == [figure]
+    assert h.audit.tail(5)[-2]["record"]["action"] == "updated_refused"
+
+
+@pytest.mark.parametrize("restarts", [1, 2])
+def test_a_stored_user_choice_is_cited_in_a_later_chat_after_a_restart_without_being_rechecked(deployment, restarts):
+    script = [SCOPE_OK, save(PERMANENT, "user_choice", choice("North revenue", "1,150,000 USD", ["1 USD"])), "Ok."]
+    h, _, _ = make_harness(deployment, script)
+    ask(h, "sara", "Use 1,150,000 USD, not 1 USD", "c1")
+    for _ in range(restarts):
+        h, _, _ = make_harness(deployment, [SCOPE_OK, cite_choice("1,150,000 USD")])
+    r = ask(h, "sara", "North revenue?", "c9")
+    assert "1,150,000 USD" in r.answer and r.removed == [] and r.sources[0]["kind"] == "user_choice"
+
+
+# ---------- an expired chat's notes are gone at once, also from the notebook view ----------
+@pytest.mark.parametrize("ttl", [60.0, 600.0])
+def test_an_expired_chat_has_no_notes_in_the_api_view_without_a_later_ask(deployment, ttl):
+    h, _, _ = make_harness(deployment, two_notes(), limits=Limits(conversation_ttl_seconds=ttl))
+    now = [0.0]
+    h.conversations.clock = lambda: now[0]
+    ask(h, "sara", "Remember both", "c1")
+    c = TestClient(create_app(h))
+    view = lambda: c.get("/api/notebook?conversation_id=c1", headers={"Authorization": "Bearer sara-token"}).json()  # noqa: E731
+    assert len(view()["chat"]) == 1
+    now[0] = ttl + 1
+    body = view()
+    assert body["chat"] == [] and [n["content"] for n in body["permanent"]] == [{"preference": "money in USD"}]
+    assert h.notebook.notes("sara", "c1", (CHAT,)) == []  # cleared on disk, not only hidden
+
+
+# ---------- each chat has its own chat notebook ----------
+@pytest.mark.parametrize(("mine", "other"), [("c1", "c2"), ("budget-review", "site.visit")])
+def test_two_chats_of_one_user_keep_separate_chat_notes(deployment, mine, other):
+    script = [
+        SCOPE_OK,
+        save(CHAT, "preference", {"preference": "answer in short lines"}),
+        "Saved.",
+        SCOPE_OK,
+        [("list_notes", {"scope": CHAT})],
+        "Nothing here.",
+    ]
+    h, main, _ = make_harness(deployment, script)
+    ask(h, "sara", "Remember this", mine)
+    r = ask(h, "sara", "What do you remember?", other)
+    assert last_result(r) == {"notes": []}
+    assert notebook_records(main.seen[-1]["messages"]) == []
+    h.end_conversation(h.settings.users["sara"], other)
+    assert [n.content for n in h.notebook.notes("sara", mine, (CHAT,))] == [{"preference": "answer in short lines"}]
+
+
+# ---------- the size limits come from the config file ----------
+@pytest.mark.parametrize(("records", "size"), [(1, 300), (3, 900)])
+def test_the_notebook_limits_in_the_config_file_are_applied(tmp_path, deployment, records, size):
+    from .test_config import write_config
+
+    p = write_config(tmp_path, deployment, {"id": "ops", "admin": True, "token_sha256": "a" * 64})
+    cfg = json.loads(p.read_text())
+    cfg["limits"] = {"notebook_max_records": records, "notebook_max_bytes": size}
+    p.write_text(json.dumps(cfg))
+    h = load_config(p)
+    assert (h.notebook.max_records, h.notebook.max_bytes) == (records, size)
+    assert (h.limits.max_cells, h.limits.max_history_turns) == (Limits().max_cells, Limits().max_history_turns)
+    for i in range(records):
+        h.notebook.save("ops", None, PERMANENT, "preference", {"preference": f"rule {chr(97 + i)}"}, "t", [], {}.get)
+    with pytest.raises(NotebookError, match=f"full \\({records} records\\)"):
+        h.notebook.save("ops", None, PERMANENT, "preference", {"preference": "one more"}, "t", [], {}.get)
+    with pytest.raises(NotebookError, match=f"over its {size}-byte limit"):
+        h.notebook.save("ops", "c1", CHAT, "preference", {"preference": "x" * size}, "t", [], {}.get)
+
+
+# ---------- a renamed project: old notebooks are never mixed in, and can be moved on purpose ----------
+def saved_under(deployment, project, users):
+    for user in users:
+        h, _, _ = make_harness(deployment, [], enterprise=project)
+        h.notebook.save(user, None, PERMANENT, "preference", {"preference": f"for {user}"}, "t", [], {}.get)
+
+
+@pytest.mark.parametrize(("old", "users"), [("Old name", ["sara"]), ("Earlier deployment", ["sara", "omar"])])
+def test_a_renamed_project_warns_at_boot_and_rekey_moves_the_notes(deployment, caplog, old, users):
+    saved_under(deployment, old, users)
+    with caplog.at_level("WARNING", logger="kharness"):
+        h, _, _ = make_harness(deployment, [])
+    assert f"{len(users)} permanent notebook(s) belong to the earlier project name {old!r}" in caplog.text
+    assert h.audit.tail(5)[-1]["record"] == {"project": old, "count": len(users)}
+    assert all(h.notebook.notes(u, None) == [] for u in users)
+    assert h.notebook.rekey(old) == len(users)
+    assert [[n.content for n in h.notebook.notes(u, None)] for u in users] == [
+        [{"preference": f"for {u}"}] for u in users
+    ]
+    assert h.notebook.foreign_projects() == {}
+
+
+@pytest.mark.parametrize("old", ["Old name", "Enterprise"])
+def test_rekey_refuses_the_current_name_and_never_overwrites(deployment, old):
+    saved_under(deployment, "Old name", ["sara"])
+    saved_under(deployment, "Enterprise", ["sara"])
+    h, _, _ = make_harness(deployment, [])
+    match = "nothing to move" if old == "Enterprise" else "already have a notebook"
+    with pytest.raises(NotebookError, match=match):
+        h.notebook.rekey(old)
+    assert h.notebook.foreign_projects() == {"Old name": 1}
+
+
+@pytest.mark.parametrize(("field", "value"), [("project", "Another deployment"), ("user", "omar")])
+def test_a_notebook_file_for_another_project_or_user_is_not_read(deployment, field, value):
+    saved_under(deployment, "Enterprise", ["sara"])
+    h, _, _ = make_harness(deployment, [])
+    path = next((h.notebook.root / PERMANENT).glob("*.json"))
+    doc = json.loads(path.read_text())
+    doc["items"][field] = value
+    path.write_text(json.dumps(doc))
+    with pytest.raises(NotebookError, match="belongs to another project or user"):
+        h.notebook.notes("sara", None)
+
+
+@pytest.mark.parametrize("users", [["sara"], ["sara", "omar"]])
+def test_the_rekey_command_moves_notebooks_from_an_earlier_name(tmp_path, deployment, capsys, users):
+    from kharness import cli
+
+    from .test_config import write_config
+
+    p = write_config(tmp_path, deployment, {"id": "ops", "admin": True, "token_sha256": "a" * 64})
+    h = load_config(p)
+    old = Notebook(h.notebook.root, "Old name")
+    for u in users:
+        old.save(u, None, PERMANENT, "preference", {"preference": f"for {u}"}, "t", [], {}.get)
+    cli.main(["rekey-notebook", "--config", str(p), "--from", "Old name"])
+    assert f"moved {len(users)} permanent notebook(s)" in capsys.readouterr().out
+    assert [len(h.notebook.notes(u, None)) for u in users] == [1] * len(users)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["rekey-notebook", "--config", str(p), "--from", "Enterprise"])
+    assert e.value.code == 2 and "nothing to move" in capsys.readouterr().err
