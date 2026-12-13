@@ -104,7 +104,7 @@ jobs:
       - name: container liveness, readiness and UI
         run: |
           H="$(python3 -c "import hashlib;print(hashlib.sha256(b'ci-token').hexdigest())")"
-          docker run -d --name kh -p 8080:8080 -e KHARNESS_ADMIN_TOKEN_SHA256="$H" kharness:repro1
+          docker run -d --name kh --read-only --cap-drop ALL --tmpfs /tmp:mode=1777 --tmpfs /var/lib/kharness:uid=10001,gid=10001,mode=0700 -p 8080:8080 -e KHARNESS_ADMIN_TOKEN_SHA256="$H" kharness:repro1
           for _ in $(seq 1 30); do curl -fs localhost:8080/api/health >/dev/null && break; sleep 1; done
           curl -fsS localhost:8080/api/health
           # no provider key in this job: readiness must say 503, not 200

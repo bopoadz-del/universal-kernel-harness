@@ -321,10 +321,18 @@ Resources:
             AuthorizationConfig:
               AccessPointId: !Ref AccessPoint
               IAM: ENABLED
+        # the root filesystem is read-only: /tmp (HOME, Python's temporary files) is the task's own scratch space
+        - Name: tmp
       ContainerDefinitions:
         - Name: kharness
           Image: !Ref ImageUri
           Essential: true
+          # hardened runtime: nothing in the image can be changed at run time, and the process holds no Linux
+          # capability (it binds 8080, an unprivileged port, as uid 10001)
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            Capabilities:
+              Drop: [ALL]
           PortMappings:
             - ContainerPort: 8080
               Protocol: tcp
@@ -356,6 +364,9 @@ Resources:
           MountPoints:
             - SourceVolume: state
               ContainerPath: /var/lib/kharness
+              ReadOnly: false
+            - SourceVolume: tmp
+              ContainerPath: /tmp
               ReadOnly: false
           LogConfiguration:
             LogDriver: awslogs
