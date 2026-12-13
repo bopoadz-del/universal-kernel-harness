@@ -231,6 +231,20 @@ def test_test_job_runs_pytest_and_the_licence_check() -> None:
     assert "python -m pytest" in runs and "scripts/check_licenses.py" in runs and "pip check" in runs
 
 
+def test_test_job_gates_coverage_and_fails_on_any_warning() -> None:
+    import tomllib
+
+    run = step_with("checks.yml", "test", "python -m pytest")["run"]
+    assert "--cov=kharness" in run
+    m = re.search(r"--cov-fail-under=(\d+)", run)
+    assert m and int(m.group(1)) >= 90, run
+    pytest_cfg = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]
+    assert pytest_cfg["filterwarnings"] == ["error"]  # no ignore entry: a warning is fixed where it starts
+    lock = (ROOT / "requirements-dev.lock").read_text()
+    for pkg in ("pytest-cov", "coverage", "httpx2"):  # httpx2: starlette's TestClient transport, no deprecation
+        assert re.search(rf"^{pkg}==[\w.]+ .*\\\n    --hash=sha256:[0-9a-f]{{64}}", lock, re.M), pkg
+
+
 def test_installs_are_hash_checked() -> None:
     for wf in WORKFLOWS:
         for jid, job in jobs(wf).items():

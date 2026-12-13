@@ -65,7 +65,8 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e .
       - run: python -m pip check
       - run: python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock
-      - run: python -m pytest -q
+      - name: tests, warnings as errors, with the coverage gate
+        run: python -m pytest -q --cov=kharness --cov-report=term --cov-fail-under=93
 
   image:
     runs-on: ubuntu-24.04
