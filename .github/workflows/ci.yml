@@ -5,7 +5,9 @@
 #   lint, test      pypi.org, files.pythonhosted.org (locked, hash-checked wheels only; pip-audit reads the
 #                   vulnerability data from pypi.org's JSON API)
 #   image           registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com (base image by digest),
-#                   pypi.org, files.pythonhosted.org; results.github.com / *.blob.core.windows.net (artifact upload)
+#                   pypi.org, files.pythonhosted.org; results.github.com / *.blob.core.windows.net (artifact upload);
+#                   github.com release downloads (the pinned scanner binary), mirror.gcr.io / ghcr.io (its
+#                   vulnerability database)
 #   live-smoke      api.anthropic.com, api.openai.com, generativelanguage.googleapis.com
 #   deploy          pypi.org, files.pythonhosted.org, artifact download (as image),
 #                   sts/ecr/api.ecr/ec2/ssm/cloudformation/ecs.<region>.amazonaws.com,
@@ -105,11 +107,14 @@ jobs:
           kharness eval --config deploy/harness.json --questions example/questions.json --min-score 0.75 --report eval-report.json
 
   deploy:
-    # deploys only after the lint, test and image jobs (checks) and the real-model smoke and scored eval
+    # deploys only after the lint, test and image jobs (checks, whose image job also scans the image for fixable
+    # HIGH/CRITICAL vulnerabilities and reports image_scan == passed) and the real-model smoke and scored eval
     # (live-smoke) pass, on a push to main, in this same run. have_aws requires provider keys, so live-smoke always
     # runs when a deploy can.
     needs: [gate, checks, live-smoke]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gate.outputs.have_aws == 'true'
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gate.outputs.have_aws == 'true'
+      && needs.checks.outputs.image_scan == 'passed'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: production

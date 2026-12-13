@@ -42,6 +42,8 @@ jobs:
 
   deploy:
     needs: [checks]
+    # the image job's vulnerability scan must have passed (no fixable HIGH or CRITICAL vulnerability)
+    if: needs.checks.outputs.image_scan == 'passed'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: production

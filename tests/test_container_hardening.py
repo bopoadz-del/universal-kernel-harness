@@ -27,7 +27,7 @@ _CfnLoader.add_multi_constructor("!", _tag)
 
 
 def _task_definition(text: str) -> dict[str, Any]:
-    doc = yaml.load(text, Loader=_CfnLoader)  # noqa: S506 - a SafeLoader subclass
+    doc = yaml.load(text, Loader=_CfnLoader)
     (td,) = [r for r in doc["Resources"].values() if r["Type"] == "AWS::ECS::TaskDefinition"]
     return td["Properties"]
 
