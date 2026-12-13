@@ -56,7 +56,7 @@ def test_scope_check_retry_then_answer(deployment):
     ("tool", "args", "needle"),
     [
         ("call_formula", {"name": "enterprise.net_margin", "inputs": [1, 2]}, "inputs must be a JSON object"),
-        ("read_rows", {"file_id": FID, "where": ["region", "Riyadh"]}, "where must be a JSON object"),
+        ("read_rows", {"file_id": FID, "where": ["region", "North"]}, "where must be a JSON object"),
         ("read_rows", {"file_id": FID, "limit": "5"}, "limit must be a JSON integer"),
         ("read_rows", {"file_id": 7}, "file_id must be a JSON string"),
         ("grep", {"pattern": "x", "file_ids": "abc"}, "file_ids must be a JSON array"),

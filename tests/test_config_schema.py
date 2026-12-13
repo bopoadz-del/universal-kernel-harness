@@ -208,7 +208,7 @@ def test_a_full_session_never_writes_into_data_dir(deployment):
         "name": "cost_ratio",
         "quantity": "cost_ratio",
         "unit": "ratio",
-        "inputs": [{"name": "spend", "unit": "SAR"}, {"name": "budget", "unit": "SAR"}],
+        "inputs": [{"name": "spend", "unit": "USD"}, {"name": "budget", "unit": "USD"}],
         "expression": "spend / budget",
         "tests": [{"inputs": {"spend": 50, "budget": 100}, "expected": 0.5}],
     }

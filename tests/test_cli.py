@@ -73,7 +73,7 @@ def test_smoke_through_main(deployment, monkeypatch, capsys):
     h, _, _ = make_harness(deployment, margin_script())
     monkeypatch.setattr(cli, "load_config", lambda path: h)
     with pytest.raises(SystemExit) as e:
-        cli.main(["smoke", "--user", "sara", "--question", "What was Riyadh's net margin in October?"])
+        cli.main(["smoke", "--user", "sara", "--question", "What was North's net margin in October?"])
     assert e.value.code == 0 and "PASS" in capsys.readouterr().out
     with pytest.raises(SystemExit) as e:
         cli.main(["smoke", "--user", "nobody", "--question", "q"])
@@ -87,7 +87,7 @@ def write_questions(tmp_path, questions):
 
 
 def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
-    script = [*margin_script(), SCOPE_OK, "Riyadh net margin was 31%.", '{"in_scope": false, "reason": "food"}']
+    script = [*margin_script(), SCOPE_OK, "North net margin was 31%.", '{"in_scope": false, "reason": "food"}']
     h, _main, _ = make_harness(deployment, script)
     monkeypatch.setattr(cli, "load_config", lambda path: h)
     qs = write_questions(
@@ -95,10 +95,10 @@ def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
         [
             {
                 "id": "good",
-                "question": "Riyadh net margin?",
-                "expect": {"figures": ["25%", "1.2 million"], "contains": ["Riyadh"]},
+                "question": "North net margin?",
+                "expect": {"figures": ["25%", "1.2 million"], "contains": ["North"]},
             },
-            {"id": "invented", "question": "Riyadh net margin again?", "expect": {"figures": ["25%"]}},
+            {"id": "invented", "question": "North net margin again?", "expect": {"figures": ["25%"]}},
             {"id": "recipe", "question": "Lasagne?", "expect": {"declined": True}},
         ],
     )
@@ -114,7 +114,7 @@ def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
 def test_eval_fails_below_pass_mark_and_restricts_to_one_model(tmp_path, deployment, monkeypatch, capsys):
     h, main, _ = make_harness(deployment, [SCOPE_OK, "I cannot find that."])
     monkeypatch.setattr(cli, "load_config", lambda path: h)
-    qs = write_questions(tmp_path, [{"question": "Riyadh revenue?", "expect": {"figures": ["1,200,000"]}}])
+    qs = write_questions(tmp_path, [{"question": "North revenue?", "expect": {"figures": ["1,200,000"]}}])
     with pytest.raises(SystemExit) as e:
         cli.main(["eval", "--questions", str(qs), "--model", "local-main"])
     out = capsys.readouterr().out

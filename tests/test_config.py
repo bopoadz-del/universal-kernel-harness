@@ -68,13 +68,13 @@ def test_provider_config_available():
 def test_smoke_passes_on_verified_answer_and_fails_on_invented_figure(deployment, monkeypatch, capsys):
     h, _, _ = make_harness(deployment, margin_script())
     monkeypatch.setattr(cli, "load_config", lambda path: h)
-    assert cli.smoke("unused.json", "sara", "What was Riyadh's net margin in October?", False) == 0
+    assert cli.smoke("unused.json", "sara", "What was North's net margin in October?", False) == 0
     out = capsys.readouterr().out
     assert "PASS" in out and "providers ready" in out
 
-    h2, _, _ = make_harness(deployment, [SCOPE_OK, "Riyadh net margin was 31%."])
+    h2, _, _ = make_harness(deployment, [SCOPE_OK, "North net margin was 31%."])
     monkeypatch.setattr(cli, "load_config", lambda path: h2)
-    assert cli.smoke("unused.json", "sara", "What was Riyadh's net margin in October?", False) == 1
+    assert cli.smoke("unused.json", "sara", "What was North's net margin in October?", False) == 1
     assert "failed verification" in capsys.readouterr().out
 
 

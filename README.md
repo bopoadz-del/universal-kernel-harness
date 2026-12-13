@@ -172,7 +172,7 @@ Every figure in an answer must be followed by a `[[src:...]]` or `[[calc:...]]` 
 | `k`, `K` | 1e3 | glued to the figure (`1.2k`) or next to a currency |
 | `M` | 1e6 | glued to the figure (`3M`) or next to a currency |
 | `B` | 1e9 | glued to the figure (`2B`) or next to a currency |
-| `MM`, `m`, `b` | 1e6, 1e6, 1e9 | only next to a currency code or symbol (`USD 5MM`, `$5m`, `5MM USD`, `SAR 2b`) |
+| `MM`, `m`, `b` | 1e6, 1e6, 1e9 | only next to a currency code or symbol (`USD 5MM`, `$5m`, `5MM USD`, `EUR 2b`) |
 | `L`, `lac`, `lacs` (any case for `lac`) | 1e5 (lakh) | only next to a currency code or symbol (`INR 5 L`, `₹5L`, `INR 5 lac`) |
 | `Cr`, `cr`, `CR` | 1e7 (crore) | only next to a currency code or symbol (`INR 2 Cr`, `₹2Cr`) |
 
@@ -189,12 +189,12 @@ Number words take the same scales (`two lakh`, `twelve thousand`). Lower-case `m
 | a formula result whose output unit is `ratio`, `fraction`, `proportion` or `decimal`, or a cell whose column header names one of these | value × 100 | value | 0.25: `25%` or `0.25`; never `0.25%` or `25` |
 | a spreadsheet cell displayed as a percent: an XLSX number format with an unquoted `%` (`0%`, `0.0%`) | value × 100 | value | 0.25: `25%` or `0.25`; never `0.25%` or `25` |
 | a formula result whose output unit names percent (`%`, `percent`, `pct`, `pp`), or a cell (CSV, TSV, or XLSX without a percent number format) whose column header has a `%` sign (`Margin %`, `Growth (%)`) or names `percent`, `pct` or `pp` | value | value | 12.5: `12.5%`; never `1250%` or `0.125%` |
-| a value of any other named unit (`SAR`, `kg`) | never | value | |
+| a value of any other named unit (`EUR`, `kg`) | never | value | |
 | a value with no unit | value | value | |
 
 The catalogue records each cell's display: `read_rows` returns `"display": "percent"` on a cell whose XLSX number format shows it as a percent (the stored fraction × 100). A `%` in a column header is a unit, not a display format: the cell holds the percent as written. A `%` that is quoted or escaped in an XLSX number format (`0"%"`) is a literal character and does not mark the cell.
 
-**Figures from the question.** A figure in the answer is exempt when the question contains the same numeric value at the same magnitude (scale applied: `2.1 billion` and `2,100,000,000` are the same, `5` and `5 million` are not; `-5` is not `5`). A currency or unit (including `%`) must also match only when both the question's figure and the answer's figure carry one: `1,200 SAR` never restates `1,200 USD`, but `1,200 SAR` restates `1,200 units` or a bare `1,200`. Plain trailing words (nouns) do not matter: `5 sites` restates `5 projects`, and count words (`units`, `items`, `people`, `staff`, `pieces`) are nouns, not units. A figure whose magnitude is unknown (a scale-like word, such as `5 Cr` with no currency) is exempt only when the question states it in exactly the same words.
+**Figures from the question.** A figure in the answer is exempt when the question contains the same numeric value at the same magnitude (scale applied: `2.1 billion` and `2,100,000,000` are the same, `5` and `5 million` are not; `-5` is not `5`). A currency or unit (including `%`) must also match only when both the question's figure and the answer's figure carry one: `1,200 EUR` never restates `1,200 USD`, but `1,200 EUR` restates `1,200 units` or a bare `1,200`. Plain trailing words (nouns) do not matter: `5 sites` restates `5 projects`, and count words (`units`, `items`, `people`, `staff`, `pieces`) are nouns, not units. A figure whose magnitude is unknown (a scale-like word, such as `5 Cr` with no currency) is exempt only when the question states it in exactly the same words.
 
 A crash during a state write leaves the previous file intact (the rename is atomic).
 

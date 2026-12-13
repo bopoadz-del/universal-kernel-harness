@@ -19,7 +19,7 @@ DRAFT = {
     "name": "cost_ratio",
     "quantity": "cost_ratio",
     "unit": "ratio",
-    "inputs": [{"name": "spend", "unit": "SAR"}, {"name": "budget", "unit": "SAR"}],
+    "inputs": [{"name": "spend", "unit": "USD"}, {"name": "budget", "unit": "USD"}],
     "expression": "spend / budget",
     "tests": [{"inputs": {"spend": 50, "budget": 100}, "expected": 0.5}],
 }
@@ -85,10 +85,10 @@ def test_kernel_routes(deployment):
             (
                 "propose_kernel",
                 {
-                    "name": "riyadh_margin",
-                    "purpose": "Riyadh monthly margin",
+                    "name": "north_margin",
+                    "purpose": "North monthly margin",
                     "when_to_use": "monthly review",
-                    "steps": ["read Riyadh row", "call enterprise.net_margin"],
+                    "steps": ["read North row", "call enterprise.net_margin"],
                     "examples": [
                         {
                             "formula": "enterprise.net_margin",
@@ -104,14 +104,14 @@ def test_kernel_routes(deployment):
     c, h, _ = client(deployment, script)
     assert c.post("/api/ask", headers=SARA, json={"question": "Save a kernel"}).status_code == 200
     k = c.get("/api/kernels", headers=SARA).json()
-    assert [d["name"] for d in k["drafts"]] == ["riyadh_margin"] and "riyadh_margin" not in str(k["kernels"])
-    assert c.post("/api/kernels/riyadh_margin/approve", headers=OMAR).status_code == 400  # not omar's
-    ok = c.post("/api/kernels/riyadh_margin/approve", headers=SARA)
+    assert [d["name"] for d in k["drafts"]] == ["north_margin"] and "north_margin" not in str(k["kernels"])
+    assert c.post("/api/kernels/north_margin/approve", headers=OMAR).status_code == 400  # not omar's
+    ok = c.post("/api/kernels/north_margin/approve", headers=SARA)
     assert ok.status_code == 200 and ok.json()["approval_hash"]
-    assert "riyadh_margin" in [x["name"] for x in c.get("/api/kernels", headers=SARA).json()["kernels"]]
+    assert "north_margin" in [x["name"] for x in c.get("/api/kernels", headers=SARA).json()["kernels"]]
     assert c.post("/api/kernels/nope/retire", headers=SARA).status_code == 400
-    r = c.post("/api/kernels/riyadh_margin/retire", headers=SARA)
-    assert r.json() == {"name": "riyadh_margin", "status": "retired"}
+    r = c.post("/api/kernels/north_margin/retire", headers=SARA)
+    assert r.json() == {"name": "north_margin", "status": "retired"}
     kinds = [e["kind"] for e in h.audit.tail(10)]
     assert "kernel_approved" in kinds and "kernel_retired" in kinds
 
@@ -166,7 +166,7 @@ def test_review_route_admin_only(deployment):
         DRAFT,
         name="my_margin",
         quantity="my_margin",
-        inputs=[{"name": "revenue", "unit": "SAR"}, {"name": "cost", "unit": "SAR"}],
+        inputs=[{"name": "revenue", "unit": "USD"}, {"name": "cost", "unit": "USD"}],
         expression="(revenue - cost) / revenue",
         tests=[{"inputs": {"revenue": 100, "cost": 75}, "expected": 0.25}],
     )
@@ -187,7 +187,7 @@ def test_admin_publish_formula_reverifies_kernels(deployment):
         "name": "net_margin",
         "quantity": "net_margin",
         "unit": "ratio",
-        "inputs": [{"name": "revenue", "unit": "SAR", "min": 0}, {"name": "cost", "unit": "SAR", "min": 0}],
+        "inputs": [{"name": "revenue", "unit": "USD", "min": 0}, {"name": "cost", "unit": "USD", "min": 0}],
         "expression": "(revenue - cost) / revenue * 100",
         "tests": [{"inputs": {"revenue": 100, "cost": 75}, "expected": 25}],
     }
@@ -205,7 +205,7 @@ def test_admin_publish_formula_reverifies_kernels(deployment):
 
 def test_ask_route_and_error_mapping(deployment):
     c, _h, main = client(deployment, margin_script())
-    r = c.post("/api/ask", headers=SARA, json={"question": "What was Riyadh's net margin in October?"})
+    r = c.post("/api/ask", headers=SARA, json={"question": "What was North's net margin in October?"})
     assert r.status_code == 200 and r.json()["removed"] == [] and r.json()["audit_hash"]
     assert c.post("/api/ask", headers=SARA, json={"question": "   "}).status_code == 422
     assert c.post("/api/ask", headers=SARA, json={"question": "q", "conversation_id": "../x"}).status_code == 422

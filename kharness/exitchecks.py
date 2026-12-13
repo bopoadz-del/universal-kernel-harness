@@ -76,7 +76,7 @@ SCALE_WORDS: dict[str, float] = {
 }
 # Single-letter scales, case-sensitive: a scale when glued to the figure (1.2k, 3M, 2B), or next to a currency.
 SCALE_LETTERS: dict[str, float] = {"k": 1e3, "K": 1e3, "M": 1e6, "B": 1e9}
-# Scales only next to a currency (USD 5MM, $5m, SAR 2b, 5MM USD). Elsewhere "5 m" (spaced) is metres, while a glued
+# Scales only next to a currency (USD 5MM, $5m, EUR 2b, 5MM USD). Elsewhere "5 m" (spaced) is metres, while a glued
 # "5m", "MM" and "b" are ambiguous, so the figure cannot be verified. Lower-case "mm" is always millimetres.
 # After a currency code or symbol, "L" is lakh (INR 5 L, ₹5L) and "Cr" crore (INR 2 Cr); anywhere else a glued "5L"
 # (lakh or litres) is ambiguous and fails closed, a spaced "5 L" is litres and "5 Cr" fails closed.
@@ -316,7 +316,7 @@ class Figure:
     # such a figure never matches any source value
     unverifiable: str = ""
 
-    # the currency or unit stated with the figure ("SAR", "$", "%", "kg"), normalised; None for a bare figure or a
+    # the currency or unit stated with the figure ("EUR", "$", "%", "kg"), normalised; None for a bare figure or a
     # plain trailing noun ("5 projects", "1,200 units")
     unit: str | None = None
     # the word after the figure is a plain noun ("projects"): unknown to the scale and unit lists, so the figure
@@ -353,7 +353,7 @@ def in_question(fig: Figure, question_figures: list[Figure]) -> bool:
 
     Exempt when the question holds the same numeric value at the same magnitude (scale applied: "2.1 billion" and
     "2,100,000,000" are the same, "5" and "5 million" are not). A currency or unit must also be the same only when
-    both the question's figure and the answer's figure carry one ("1,200 SAR" never restates "1,200 USD"); one side
+    both the question's figure and the answer's figure carry one ("1,200 EUR" never restates "1,200 USD"); one side
     with a currency or unit and the other without is still the same figure. Plain trailing words (nouns) never
     matter: "5 sites" restates "5 projects". A figure whose magnitude is unknown (an unrecognised scale-like word,
     as in "5 Cr" with no currency) is exempt only when the question states it in exactly the same words.
@@ -510,7 +510,7 @@ def find_figures(
         if closed and not opened:  # "5)" closes a parenthesis, it is not part of the figure
             num_end = m.start("close")
             closed = False
-        if opened and not closed:  # "(5 SAR" opens one
+        if opened and not closed:  # "(5 EUR" opens one
             start = m.start("open") + 1
         end = num_end
         percent = bool(m.group("pct")) and num_end == (m.start("pct") if m.group("pct") else -1)

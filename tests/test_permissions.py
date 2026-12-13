@@ -117,7 +117,7 @@ def test_file_without_rule_is_admin_only(tmp_path):
 
 def test_api_hides_nested_restricted_file_and_lists_unruled_files_for_admins(deployment):
     (deployment / "files" / "hr" / "payroll" / "2026").mkdir(parents=True)
-    (deployment / "files" / "hr" / "payroll" / "2026" / "oct.csv").write_text("employee,salary_sar\nA,50000\n")
+    (deployment / "files" / "hr" / "payroll" / "2026" / "oct.csv").write_text("employee,salary\nA,50000\n")
     (deployment / "files" / "stray.csv").write_text("a,b\n1,2\n")
     rules = json.loads((deployment / "permissions.json").read_text())
     rules["*"] = EVERYONE

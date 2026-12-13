@@ -63,8 +63,8 @@ def test_pattern_length_is_capped(sandbox):
 
 
 def test_ordinary_grep_still_finds_values(sandbox):
-    hits = sandbox.grep("riyadh")
-    assert hits and hits[0]["value"] == "Riyadh" and hits[0]["pointer"]
+    hits = sandbox.grep("north")
+    assert hits and hits[0]["value"] == "North" and hits[0]["pointer"]
 
 
 def test_catastrophic_grep_from_the_model_is_a_tool_error(deployment, monkeypatch):

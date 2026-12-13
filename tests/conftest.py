@@ -31,8 +31,8 @@ class ScriptedAdapter:
         return ModelResponse(text="", tool_calls=calls, usage=Usage(10, 5), model=model, provider="scripted")
 
 
-SALES_CSV = "region,month,revenue_sar,cost_sar\nRiyadh,2026-10,1200000,900000\nJeddah,2026-10,800000,500000\n"
-HR_CSV = "employee,salary_sar\nA,50000\n"
+SALES_CSV = "region,month,revenue,cost\nNorth,2026-10,1200000,900000\nSouth,2026-10,800000,500000\n"
+HR_CSV = "employee,salary\nA,50000\n"
 
 FORMULAS = [
     {
@@ -40,7 +40,7 @@ FORMULAS = [
         "namespace": "enterprise",
         "quantity": "net_margin",
         "unit": "ratio",
-        "inputs": [{"name": "revenue", "unit": "SAR", "min": 0}, {"name": "cost", "unit": "SAR", "min": 0}],
+        "inputs": [{"name": "revenue", "unit": "USD", "min": 0}, {"name": "cost", "unit": "USD", "min": 0}],
         "expression": "(revenue - cost) / revenue",
         "tests": [{"inputs": {"revenue": 100, "cost": 75}, "expected": 0.25}],
         "author": "finance",

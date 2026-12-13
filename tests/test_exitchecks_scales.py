@@ -68,7 +68,7 @@ SCALED = [
     ("$5MM", "million"),
     ("5MM USD", "million"),
     ("$5m", "million"),
-    ("SAR 5 M", "million"),
+    ("EUR 5 M", "million"),
     ("5 crore", "crore"),
     ("5 crores", "crore"),
     ("5 billion", "billion"),
@@ -126,8 +126,8 @@ def test_unknown_word_next_to_a_figure_fails_closed(cells, figure):
     "answer",
     [
         "It was 5 [[src:{p}]].",
-        "It was 5 SAR [[src:{p}]].",
-        "It was SAR 5 [[src:{p}]].",
+        "It was 5 EUR [[src:{p}]].",
+        "It was EUR 5 [[src:{p}]].",
         "It was 5 units [[src:{p}]].",
         "It was 5 m [[src:{p}]] wide.",  # spaced m is metres
         "It was 5 mm [[src:{p}]] thick.",  # lower-case mm is millimetres, never millions
@@ -148,7 +148,7 @@ def test_untagged_figure_with_unknown_word_still_reports_no_source(cells):
 def _margin_call(reg):
     return reg.call(
         "enterprise.net_margin",
-        {"revenue": {"value": 1200000, "unit": "SAR"}, "cost": {"value": 900000, "unit": "SAR"}},
+        {"revenue": {"value": 1200000, "unit": "USD"}, "cost": {"value": 900000, "unit": "USD"}},
         "sara",
     )
 
@@ -172,15 +172,15 @@ def test_percent_of_a_value_in_another_unit_never_matches(cells):
                 "name": "total",
                 "namespace": "enterprise",
                 "quantity": "total",
-                "unit": "SAR",
-                "inputs": [{"name": "a", "unit": "SAR"}],
+                "unit": "EUR",
+                "inputs": [{"name": "a", "unit": "EUR"}],
                 "expression": "a",
                 "tests": [{"inputs": {"a": 25}, "expected": 25}],
                 "author": "finance",
             }
         ]
     )
-    rec = reg.call("enterprise.total", {"a": {"value": 25, "unit": "SAR"}}, "sara")
+    rec = reg.call("enterprise.total", {"a": {"value": 25, "unit": "EUR"}}, "sara")
     assert run(cells, f"Total 25 [[calc:{rec.id}]].", {rec.id}).removed == []
     assert run(cells, f"Total 25% [[calc:{rec.id}]].", {rec.id}).removed
 
@@ -211,7 +211,7 @@ def test_figure_matches_takes_a_single_reading_per_unit():
     assert figure_matches(bare, 25, "ratio") and not figure_matches(bare, 0.25, "ratio")
     assert figure_matches(pct, 25, "percent") and not figure_matches(pct, 0.25, "percent")
     assert figure_matches(pct, 25, "margin %") and not figure_matches(pct, 0.25, "margin %")
-    assert not figure_matches(pct, 25, "SAR") and not figure_matches(pct, 0.25, "SAR")
+    assert not figure_matches(pct, 25, "EUR") and not figure_matches(pct, 0.25, "EUR")
     assert figure_matches(pct, 25, None) and not figure_matches(pct, 0.25, None)
 
 

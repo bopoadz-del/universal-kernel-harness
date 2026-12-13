@@ -9,7 +9,7 @@ def ent(name="net_margin", quantity="net_margin", expr="(revenue - cost) / reven
         "enterprise",
         quantity,
         "ratio",
-        [FormulaInput("revenue", "SAR", 0), FormulaInput("cost", "SAR", 0)],
+        [FormulaInput("revenue", "USD", 0), FormulaInput("cost", "USD", 0)],
         expr,
         [FormulaTest({"revenue": 100, "cost": 75}, 0.25)],
         "fin",
@@ -20,19 +20,19 @@ def test_save_and_call_with_units_and_ranges():
     r = FormulaRegistry()
     r.save(ent())
     rec = r.call(
-        "enterprise.net_margin", {"revenue": {"value": 200, "unit": "SAR"}, "cost": {"value": 150, "unit": "SAR"}}, "u1"
+        "enterprise.net_margin", {"revenue": {"value": 200, "unit": "USD"}, "cost": {"value": 150, "unit": "USD"}}, "u1"
     )
     assert rec.output == 0.25 and rec.id in r.calls
     with pytest.raises(FormulaError, match="unit"):
         r.call(
             "enterprise.net_margin",
-            {"revenue": {"value": 200, "unit": "USD"}, "cost": {"value": 1, "unit": "SAR"}},
+            {"revenue": {"value": 200, "unit": "EUR"}, "cost": {"value": 1, "unit": "USD"}},
             "u1",
         )
     with pytest.raises(FormulaError, match="minimum"):
         r.call(
             "enterprise.net_margin",
-            {"revenue": {"value": -5, "unit": "SAR"}, "cost": {"value": 1, "unit": "SAR"}},
+            {"revenue": {"value": -5, "unit": "USD"}, "cost": {"value": 1, "unit": "USD"}},
             "u1",
         )
 
@@ -67,7 +67,7 @@ def test_user_formula_calls_enterprise_and_collision_tiers():
         "user.u1",
         "margin_percent",
         "%",
-        [FormulaInput("revenue", "SAR"), FormulaInput("cost", "SAR")],
+        [FormulaInput("revenue", "USD"), FormulaInput("cost", "USD")],
         "enterprise.net_margin(revenue=revenue, cost=cost) * 100",
         [FormulaTest({"revenue": 100, "cost": 75}, 25.0)],
         "u1",
@@ -81,7 +81,7 @@ def test_user_formula_calls_enterprise_and_collision_tiers():
     with pytest.raises(FormulaError, match="tier 1"):
         r.save(
             Formula(
-                "net_margin", "user.u1", "x", "ratio", [FormulaInput("a", "SAR")], "a", [FormulaTest({"a": 1}, 1)], "u1"
+                "net_margin", "user.u1", "x", "ratio", [FormulaInput("a", "USD")], "a", [FormulaTest({"a": 1}, 1)], "u1"
             )
         )
     with pytest.raises(FormulaError, match="tier 2"):
@@ -91,7 +91,7 @@ def test_user_formula_calls_enterprise_and_collision_tiers():
                 "user.u1",
                 "net_margin",
                 "ratio",
-                [FormulaInput("a", "SAR")],
+                [FormulaInput("a", "USD")],
                 "a",
                 [FormulaTest({"a": 1}, 1)],
                 "u1",
@@ -106,8 +106,8 @@ def test_enterprise_publish_suspends_colliding_user_formula():
             "gross",
             "user.u1",
             "gross_profit",
-            "SAR",
-            [FormulaInput("a", "SAR"), FormulaInput("b", "SAR")],
+            "USD",
+            [FormulaInput("a", "USD"), FormulaInput("b", "USD")],
             "a - b",
             [FormulaTest({"a": 3, "b": 1}, 2)],
             "u1",
@@ -118,8 +118,8 @@ def test_enterprise_publish_suspends_colliding_user_formula():
             "gross_profit",
             "enterprise",
             "gross_profit",
-            "SAR",
-            [FormulaInput("rev", "SAR"), FormulaInput("cogs", "SAR")],
+            "USD",
+            [FormulaInput("rev", "USD"), FormulaInput("cogs", "USD")],
             "rev - cogs",
             [FormulaTest({"rev": 3, "cogs": 1}, 2)],
             "fin",
@@ -170,7 +170,7 @@ def test_huge_input_is_refused_at_call_time():
     with pytest.raises(FormulaError, match="magnitude"):
         r.call(
             "enterprise.net_margin",
-            {"revenue": {"value": 10**30, "unit": "SAR"}, "cost": {"value": 1, "unit": "SAR"}},
+            {"revenue": {"value": 10**30, "unit": "USD"}, "cost": {"value": 1, "unit": "USD"}},
             "u",
         )
     with pytest.raises(FormulaError, match="inputs must be an object"):
@@ -210,7 +210,7 @@ def test_saved_user_formula_failing_recheck_is_suspended_not_fatal():
         "user.u1",
         "pct",
         "%",
-        [FormulaInput("revenue", "SAR")],
+        [FormulaInput("revenue", "USD")],
         "enterprise.net_margin(revenue=revenue, cost=0) * 100",
         [FormulaTest({"revenue": 100}, 100)],
         "u1",

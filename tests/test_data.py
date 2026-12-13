@@ -22,7 +22,7 @@ def test_ingest_permissions_and_failures(deployment):
     assert c.can_read(orphan.file_id, "omar", set(), admin=True)
     sales = next(e for e in c.entries.values() if e.path.endswith("sales.csv"))
     assert sales.date_range is None or sales.date_range
-    assert sales.sheets[0]["columns"] == ["region", "month", "revenue_sar", "cost_sar"]
+    assert sales.sheets[0]["columns"] == ["region", "month", "revenue", "cost"]
     assert c.permitted("sara", {"finance"}) == {sales.file_id}
 
 
@@ -65,15 +65,15 @@ def test_exit_checks(deployment):
     c.ingest_all()
     sb = Sandbox(c, "sara", {"finance"})
     fid = c.file_id_for("finance/sales.csv")
-    rows = sb.read_rows(fid, where={"region": "Riyadh"})
-    ptr = rows["rows"][0]["revenue_sar"]["pointer"]
+    rows = sb.read_rows(fid, where={"region": "North"})
+    ptr = rows["rows"][0]["revenue"]["pointer"]
     reg = FormulaRegistry()
     ans = (
-        f"Riyadh revenue was 1,200,000 SAR [[src:{ptr}]]. Jeddah was 800,000 SAR. "
-        f"Cost was 999 [[src:{rows['rows'][0]['cost_sar']['pointer']}]]. Made up 5 [[src:{fid}@deadbeef:Sheet1!Z9]]."
+        f"North revenue was 1,200,000 USD [[src:{ptr}]]. South was 800,000 USD. "
+        f"Cost was 999 [[src:{rows['rows'][0]['cost']['pointer']}]]. Made up 5 [[src:{fid}@deadbeef:Sheet1!Z9]]."
     )
     out = check_answer(ans, "What was revenue in 2026-10?", sb.evidence, reg, set(), c, "sara", {"finance"})
-    assert "1,200,000 SAR [1]" in out.text
+    assert "1,200,000 USD [1]" in out.text
     assert [r["figure"] for r in out.removed] == ["800,000", "999", "5"]
     assert out.sources[0]["path"] == "finance/sales.csv"
     assert not out.passed
@@ -88,7 +88,7 @@ def test_exit_checks_calc_and_percent(deployment):
     reg.load(FORMULAS)
     rec = reg.call(
         "enterprise.net_margin",
-        {"revenue": {"value": 1200000, "unit": "SAR"}, "cost": {"value": 900000, "unit": "SAR"}},
+        {"revenue": {"value": 1200000, "unit": "USD"}, "cost": {"value": 900000, "unit": "USD"}},
         "sara",
     )
     sb = Sandbox(c, "sara", {"finance"})
