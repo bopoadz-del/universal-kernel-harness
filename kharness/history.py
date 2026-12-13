@@ -28,7 +28,11 @@ class ConversationStore:
 
     - each conversation keeps at most ``max_turns`` turns (a turn is one question and its answer; older turns drop),
     - each user keeps at most ``max_conversations`` conversations (the least recently used one is evicted),
-    - a conversation idle for longer than ``ttl_seconds`` is dropped the next time the store is touched.
+    - a conversation idle for longer than ``ttl_seconds`` is dropped the next time the store is touched,
+    - ``end`` drops a conversation when its user ends it.
+
+    ``on_drop(user_id, conversation_id)`` is called for every conversation that ends (expired, evicted or ended), so
+    what lives only as long as the conversation (its chat notebook) goes with it.
     """
 
     def __init__(
@@ -37,6 +41,7 @@ class ConversationStore:
         max_conversations: int = 50,
         ttl_seconds: float = 86_400.0,
         clock: Callable[[], float] = time.monotonic,
+        on_drop: Callable[[str, str], None] | None = None,
     ) -> None:
         if max_turns < 1 or max_conversations < 1 or ttl_seconds <= 0:
             raise ValueError("conversation limits must be positive")
@@ -44,6 +49,7 @@ class ConversationStore:
         self.max_conversations = max_conversations
         self.ttl_seconds = ttl_seconds
         self.clock = clock
+        self.on_drop = on_drop
         self._users: dict[str, OrderedDict[str, tuple[float, list[Turn]]]] = {}
         self._lock = threading.Lock()
 
@@ -52,6 +58,7 @@ class ConversationStore:
             convs = self._users[user]
             for cid in [c for c, (seen, _) in convs.items() if now - seen > self.ttl_seconds]:
                 del convs[cid]
+                self._dropped(user, cid)
             if not convs:
                 del self._users[user]
 
@@ -89,7 +96,22 @@ class ConversationStore:
             turns = [*turns, Turn(question, answer, frozenset(data_classes))][-self.max_turns :]
             convs[conversation_id] = (now, turns)
             while len(convs) > self.max_conversations:
-                convs.popitem(last=False)
+                evicted, _ = convs.popitem(last=False)
+                self._dropped(user_id, evicted)
+
+    def _dropped(self, user_id: str, conversation_id: str) -> None:
+        if self.on_drop is not None:
+            self.on_drop(user_id, conversation_id)
+
+    def end(self, user_id: str, conversation_id: str) -> bool:
+        """End a conversation now: its turns are dropped and ``on_drop`` runs. True when it was still kept."""
+        with self._lock:
+            convs = self._users.get(user_id, OrderedDict())
+            kept = convs.pop(conversation_id, None) is not None
+            if not convs:
+                self._users.pop(user_id, None)
+            self._dropped(user_id, conversation_id)
+            return kept
 
     def conversations(self, user_id: str) -> list[str]:
         with self._lock:

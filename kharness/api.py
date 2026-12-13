@@ -16,7 +16,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -65,9 +66,12 @@ def security_headers(request: Request, csp: str) -> dict[str, str]:
     return headers
 
 
+CONVERSATION_ID = {"min_length": 1, "max_length": 64, "pattern": r"^[A-Za-z0-9._-]+$"}
+
+
 class AskBody(BaseModel):
     question: str
-    conversation_id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")] = "default"
+    conversation_id: Annotated[str, Field(**CONVERSATION_ID)] = "default"
 
 
 class DrawingBody(BaseModel):
@@ -351,6 +355,23 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
                 502, {"message": "every approved model failed; nothing was answered", "failures": exc.failures}
             ) from None
         return asdict(r)
+
+    @app.get("/api/notebook")
+    def notebook(
+        conversation_id: Annotated[str, Query(**CONVERSATION_ID)] = "default", u: User = Depends(user)
+    ) -> dict:
+        """What the model's notebook holds for this user: the permanent notes and this chat's notes."""
+        return {
+            scope: [n.view() for n in harness.notebook.notes(u.id, conversation_id, (scope,))]
+            for scope in ("permanent", "chat")
+        }
+
+    @app.delete("/api/conversations/{conversation_id}")
+    def end_conversation(
+        conversation_id: Annotated[str, PathParam(**CONVERSATION_ID)], u: User = Depends(user)
+    ) -> dict:
+        """End a chat: its history and chat notes are dropped; the permanent notebook stays."""
+        return {"ended": harness.end_conversation(u, conversation_id)}
 
     @app.post("/api/drawings/read")
     def read_drawing(body: DrawingBody, u: User = Depends(rate_limited)) -> dict:

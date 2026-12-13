@@ -37,7 +37,9 @@ See figure_matches.
 
 Each figure must be followed, within a short gap that holds no other figure, by a [[src:POINTER]] or
 [[calc:CALL_ID]] tag that this session really produced, for a file the user can still read, and whose value matches
-within half a unit of the figure's last written digit.
+within half a unit of the figure's last written digit. The one other source is the user's own figure: a
+[[note:NOTE_ID]] tag naming a live user_choice note in this user's notebook (``user_choices``), whose chosen value
+matches. Any other note is context, never evidence, so a [[note:...]] tag on it verifies nothing.
 Exempt: figures the question itself contains (see in_question: the same numeric value at the same magnitude; a
 currency or unit must match only when both carry one; trailing nouns never matter), valid ISO dates (2026-10-31) and
 year-months (2026-10), period labels (Q3, H1, FY2026), ordinals (3rd), list markers numbered 1, 2, 3 at line starts,
@@ -58,7 +60,7 @@ from .formulas import CallRecord, FormulaRegistry
 from .iso4217 import CODES as ISO_CODES
 from .sandbox import Evidence
 
-TAG = re.compile(r"\[\[(src|calc):([^\]]+)\]\]")
+TAG = re.compile(r"\[\[(src|calc|note):([^\]]+)\]\]")
 GAP = 16  # characters allowed between a figure and its tag (a unit, a currency code, a table bar)
 
 # Scale words, compared case-insensitively. A figure with one of these states base * scale, and only that.
@@ -807,6 +809,7 @@ def check_answer(
     user_id: str,
     groups: set[str],
     admin: bool = False,
+    user_choices: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> CheckedAnswer:
     known_ids = set(evidence.values) | set(evidence.files)
     question_figures = find_figures(question)
@@ -840,6 +843,23 @@ def check_answer(
                 evidence.labels.get(ref),
                 ref in evidence.percent_format,
                 {"kind": "file", "pointer": ref, "path": e.path, "version": e.version[:12]},
+            )
+        if kind == "note":
+            choice = (user_choices or {}).get(ref)
+            if choice is None:
+                return False, None, None, False, None
+            return (
+                True,
+                choice["chosen"],
+                None,
+                False,
+                {
+                    "kind": "user_choice",
+                    "note": ref,
+                    "subject": choice["subject"],
+                    "chosen": choice["chosen"],
+                    "chosen_source": choice["chosen_source"],
+                },
             )
         # a turn passes its own records; a bare set of ids is looked up in the registry's window of recent calls
         rec = (
@@ -895,7 +915,7 @@ def check_answer(
     sources: list[dict] = []
 
     def cite(src: dict) -> str:
-        key = str(src.get("pointer") or src.get("call"))
+        key = str(src.get("pointer") or src.get("call") or src.get("note"))
         if key not in numbering:
             numbering[key] = len(numbering) + 1
             sources.append({"n": numbering[key], **src})
