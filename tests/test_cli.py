@@ -27,7 +27,7 @@ def test_check_config(monkeypatch, capsys):
     monkeypatch.setenv("KHARNESS_ADMIN_TOKEN_SHA256", hash_token("t"))
     with pytest.raises(SystemExit) as e:
         cli.main(["check-config", "--config", str(ROOT / "example" / "harness.json")])
-    assert e.value.code == 0 and "OK: Example Co" in capsys.readouterr().out
+    assert e.value.code == 0 and "OK: Enterprise" in capsys.readouterr().out
     for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(SystemExit) as e:
@@ -45,7 +45,7 @@ def test_check_config(monkeypatch, capsys):
 
 def test_verify_audit(tmp_path, deployment, monkeypatch, capsys):
     cfg = {
-        "enterprise_name": "Acme",
+        "enterprise_name": "Enterprise",
         "scope": "finance",
         "data_dir": str(deployment),
         "providers": [{"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
@@ -161,7 +161,7 @@ def test_console_entry_point_runs():
 
 
 GOOD_CFG = {
-    "enterprise_name": "Acme",
+    "enterprise_name": "Enterprise",
     "scope": "finance",
     "providers": [{"name": "local", "kind": "openai_compat", "base_url": "http://localhost:11434/v1"}],
     "allowed_providers": ["local"],
@@ -182,7 +182,7 @@ def run_cli(*args):
     [
         "missing",  # no such file
         "{not json",
-        '{"enterprise_name": "Acme"}',  # breaks the schema
+        '{"enterprise_name": "Enterprise"}',  # breaks the schema
     ],
 )
 def test_bad_config_is_one_clean_line_not_a_traceback(tmp_path, cmd, config):

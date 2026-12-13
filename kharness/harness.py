@@ -7,19 +7,31 @@ run time (uploads, upload permissions, approved formulas and kernels, the audit 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 from pydantic import ValidationError
 
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
-from .catalogue import Catalogue, CatalogueEntry, FileAccess, PermissionsManifest
-from .config import ConfigError, HarnessConfig, ensure_outside, read_config, resolve_dirs, resolve_token_hash
+from .catalogue import Catalogue, CatalogueEntry, FileAccess, ParseLimits, PermissionsManifest
+from .config import (
+    ConfigError,
+    HarnessConfig,
+    ensure_outside,
+    parse_expiry,
+    read_config,
+    resolve_dirs,
+    resolve_token_hash,
+)
 from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
 from .history import ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
@@ -38,6 +50,14 @@ class User:
     groups: set[str]
     token_sha256: str
     admin: bool = False
+    token_expires: datetime | None = None  # the main token works until this time; None: no expiry
+    # further (hash, expiry) pairs, so a token can be rotated: the new one is added, the old one expires
+    more_tokens: tuple[tuple[str, datetime | None], ...] = ()
+
+    def token_hashes(self, now: datetime) -> list[str]:
+        """The token hashes this user may sign in with at ``now``: expired ones are left out."""
+        pairs = [(self.token_sha256, self.token_expires), *self.more_tokens]
+        return [h for h, expires in pairs if expires is None or now < expires]
 
 
 @dataclass
@@ -48,6 +68,9 @@ class Limits:
     max_history_turns: int = 5
     max_conversations_per_user: int = 50
     conversation_ttl_seconds: float = 86_400.0
+    max_cells: int = ParseLimits.max_cells
+    max_pdf_pages: int = ParseLimits.max_pages
+    max_unzipped_bytes: int = ParseLimits.max_unzipped_bytes
 
 
 @dataclass
@@ -58,6 +81,8 @@ class Settings:
     state_dir: Path  # everything written at run time; must lie outside data_dir
     users: dict[str, User] = field(default_factory=dict)
     allow_missing_permissions: bool = False  # True: boot without permissions.json (then only admins read files)
+    # True: a corrupt state file is moved aside (and the reset audited) and the seed used; False: boot stops
+    allow_state_reset: bool = False
 
 
 def hash_token(token: str) -> str:
@@ -72,6 +97,8 @@ class Harness:
         self.router = router
         self.budgets = budgets or Budgets()
         self.limits = limits or Limits()
+        # wall clock for token expiry (time zone aware); tests replace it
+        self.now: Callable[[], datetime] = lambda: datetime.now(UTC)
         d = Path(settings.data_dir)
         self.data_dir = d
         self.files_dir = d / "files"
@@ -81,7 +108,7 @@ class Harness:
         self.state_dir = Path(settings.state_dir).resolve()
         self.uploads_dir = self.state_dir / "uploads"
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # re-entrant: save_state writes the drafts too
         self.audit = AuditLog(self.state_dir / "audit.jsonl")
         manifest_path = d / "permissions.json"
         if manifest_path.exists():
@@ -97,13 +124,16 @@ class Harness:
                 f"permissions manifest {manifest_path} does not exist; add it, or set "
                 '"allow_missing_permissions": true in the config to boot with every file readable by admins only'
             )
-        overlay = read_state(self.state_dir / "permissions.json", "permissions", _overlay) or {}
+        overlay = self._read_state("permissions.json", "permissions", _overlay) or {}
         self.manifest = PermissionsManifest(rules, overlay)
-        self.catalogue = Catalogue(self.files_dir, self.manifest, {"uploads": self.uploads_dir})
+        lim = self.limits
+        parse_limits = ParseLimits(lim.max_cells, lim.max_pdf_pages, lim.max_unzipped_bytes)
+        self.catalogue = Catalogue(self.files_dir, self.manifest, {"uploads": self.uploads_dir}, parse_limits)
         self.registry = FormulaRegistry()
         self.kernels = KernelStore(self.registry)
         self.kernels.on_flagged.append(self._kernels_flagged)
-        self.drafts: dict[str, tuple[str, Formula]] = {}
+        # formula drafts waiting for their owner's approval: kept in drafts.json, so a restart does not lose them
+        self.drafts: dict[str, tuple[str, Formula]] = self._read_state("drafts.json", "drafts", _draft_items) or {}
         lim = self.limits
         self.conversations = ConversationStore(
             lim.max_history_turns, lim.max_conversations_per_user, lim.conversation_ttl_seconds
@@ -116,8 +146,15 @@ class Harness:
         self.catalogue.ingest_all()
 
     # ---------- loading and persistence ----------
+    def _read_state(self, name: str, kind: str, parse: Callable[[Any], Any]) -> Any | None:
+        on_reset = self._state_reset if self.settings.allow_state_reset else None
+        return read_state(self.state_dir / name, kind, parse, on_reset)
+
+    def _state_reset(self, path: Path, moved_to: Path, reason: str) -> None:
+        self.audit.append("state_reset", {"file": path.name, "moved_to": moved_to.name, "reason": reason[:500]})
+
     def _load_formulas(self) -> None:
-        items = read_state(self.state_dir / "formulas.json", "formulas", _formula_items)
+        items = self._read_state("formulas.json", "formulas", _formula_items)
         if items is not None:
             self.registry.load(items)
             return
@@ -129,7 +166,7 @@ class Harness:
                 raise SeedError(f"seed formulas {seed}: {exc}") from None
 
     def _load_kernels(self) -> None:
-        items = read_state(self.state_dir / "kernels.json", "kernels", _kernel_items)
+        items = self._read_state("kernels.json", "kernels", _kernel_items)
         if items is not None:
             self.kernels.restore(items)
             return
@@ -148,6 +185,12 @@ class Harness:
             write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
             write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
             write_state(self.state_dir / "permissions.json", "permissions", self.manifest.overlay)
+            self._save_drafts()
+
+    def _save_drafts(self) -> None:
+        with self._lock:
+            items = [{"draft_id": d, "owner": owner, "formula": f.to_dict()} for d, (owner, f) in self.drafts.items()]
+            write_state(self.state_dir / "drafts.json", "drafts", items)
 
     def _kernels_flagged(self, kernels: list[Kernel], cause: str) -> None:
         self.audit.append(
@@ -190,9 +233,11 @@ class Harness:
 
     # ---------- users ----------
     def authenticate(self, token: str) -> User | None:
+        """The user this token belongs to, or None. Hashes are compared in constant time; an expired token fails."""
         h = hash_token(token)
+        now = self.now()
         for u in self.settings.users.values():
-            if u.token_sha256 == h:
+            if any(hmac.compare_digest(known, h) for known in u.token_hashes(now)):
                 return u
         return None
 
@@ -204,9 +249,10 @@ class Harness:
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        history = self.conversations.history(user.id, conversation_id)
-        result = self.session(user).ask(question, history)
-        self.conversations.record(user.id, conversation_id, question, result.answer)
+        history, classes = self.conversations.context(user.id, conversation_id)
+        session = self.session(user)
+        result = session.ask(question, history, classes)
+        self.conversations.record(user.id, conversation_id, question, result.answer, session.data_classes())
         return result
 
     # ---------- uploads ----------
@@ -234,7 +280,9 @@ class Harness:
     # ---------- formulas ----------
     def stage_formula(self, user_id: str, f: Formula) -> str:
         did = new_draft_id()
-        self.drafts[did] = (user_id, f)
+        with self._lock:
+            self.drafts[did] = (user_id, f)
+            self._save_drafts()
         return did
 
     def approve_formula_draft(self, user: User, draft_id: str) -> Formula:
@@ -353,6 +401,21 @@ def _seed_formulas(path: Path) -> list[dict]:
     return out
 
 
+def _draft_items(items: object) -> dict[str, tuple[str, Formula]]:
+    if not isinstance(items, list) or not all(isinstance(x, dict) for x in items):
+        raise ValueError("drafts must be a list of objects")
+    out: dict[str, tuple[str, Formula]] = {}
+    for d in items:
+        try:
+            draft_id, owner, formula = d["draft_id"], d["owner"], d["formula"]
+            if not isinstance(draft_id, str) or not isinstance(owner, str) or not isinstance(formula, dict):
+                raise TypeError("draft_id and owner must be strings and formula an object")
+            out[draft_id] = (owner, Formula.from_dict(formula))
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"bad draft record: {exc}") from None
+    return out
+
+
 def _formula_items(items: object) -> list[dict]:
     if not isinstance(items, list) or not all(isinstance(x, dict) for x in items):
         raise ValueError("formulas must be a list of objects")
@@ -417,7 +480,13 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
     data_dir, state_dir = resolve_dirs(cfg, Path(path))
     users = {
         u.id: User(
-            id=u.id, name=u.name or u.id, groups=set(u.groups), token_sha256=resolve_token_hash(u), admin=u.admin
+            id=u.id,
+            name=u.name or u.id,
+            groups=set(u.groups),
+            token_sha256=resolve_token_hash(u),
+            admin=u.admin,
+            token_expires=parse_expiry(u.token_expires) if u.token_expires else None,
+            more_tokens=tuple((t.sha256, parse_expiry(t.expires) if t.expires else None) for t in u.tokens),
         )
         for u in cfg.users
     }
@@ -428,6 +497,7 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
         state_dir=state_dir,
         users=users,
         allow_missing_permissions=cfg.allow_missing_permissions,
+        allow_state_reset=cfg.allow_state_reset,
     )
     b, lim = cfg.budgets, cfg.limits
     h = Harness(
@@ -441,6 +511,9 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             lim.max_history_turns,
             lim.max_conversations_per_user,
             lim.conversation_ttl_seconds,
+            lim.max_cells,
+            lim.max_pdf_pages,
+            lim.max_unzipped_bytes,
         ),
     )
     log.info(

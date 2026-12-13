@@ -2,7 +2,9 @@
 
 A chat assistant that answers work questions from a company's own files and formulas, on any LLM provider, local or cloud.
 The harness ships empty. Each enterprise loads its own files, domain and enterprise kernels, and formulas.
-Figures in an answer are checked by code against the cell, page or formula call they came from, and a figure that fails is removed. A few kinds of number are exempt from the check (see [What the exit check verifies](#what-the-exit-check-verifies)).
+Figures in an answer are checked by code against the cell, page or formula call they came from, and a figure that fails is removed. The check covers the forms of figure listed in [What the exit check verifies](#what-the-exit-check-verifies); a few kinds of number are exempt, vague quantities such as fraction words are always removed, and an amount written in other words ("several") is not checked.
+
+See also [SECURITY.md](SECURITY.md) (threat model), [CHANGELOG.md](CHANGELOG.md) and [docs/RUNBOOK.md](docs/RUNBOOK.md) (operating the service).
 
 Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 
@@ -89,11 +91,12 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 | `enterprise_name`, `scope` | required and not blank (a value of only spaces is rejected); the scope is what the scope check compares questions with |
 | `data_dir` | required, relative to the config file: shipped files, `permissions.json`, seed `formulas.json` and `kernels/`. Read-only to the harness |
 | `state_dir` | optional, relative to the config file; must not be blank and must not be inside `data_dir` (see [Shipped files vs runtime state](#shipped-files-vs-runtime-state)) |
-| `providers`, `allowed_providers`, `models`, `roles` | providers (kind `openai_compat`, `anthropic` or `gemini`, `base_url`, `api_key_env`), model profiles with the data classes (`public`, `internal`, `confidential`, `restricted`) each may receive, and the `orchestrator` and `worker` roles |
-| `users` | id, name, admin flag, and exactly one of `token_sha256` or `token_sha256_env` |
+| `providers`, `allowed_providers`, `models`, `roles` | providers (kind `openai_compat`, `anthropic` or `gemini`, `base_url`, `api_key_env`), model profiles with the data classes (`public`, `internal`, `confidential`, `restricted`) each may receive, and the `orchestrator` and `worker` roles. A provider with an `api_key_env` or `extra_headers` must use `https`, unless its host is loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`): a key is never sent in clear text to another machine |
+| `users` | id, name, admin flag, and exactly one of `token_sha256` or `token_sha256_env`; optional `token_expires` (ISO 8601 with a time zone, such as `2027-06-30T00:00:00+00:00`; after it the token is refused) and `tokens`, extra `{"sha256", "expires"}` entries that are accepted too, so a new token can be issued before the old one is retired. Tokens are compared in constant time |
 | `budgets` | per question: `max_rounds`, `max_tokens`, `max_seconds`, `worker_rounds`, `max_workers` |
-| `limits` | `max_question_chars` (4000), `rate_limit_per_minute` per user (30), `max_upload_bytes` (50 MB), `max_history_turns` per conversation (5), `max_conversations_per_user` (50; the least recently used is dropped), `conversation_ttl_seconds` (86400; idle conversations expire) |
+| `limits` | `max_question_chars` (4000), `rate_limit_per_minute` per user (30), `max_upload_bytes` (50 MB), `max_history_turns` per conversation (5), `max_conversations_per_user` (50; the least recently used is dropped), `conversation_ttl_seconds` (86400; idle conversations expire), and caps on what one file may expand to when it is read: `max_cells` (2,000,000 spreadsheet cells), `max_pdf_pages` (2000) and `max_unzipped_bytes` (512 MiB for an XLSX's unpacked parts); a file over a cap is refused, not read in part |
 | `allow_missing_permissions` | default `false`: a missing `<data_dir>/permissions.json` stops the process. `true` starts without it, and then every file is readable by admins only |
+| `allow_state_reset` | default `false`: a state file that cannot be read stops the process (see [Restart and recovery](#restart-and-recovery)). `true` moves it aside, records a `state_reset` audit entry and starts from the seed |
 
 Numbers are strict: `true` is not accepted where an integer is expected, and a string is not a number.
 
@@ -124,7 +127,7 @@ When several rules cover a file, exactly one order decides which applies:
 
 ### Shipped files vs runtime state
 
-The harness never writes into `data_dir` or anywhere in the source tree. Everything it writes (audit log, uploads, approved formulas and kernels, permission changes) goes to the state directory: `$KHARNESS_STATE_DIR` if set, else `state_dir` from the config, else `$XDG_STATE_HOME/kharness/<enterprise>` (default `~/.local/state/kharness/<enterprise>`). The image sets `KHARNESS_STATE_DIR=/var/lib/kharness`.
+The harness never writes into `data_dir` or anywhere in the source tree. Everything it writes (audit log, uploads, approved formulas and kernels, formula drafts waiting for approval in `drafts.json`, permission changes) goes to the state directory: `$KHARNESS_STATE_DIR` if set, else `state_dir` from the config, else `$XDG_STATE_HOME/kharness/<enterprise>` (default `~/.local/state/kharness/<enterprise>`). The image sets `KHARNESS_STATE_DIR=/var/lib/kharness`.
 
 This is enforced, not just a convention: the config schema rejects a `state_dir` inside `data_dir`, and at start-up (config load and `Harness` itself) the resolved state directory, symlinks followed, is refused with an error if it is `data_dir` or anything below it, whichever of the three sources chose it. Every write goes under that state directory, so nothing is ever written inside `data_dir`; `tests/test_config_schema.py` runs a whole session (upload, formula draft and approval, restart) and checks that `data_dir` is byte-for-byte unchanged.
 
@@ -145,7 +148,7 @@ Release 0.1.0 has no uploads overlay, so upload permission rules are not carried
 ### Restart and recovery
 
 - **Restart**: the process reloads formulas, kernels and permission changes from the state directory, re-verifies every kernel against the current formulas (a kernel that no longer passes is flagged and audited) and continues the audit chain.
-- **Corrupt state file**: it is moved aside to `<name>.corrupt-<time>-<pid>`, an error is logged, and the shipped seed is used. To recover, fix or restore the moved file, put it back under its original name and restart.
+- **Corrupt state file**: the process refuses to start and names the file, so approved formulas, kernels or drafts are never silently replaced by the seed. Fix or restore the file and restart. To start over instead, set `allow_state_reset: true`: the file is moved aside to `<name>.corrupt-<time>-<pid>`, a `state_reset` entry is written to the audit log, and the shipped seed is used.
 - **Torn audit line** (a crash mid-write): the partial final line is moved to `audit.jsonl.torn-<time>-<pid>`, an `audit_recovered` entry recording its size and hash is appended, and `/api/admin/status` reports the recovery. Earlier entries are never dropped. `kharness verify-audit` checks the chain at any time; any other break in the chain is reported as tampering, not repaired.
 - **Audit anchor mismatch**: the log is shorter than, or its head differs from, `audit.jsonl.anchor`. The process keeps serving and appending, freezes the anchor, logs an error and reports it in `/api/admin/status` (`audit.tail_error`); `verify-audit` fails. Restore the log from a backup.
 
@@ -196,14 +199,18 @@ The catalogue records each cell's display: `read_rows` returns `"display": "perc
 
 **Figures from the question.** A figure in the answer is exempt when the question contains the same numeric value at the same magnitude (scale applied: `2.1 billion` and `2,100,000,000` are the same, `5` and `5 million` are not; `-5` is not `5`). A currency or unit (including `%`) must also match only when both the question's figure and the answer's figure carry one: `1,200 EUR` never restates `1,200 USD`, but `1,200 EUR` restates `1,200 units` or a bare `1,200`. Plain trailing words (nouns) do not matter: `5 sites` restates `5 projects`, and count words (`units`, `items`, `people`, `staff`, `pieces`) are nouns, not units. A figure whose magnitude is unknown (a scale-like word, such as `5 Cr` with no currency) is exempt only when the question states it in exactly the same words.
 
+**Vague quantities** are found but never verified, so they are always removed with a reason that starts `cannot be verified`: vulgar fractions (`½`, `3⁄4`), fraction words (`a quarter`, `two thirds`, `half of`), dozens (`a dozen`), multiplier words (`doubled`, `tripled`, `twofold`) and Roman numerals stated as a quantity (next to a currency or a scale, as in `XII million`).
+
+**Not checked.** The check covers the forms above. An amount written in any other way (`a couple of`, `several`, `most of`) is not a figure to it, is not removed and is not verified.
+
 A crash during a state write leaves the previous file intact (the rename is atomic).
 
 ## HTTP API
 
 | Route | |
 | --- | --- |
-| `GET /api/health` | liveness: 200 while the process serves; also says whether it is ready |
-| `GET /api/ready` | readiness: 200 when an orchestrator model has a key and an allowed provider, else 503 |
+| `GET /api/health` | liveness: 200 while the process serves, with `ok` and `ready`; a signed-in caller also gets the file count, the models and which providers have a key |
+| `GET /api/ready` | readiness: 200 when an orchestrator model has a key and an allowed provider, else 503; the body is `{"ready": ...}`, and only a signed-in caller gets the reason and the providers |
 | `GET /api/me` | the signed-in user |
 | `GET /api/files`, `POST /api/files` | list files; upload (413 over the size cap, 400 for an unknown data class or bad name) |
 | `GET /api/kernels`, `POST /api/kernels/{name}/approve`, `.../retire` | kernels |
@@ -211,6 +218,10 @@ A crash during a state write leaves the previous file intact (the rename is atom
 | `POST /api/formulas/review`, `POST /api/admin/formulas` | admin: clear near-duplicates; publish an enterprise formula (re-verifies dependent kernels and flags any that fail) |
 | `POST /api/ask` | ask (413 over the length cap, 429 over the per-user rate limit, 409 policy refusal, 502 when every provider failed) |
 | `GET /api/audit`, `GET /api/admin/status` | audit tail; admin status (audit chain and anchor, recovery, flagged kernels, files without a permission rule, versions) |
+
+Every response carries `Content-Security-Policy` (no inline script or style except the page's own blocks, by hash; no framing), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`; `Strict-Transport-Security` is added only when the request came over HTTPS (directly or, at the load balancer, by `X-Forwarded-Proto`).
+
+An answer from `/api/ask` says how the model finished. A model that declines gets the reply `This question was not answered: the model declined to answer it.` (the answer counts as declined). A reply cut off at the output-token limit is never acted on: tool calls in it are not run, the model is asked to finish, and if the final answer is still cut off it carries `missing_note` saying part of it may be missing. Each turn of a conversation remembers the data classes it read, so a later turn goes only to models allowed every class the conversation has seen.
 
 Malformed requests, including formulas too long or too deeply nested to evaluate, get 4xx answers. An unexpected error returns 500 with `{"detail": "internal error", "request_id": ...}` and is logged with its traceback under that id.
 
@@ -238,12 +249,12 @@ docker buildx build --no-cache --provenance=false --sbom=false --build-arg SOURC
   --output type=docker,name=kharness:a,rewrite-timestamp=true .
 ```
 
-Two clean builds of the same commit give the same image ID; CI builds twice and fails if they differ. Provenance and SBOM attestations are off because they embed build-specific metadata. `scripts/deploy_aws.sh` builds with the same flags. Not covered: the Debian packages in the base image are whatever the pinned digest holds (bump the digest deliberately).
+Two clean builds of the same commit give the same image ID; CI builds twice and fails if they differ. Provenance and SBOM attestations are off because they embed build-specific metadata. The image job in `checks.yml` builds with these flags; `scripts/deploy_aws.sh` never builds, it only pushes and deploys the image that job verified. Not covered: the Debian packages in the base image are whatever the pinned digest holds (bump the digest deliberately).
 
 ## Deploy to AWS (ECS Fargate)
 
 ```
-ALB (internet-facing, :80, or :443 + redirect from :80 with a certificate)
+ALB (internet-facing, ingress from KHARNESS_ALLOWED_CIDR; :443 + redirect from :80 with a certificate, or :80 alone as an opt-in trial)
   └─ target group: health check /api/ready
        └─ ECS Fargate service: exactly 1 task (image by digest from ECR; public IP for egress)
             ├─ /var/lib/kharness  ← EFS access point (uid/gid 10001), encrypted, TLS + IAM on mount, AWS Backup on
@@ -257,7 +268,9 @@ Everything except the ECR repository and the SSM parameters is one CloudFormatio
 
 **State** lives on EFS at `KHARNESS_STATE_DIR=/var/lib/kharness` and survives task replacement and redeploys. The file system and the log group have `DeletionPolicy: Retain`, so deleting the stack keeps them (see Delete and recreate below), and AWS Backup's default daily plan covers the file system.
 
-**HTTPS.** Without a certificate the load balancer serves plain HTTP on port 80; use that for a trial only. With `KHARNESS_CERTIFICATE_ARN` (an ACM certificate in the same region) and `KHARNESS_DOMAIN_NAME` (the host it covers), port 443 serves HTTPS (TLS 1.2+/1.3 policy) and port 80 redirects to it; point a DNS record for the domain at the `LoadBalancerDns` stack output. The readiness gate checks the certificate for the domain while connecting to the load balancer, so it works before DNS has propagated.
+**HTTPS.** Without a certificate the load balancer would serve plain HTTP on port 80, and bearer tokens would cross the internet in clear text, so `validate`, `plan` and `apply` refuse unless `KHARNESS_ALLOW_HTTP=1` is set (exactly `1`), for a trial. With `KHARNESS_CERTIFICATE_ARN` (an ACM certificate in the same region) and `KHARNESS_DOMAIN_NAME` (the host it covers), port 443 serves HTTPS (TLS 1.2+/1.3 policy) and port 80 redirects to it; point a DNS record for the domain at the `LoadBalancerDns` stack output. The readiness gate checks the certificate for the domain while connecting to the load balancer, so it works before DNS has propagated.
+
+**Ingress and logs.** `KHARNESS_ALLOWED_CIDR` (default `0.0.0.0/0`) is the one IPv4 range the load balancer accepts traffic from; set it to the office or VPN range for an internal service. `KHARNESS_LOG_RETENTION_DAYS` (default 30, one of the values CloudWatch Logs accepts) is how long the task's logs are kept. Both are checked by `validate` before any AWS call.
 
 `scripts/deploy_aws.sh MODE`:
 
@@ -303,10 +316,10 @@ Not tested against a real AWS account in this repository's CI unless the AWS sec
 | `KHARNESS_ADMIN_TOKEN_SHA256` | from `kharness token` |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | any you use |
 
-Optional repository variables: `AWS_REGION` (default `eu-central-1`), `KHARNESS_CERTIFICATE_ARN` and `KHARNESS_DOMAIN_NAME` (HTTPS).
+Optional repository variables: `AWS_REGION` (default `eu-central-1`), `KHARNESS_CERTIFICATE_ARN` and `KHARNESS_DOMAIN_NAME` (HTTPS), `KHARNESS_ALLOW_HTTP` (`1` to deploy a trial without a certificate), `KHARNESS_ALLOWED_CIDR` and `KHARNESS_LOG_RETENTION_DAYS`.
 
 - `checks.yml` is a reusable workflow (`workflow_call`) with the lint job (ruff, ruff format, mypy, zizmor, shellcheck, cfn-lint, the Dockerfile checks, pip-audit), the test job (pytest and licence checks) and the image job (the reproducible build twice from scratch with the two image IDs compared, the image config and contents checks, and the container's `/api/health` 200 and, with no keys, `/api/ready` 503). Both `ci.yml` and `deploy-aws.yml` call it, so a deploy always runs the same gates.
-- `ci.yml` runs `checks.yml`, the live smoke and scored question set, and on a push to `main` the deploy, in the same run after everything else passed; the deploy job needs the lint, test and image jobs. The image job saves the image it built and checked as an artifact; the deploy job loads exactly that image, checks its id, pushes it and deploys it by digest, so nothing is rebuilt between test and deploy. The live-smoke and deploy jobs are skipped at job level, and show as skipped, when their secrets are missing; a manual run of `ci` without provider keys fails.
+- `ci.yml` runs `checks.yml`, the live smoke and scored question set, and on a push to `main` the deploy, in the same run after everything else passed; the deploy job needs the lint, test and image jobs and the live smoke with its scored question set. The image job saves the image it built and checked as an artifact; the deploy job loads exactly that image, checks its id, pushes it and deploys it by digest, so nothing is rebuilt between test and deploy. The live-smoke and deploy jobs are skipped at job level, and show as skipped, when their secrets are missing; a manual run of `ci` without provider keys fails.
 - `deploy-aws.yml` is manual: `plan`, `apply` or `rollback` with an optional image tag. It runs `checks.yml` first; `apply` deploys only the image that run's image job built and verified (loaded from its artifact, its ID checked, the run confirmed through the GitHub API, recorded as verified) and never rebuilds; an `image_tag` already in ECR is deployed only if it holds that same image, otherwise apply refuses. `rollback` deploys only a digest on the verified record. Missing secrets fail it.
 - `tests/test_workflows.py` parses the workflow files and checks these properties: job timeouts, the deploy's dependencies, the secrets gate, the twice-built image comparison, the image ID check, the image artifact saved by the image job and consumed by each deploy job, the pinned live-smoke minimum score, the readiness 503 check, pip-audit, least-privilege permissions and SHA-pinned actions.
 - Actions are pinned to commit SHAs, workflows have least-privilege `permissions`, and every job has a timeout.
@@ -315,10 +328,20 @@ Optional repository variables: `AWS_REGION` (default `eu-central-1`), `KHARNESS_
 
 The hosts each CI job reaches are listed at the top of each workflow file. The deployed task reaches: ECR (`api.ecr.<region>.amazonaws.com`, `<account>.dkr.ecr.<region>.amazonaws.com` and its S3 layer storage) and SSM to start, CloudWatch Logs (`logs.<region>.amazonaws.com`), EFS through the mount targets inside the VPC, and the model providers in the config (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com` in `deploy/harness.json`). It needs nothing else.
 
+### Model prices
+
+The shipped configs price each cloud model per million tokens, for the cost figures in the audit log and `kharness eval`. The Claude price was checked against Anthropic's published list on 2026-12-13; the other two are the providers' published list prices and should be checked before relying on them. `tests/test_round8_persist.py` checks that the configs match this table.
+
+| Model | Input USD per million tokens | Output USD per million tokens | In |
+| --- | --- | --- | --- |
+| `claude-sonnet-5-5` | 2.0 | 10.0 | `deploy/harness.json` |
+| `gpt-4.1` | 2.0 | 8.0 | `deploy/harness.json`, `example/harness.json` |
+| `gemini-2.5-pro` | 1.25 | 10.0 | `deploy/harness.json` (prompts up to 200K tokens) |
+
 ## Deploying for an enterprise
 
 1. Point `providers` at the model servers or APIs it approves and list them in `allowed_providers`.
-2. Give each model a profile with the data classes it may receive. Restricted files then go only to models allowed them.
+2. Give each model a profile with the data classes it may receive. Restricted files, and every later turn of a conversation that read one, then go only to models allowed them.
 3. Put the company's files in `<data_dir>/files/` and its permissions in `<data_dir>/permissions.json` (file, folder or glob to owner, readers, data class; see [File permissions](#file-permissions)). Check `files_without_permission_rule` in `/api/admin/status`: those files are admin-only.
 4. Put enterprise formulas in `<data_dir>/formulas.json` and kernels in `<data_dir>/kernels/domain/` and `<data_dir>/kernels/enterprise/`.
 5. Run `kharness check-config --require-provider`, then `kharness eval` with a question set for that company against each model before it answers real questions.

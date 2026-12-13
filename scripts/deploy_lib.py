@@ -119,6 +119,8 @@ def params() -> list[dict[str, str]]:
         "ConfigPath": _env("CONFIG_IN_IMAGE"),
         "Cpu": _env("CPU"),
         "Memory": _env("MEMORY"),
+        "AllowedCidr": _env("ALLOWED_CIDR"),
+        "LogRetentionDays": _env("LOG_RETENTION_DAYS"),
         # a retained state file system / log group to reattach ("" = the stack creates its own)
         "ExistingFileSystemId": os.environ.get("EXISTING_FS_ID", ""),
         "ExistingLogGroupName": os.environ.get("EXISTING_LOG_GROUP", ""),

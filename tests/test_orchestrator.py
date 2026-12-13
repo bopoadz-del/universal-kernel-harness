@@ -87,13 +87,13 @@ def test_validate_arguments_accepts_good_calls():
 def test_standing_rules_version_is_a_hash_of_the_rules_text(deployment):
     h, _, _ = make_harness(deployment, [])
     v = h.versions()["standing_rules"]
-    assert v == rules_version("Acme", "finance and operations work") and v.startswith("sha256:") and v != "v1"
-    assert rules_version("Acme", "other scope") != v
+    assert v == rules_version("Enterprise", "finance and operations work") and v.startswith("sha256:") and v != "v1"
+    assert rules_version("Enterprise", "other scope") != v
     import kharness.orchestrator as o
 
     original = o.STANDING_RULES
     try:
         o.STANDING_RULES = STANDING_RULES + "\n7. A new rule."
-        assert rules_version("Acme", "finance and operations work") != v
+        assert rules_version("Enterprise", "finance and operations work") != v
     finally:
         o.STANDING_RULES = original

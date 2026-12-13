@@ -44,7 +44,7 @@ def test_health_is_liveness_and_ready_reflects_providers(deployment):
     main.ready = False  # no orchestrator provider usable (no key)
     health = c.get("/api/health")
     assert health.status_code == 200 and health.json()["ok"] is True and health.json()["ready"] is False
-    r = c.get("/api/ready")
+    r = c.get("/api/ready", headers=SARA)
     assert r.status_code == 503 and r.json()["ready"] is False and "orchestrator" in r.json()["detail"]
 
 
@@ -53,7 +53,7 @@ def test_me_requires_a_valid_token(deployment):
     assert c.get("/api/me").status_code == 401
     assert c.get("/api/me", headers={"Authorization": "Bearer wrong"}).status_code == 401
     me = c.get("/api/me", headers=SARA).json()
-    assert me == {"id": "sara", "name": "Sara", "groups": ["finance"], "admin": False, "enterprise": "Acme"}
+    assert me == {"id": "sara", "name": "Sara", "groups": ["finance"], "admin": False, "enterprise": "Enterprise"}
 
 
 def test_files_list_and_upload_rules(deployment):
@@ -274,7 +274,7 @@ def test_structured_request_log_and_request_id(deployment, caplog):
 
     h.versions = boom
     caplog.clear()
-    r = c.get("/api/health")
+    r = c.get("/api/health", headers=SARA)
     assert r.status_code == 500 and r.json()["request_id"] == r.headers["X-Request-ID"]
     err = next(x for x in caplog.records if x.getMessage() == "request")
     assert err.status == 500 and "disk on fire" in err.error

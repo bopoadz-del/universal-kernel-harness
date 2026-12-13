@@ -58,20 +58,20 @@ class Sandbox:
         # a file the user may not read does not exist from the model's point of view
         if file_id not in self.permitted:
             raise SandboxError(f"no such file {file_id!r}")
-        self.data_classes.add(self.catalogue.entries[file_id].data_class)
-        return self.catalogue.parsed[file_id]
+        with self.catalogue.lock:  # the entry and its parse must come from the same ingest
+            entry, pf = self.catalogue.entries[file_id], self.catalogue.parsed[file_id]
+        self.data_classes.add(entry.data_class)
+        return pf
 
     def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
         hits = self.catalogue.query(text, self.permitted, limit)
         for h in hits:
-            self.data_classes.add(self.catalogue.entries[h["file_id"]].data_class)
+            self.data_classes.add(self.catalogue.entry(h["file_id"]).data_class)
         return hits
 
     def list_files(self) -> list[dict]:
-        return [
-            {"file_id": fid, "path": self.catalogue.entries[fid].path, "kind": self.catalogue.entries[fid].kind}
-            for fid in sorted(self.permitted, key=lambda f: self.catalogue.entries[f].path)
-        ]
+        entries = sorted((self.catalogue.entry(fid) for fid in self.permitted), key=lambda e: e.path)
+        return [{"file_id": e.file_id, "path": e.path, "kind": e.kind} for e in entries]
 
     def grep(
         self, pattern: str, file_ids: list[str] | None = None, ignore_case: bool = True, seconds: float = GREP_SECONDS
@@ -124,7 +124,7 @@ class Sandbox:
                                 return out
             for p in pf.paragraphs:
                 if search(p.text):
-                    out.append({"file_id": fid, "text": p.text[:500], "pointer": p.pointer, "confidence": p.confidence})
+                    out.append({"file_id": fid, "text": p.text[:500], "pointer": p.pointer})
                     self.evidence.record(p.pointer, p.text, fid)
                     if len(out) >= MAX_HITS:
                         return out
@@ -174,12 +174,16 @@ class Sandbox:
     def read_span(self, file_id: str, start: int = 1, count: int = 5) -> dict:
         pf = self._file(file_id)
         if not pf.paragraphs:
-            raise SandboxError(f"{file_id} has no text paragraphs; use read_rows")
+            why = "; ".join(pf.warnings) if pf.warnings else "use read_rows"
+            raise SandboxError(f"{file_id} has no text paragraphs: {why}")
         sel = pf.paragraphs[max(start - 1, 0) : max(start - 1, 0) + min(count, 50)]
         for p in sel:
             self.evidence.record(p.pointer, p.text, file_id)
-        return {
+        out: dict = {
             "file_id": file_id,
             "total_paragraphs": len(pf.paragraphs),
-            "paragraphs": [{"text": p.text, "pointer": p.pointer, "confidence": p.confidence} for p in sel],
+            "paragraphs": [{"text": p.text, "pointer": p.pointer} for p in sel],
         }
+        if pf.warnings:
+            out["warnings"] = pf.warnings
+        return out

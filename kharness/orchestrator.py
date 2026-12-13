@@ -14,10 +14,10 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .exitchecks import CheckedAnswer, check_answer
-from .formulas import FormulaError, formula_from_draft
+from .formulas import CallRecord, FormulaError, formula_from_draft
 from .kernels import KernelError, kernel_from_draft
 from .sandbox import Sandbox, SandboxError
-from .types import Message, ModelResponse, PolicyError, ToolCall, ToolSpec, Usage
+from .types import FINISH_REFUSED, FINISH_TRUNCATED, Message, ModelResponse, PolicyError, ToolCall, ToolSpec, Usage
 
 if TYPE_CHECKING:
     from .harness import Harness
@@ -61,6 +61,14 @@ FINAL_NUDGE = (
     "You have reached the round limit. Write your final answer now with what you have, "
     "tagging every figure, and state plainly what is missing."
 )
+
+
+TRUNCATED_NUDGE = (
+    "Your last reply was cut off at the output-token limit, so it was discarded. "
+    "Reply again more briefly: fewer tool calls at once, or a shorter answer."
+)
+TRUNCATED_NOTE = "The answer was cut off at the model's output-token limit, so part of it may be missing."
+MODEL_REFUSED = "This question was not answered: the model declined to answer it."
 
 
 @dataclass
@@ -241,13 +249,18 @@ class Session:
         self.groups = groups
         self.admin = admin
         self.sandbox = Sandbox(harness.catalogue, user_id, groups, admin)
-        self.call_ids: set[str] = set()
+        # this turn's own formula calls: the exit check and the audit entry use these, never the registry's window
+        self.call_records: dict[str, CallRecord] = {}
         self.loaded_kernels: list[dict] = []
         self.trace: list[dict] = []
         self.usage = Usage()
         self.models: list[str] = []
+        # Classes of the earlier turns whose text this session replays to a model (see history.ConversationStore).
+        self.inherited_classes: set[str] = set()
         self.clock = time.monotonic
         self.started = self.clock()
+        # the same budget as a time on the router's clock, so it also bounds each model call and back-off
+        self.deadline = harness.router.clock() + harness.budgets.max_seconds
 
     def over_budget(self) -> bool:
         b = self.h.budgets
@@ -255,10 +268,16 @@ class Session:
 
     # ---------- model calls ----------
     def _classes(self) -> set[str]:
-        return {"internal"} | self.sandbox.data_classes
+        """Every data class a model call of this session may carry: what it read, plus what replayed history read."""
+        return {"internal"} | self.inherited_classes | self.sandbox.data_classes
+
+    def data_classes(self) -> set[str]:
+        return self._classes()
 
     def _complete(self, role: str, messages: list[Message], tools: list[str]) -> ModelResponse:
-        resp, profile = self.h.router.complete(role, messages, [TOOL_SPECS[t] for t in tools], self._classes())
+        resp, profile = self.h.router.complete(
+            role, messages, [TOOL_SPECS[t] for t in tools], self._classes(), deadline=self.deadline
+        )
         self.usage.add(resp.usage)
         self.models.append(f"{role}:{profile.name}")
         return resp
@@ -315,7 +334,7 @@ class Session:
     def _t_call_formula(self, name: str, inputs: dict) -> Any:
         name = self._prefer_enterprise(name)
         rec = self.h.registry.call(name, inputs, self.user_id)
-        self.call_ids.add(rec.id)
+        self.call_records[rec.id] = rec
         return {
             "call_id": rec.id,
             "formula": rec.formula,
@@ -390,7 +409,13 @@ class Session:
             if self.over_budget():
                 return {"values": [], "missing": ["the turn's token or time budget ran out"], "rejected": []}
             resp = self._complete("worker", messages, WORKER_TOOLS)
-            messages.append(Message("assistant", resp.text, resp.tool_calls))
+            if resp.finish == FINISH_REFUSED:
+                return {"values": [], "missing": ["the worker's model declined the task"], "rejected": []}
+            if resp.finish == FINISH_TRUNCATED:
+                # a cut-off reply may hold half a tool call or half a JSON result: never act on it
+                messages += [Message("assistant", resp.text), Message("user", TRUNCATED_NUDGE)]
+                continue
+            messages.append(resp.as_message())
             if not resp.tool_calls:
                 return self._verify_worker_output(resp.text)
             for c in resp.tool_calls:
@@ -426,20 +451,27 @@ class Session:
         """(in scope, reason). Fails closed: None when no readable verdict came back after one retry."""
         msgs = [Message("system", SCOPE_PROMPT.format(scope=self.h.settings.scope)), Message("user", question)]
         for attempt in range(2):
-            resp, profile = self.h.router.complete("orchestrator", msgs, [], {"internal"}, max_tokens=200)
+            # the model's own output limit: a reasoning model can spend a small cap before it writes any JSON
+            resp, profile = self.h.router.complete("orchestrator", msgs, [], {"internal"}, deadline=self.deadline)
             self.usage.add(resp.usage)
             self.models.append(f"scope:{profile.name}")
-            verdict = _read_verdict(resp.text)
+            if resp.finish == FINISH_REFUSED:
+                return False, "the model declined to assess this question"
+            verdict = None if resp.finish == FINISH_TRUNCATED else _read_verdict(resp.text)
             if verdict is not None:
                 return verdict
             if attempt == 0:
-                msgs = [*msgs, Message("assistant", resp.text), Message("user", SCOPE_RETRY)]
+                msgs = [*msgs, resp.as_message(), Message("user", SCOPE_RETRY)]
         return None, "scope check unreadable"
 
-    def ask(self, question: str, history: list[Message] | None = None) -> TurnResult:
+    def ask(
+        self, question: str, history: list[Message] | None = None, history_classes: set[str] | None = None
+    ) -> TurnResult:
         b = self.h.budgets
+        self.inherited_classes = set(history_classes or ())
         started = time.monotonic()
         self.started = self.clock()
+        self.deadline = self.h.router.clock() + b.max_seconds
         in_scope, reason = self.scope_check(question)
         if in_scope is None:
             return self._finish(question, CheckedAnswer(text=SCOPE_UNREADABLE), declined=True, started=started)
@@ -454,7 +486,13 @@ class Session:
             if self.over_budget():
                 break
             resp = self._complete("orchestrator", messages, ORCHESTRATOR_TOOLS)
-            messages.append(Message("assistant", resp.text, resp.tool_calls))
+            if resp.finish == FINISH_REFUSED:
+                return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
+            if resp.finish == FINISH_TRUNCATED:
+                # never run half a tool call or present half an answer as final: ask again, shorter
+                messages += [Message("assistant", resp.text), Message("user", TRUNCATED_NUDGE)]
+                continue
+            messages.append(resp.as_message())
             if not resp.tool_calls:
                 final_text = resp.text
                 break
@@ -463,36 +501,47 @@ class Session:
                 messages.append(
                     Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name)
                 )
+        note = ""
         if final_text is None:
             messages.append(Message("user", FINAL_NUDGE))
             resp = self._complete("orchestrator", messages, [])
+            if resp.finish == FINISH_REFUSED:
+                return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
             final_text = resp.text
+            note = TRUNCATED_NOTE if resp.finish == FINISH_TRUNCATED else ""
         checked = check_answer(
             final_text,
             question,
             self.sandbox.evidence,
             self.h.registry,
-            self.call_ids,
+            self.call_records,
             self.h.catalogue,
             self.user_id,
             self.groups,
             admin=self.admin,
         )
         suggest = tool_rounds >= 2 and not any(k["layer"] == "user" for k in self.loaded_kernels)
-        return self._finish(question, checked, declined=False, started=started, suggest=suggest)
+        return self._finish(question, checked, declined=False, started=started, suggest=suggest, note=note)
 
     def _finish(
-        self, question: str, checked: CheckedAnswer, declined: bool, started: float, suggest: bool = False
+        self,
+        question: str,
+        checked: CheckedAnswer,
+        declined: bool,
+        started: float,
+        suggest: bool = False,
+        note: str = "",
     ) -> TurnResult:
         record: dict[str, Any] = {
             "user": self.user_id,
             "question": question,
             "answer": checked.text,
             "declined": declined,
+            "note": note,
             "versions": self.h.versions(),
             "kernels_loaded": self.loaded_kernels,
             "tool_calls": self.trace,
-            "formula_calls": [asdict(self.h.registry.calls[c]) for c in sorted(self.call_ids)],
+            "formula_calls": [asdict(self.call_records[c]) for c in sorted(self.call_records)],
             "files_read": sorted(self.sandbox.evidence.files),
             "sources": checked.sources,
             "removed": checked.removed,
@@ -510,6 +559,7 @@ class Session:
             sources=checked.sources,
             removed=checked.removed,
             declined=declined,
+            missing_note=note,
             suggest_kernel=suggest,
             trace=self.trace,
             usage=record["cost"],

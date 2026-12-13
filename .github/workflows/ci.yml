@@ -105,8 +105,10 @@ jobs:
           kharness eval --config deploy/harness.json --questions example/questions.json --min-score 0.75 --report eval-report.json
 
   deploy:
-    # deploys only after the lint, test and image jobs (checks) pass, on a push to main, in this same run
-    needs: [gate, checks]
+    # deploys only after the lint, test and image jobs (checks) and the real-model smoke and scored eval
+    # (live-smoke) pass, on a push to main, in this same run. have_aws requires provider keys, so live-smoke always
+    # runs when a deploy can.
+    needs: [gate, checks, live-smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gate.outputs.have_aws == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -145,6 +147,9 @@ jobs:
           KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
           KHARNESS_CERTIFICATE_ARN: ${{ vars.KHARNESS_CERTIFICATE_ARN }}
           KHARNESS_DOMAIN_NAME: ${{ vars.KHARNESS_DOMAIN_NAME }}
+          KHARNESS_ALLOW_HTTP: ${{ vars.KHARNESS_ALLOW_HTTP }}
+          KHARNESS_ALLOWED_CIDR: ${{ vars.KHARNESS_ALLOWED_CIDR }}
+          KHARNESS_LOG_RETENTION_DAYS: ${{ vars.KHARNESS_LOG_RETENTION_DAYS }}
           # read-only token: the deploy trusts a CI run only once the GitHub API confirms it
           GITHUB_TOKEN: ${{ github.token }}
           # the image the image job built twice, compared, checked and ran: pushed and deployed by digest

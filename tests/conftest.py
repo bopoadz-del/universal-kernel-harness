@@ -20,11 +20,21 @@ class ScriptedAdapter:
     def available(self):
         return self.ready
 
-    def complete(self, model, messages, tools=None, max_tokens=4096):
-        self.seen.append({"model": model, "messages": messages, "tools": [t.name for t in tools or []]})
+    def complete(self, model, messages, tools=None, max_tokens=4096, timeout=None):
+        self.seen.append(
+            {
+                "model": model,
+                "messages": list(messages),
+                "tools": [t.name for t in tools or []],
+                "max_tokens": max_tokens,
+                "timeout": timeout,
+            }
+        )
         step = self.script.pop(0)
         if callable(step):
             step = step(messages)
+        if isinstance(step, ModelResponse):
+            return step
         if isinstance(step, str):
             return ModelResponse(text=step, tool_calls=[], usage=Usage(10, 5), model=model, provider="scripted")
         calls = [ToolCall(id=f"c{i}", name=n, arguments=a) for i, (n, a) in enumerate(step)]
@@ -88,7 +98,13 @@ def deployment(tmp_path):
 
 
 def make_harness(
-    data_dir: Path, script, worker_script=None, cloud_classes=("public", "internal"), budgets=None, limits=None
+    data_dir: Path,
+    script,
+    worker_script=None,
+    cloud_classes=("public", "internal"),
+    budgets=None,
+    limits=None,
+    allow_state_reset=False,
 ):
     main = ScriptedAdapter(script)
     workers = ScriptedAdapter(worker_script or [])
@@ -109,7 +125,14 @@ def make_harness(
         "omar": User("omar", "Omar", {"hr"}, hash_token("omar-token"), admin=True),
     }
     h = Harness(
-        Settings("Acme", "finance and operations work", data_dir, data_dir.parent / "state", users),
+        Settings(
+            "Enterprise",
+            "finance and operations work",
+            data_dir,
+            data_dir.parent / "state",
+            users,
+            allow_state_reset=allow_state_reset,
+        ),
         router,
         budgets or Budgets(max_rounds=6),
         limits,

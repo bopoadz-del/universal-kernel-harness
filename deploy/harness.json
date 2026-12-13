@@ -1,6 +1,6 @@
 {
-  "enterprise_name": "Example Co",
-  "scope": "Finance, project controls and operations questions about Example Co's own files.",
+  "enterprise_name": "Enterprise",
+  "scope": "Finance, project controls and operations questions about the enterprise's own files.",
   "data_dir": "../example/data",
   "providers": [
     {
@@ -38,8 +38,8 @@
         "internal",
         "confidential"
       ],
-      "input_cost_per_mtok": 3.0,
-      "output_cost_per_mtok": 15.0
+      "input_cost_per_mtok": 2.0,
+      "output_cost_per_mtok": 10.0
     },
     {
       "name": "gpt",

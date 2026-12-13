@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from ..types import Message, ModelResponse, ProviderError, ToolCall, ToolSpec, Usage
-from .base import ModelAdapter, as_arguments, token_count
+from typing import ClassVar
+
+from ..types import FINISH_REFUSED, FINISH_TRUNCATED, Message, ModelResponse, ProviderError, ToolCall, ToolSpec, Usage
+from .base import ModelAdapter, as_arguments, merge_turn, token_count
 
 API_VERSION = "2023-06-01"
 
 
 class AnthropicAdapter(ModelAdapter):
+    FINISH_REASONS: ClassVar[dict[str, str]] = {
+        "max_tokens": FINISH_TRUNCATED,
+        "model_context_window_exceeded": FINISH_TRUNCATED,
+        "refusal": FINISH_REFUSED,
+    }
+
     def _build_request(
         self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int
     ) -> tuple[str, dict, dict]:
@@ -27,41 +35,42 @@ class AnthropicAdapter(ModelAdapter):
             ]
         return url, headers, body
 
-    @staticmethod
-    def _messages(messages: list[Message]) -> list[dict]:
+    @classmethod
+    def _messages(cls, messages: list[Message]) -> list[dict]:
         out: list[dict] = []
         for m in messages:
             if m.role == "system":
                 continue
             if m.role == "tool":
                 block = {"type": "tool_result", "tool_use_id": m.tool_call_id, "content": m.content}
-                # consecutive tool results go in one user turn
-                if (
-                    out
-                    and out[-1]["role"] == "user"
-                    and isinstance(out[-1]["content"], list)
-                    and all(b.get("type") == "tool_result" for b in out[-1]["content"])
-                ):
-                    out[-1]["content"].append(block)
-                else:
-                    out.append({"role": "user", "content": [block]})
+                merge_turn(out, "user", "content", [block])
                 continue
             if m.role == "assistant":
-                blocks: list[dict] = []
-                if m.content:
-                    blocks.append({"type": "text", "text": m.content})
-                for c in m.tool_calls:
-                    blocks.append({"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments})
-                out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+                if m.provider_kind == "anthropic" and m.provider_blocks:
+                    # replayed unchanged: thinking blocks and their signatures must come back exactly as sent
+                    blocks = [dict(b) for b in m.provider_blocks]
+                else:
+                    blocks = [{"type": "text", "text": m.content}] if m.content else []
+                    for c in m.tool_calls:
+                        blocks.append({"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments})
+                if blocks:  # an empty assistant turn is dropped, never sent as an empty text block
+                    merge_turn(out, "assistant", "content", blocks)
                 continue
-            out.append({"role": "user", "content": m.content})
+            if out and out[-1]["role"] == "user":
+                if m.content:
+                    merge_turn(out, "user", "content", [{"type": "text", "text": m.content}])
+            else:
+                out.append({"role": "user", "content": m.content})
         return out
 
     def _parse_response(self, model: str, data: dict) -> ModelResponse:
         if not isinstance(data.get("content"), list):
             raise ProviderError("bad_response", f"unexpected response shape: {str(data)[:200]}")
         text_parts, calls = [], []
+        kept: list[dict] = []
         for block in data["content"]:
+            if isinstance(block, dict) and block.get("type") and (block.get("type") != "text" or block.get("text")):
+                kept.append(block)
             if block.get("type") == "text":
                 text_parts.append(str(block.get("text", "")))
             elif block.get("type") == "tool_use":
@@ -81,4 +90,5 @@ class AnthropicAdapter(ModelAdapter):
             model=model,
             provider=self.config.name,
             stop_reason=data.get("stop_reason") or "",
+            provider_blocks=kept or None,
         )

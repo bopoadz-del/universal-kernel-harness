@@ -11,7 +11,7 @@ from kharness.harness import hash_token, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 GOOD = {
-    "enterprise_name": "Acme",
+    "enterprise_name": "Enterprise",
     "scope": "finance work",
     "data_dir": "data",
     "providers": [
@@ -113,7 +113,7 @@ def test_state_dir_resolution(tmp_path, deployment, monkeypatch):
     monkeypatch.setenv("KHARNESS_STATE_DIR", str(tmp_path / "env-state"))
     assert load_config(tmp_path / "h.json").state_dir == (tmp_path / "env-state").resolve()
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
-    assert default_state_dir("Example Co") == tmp_path / "xdg" / "kharness" / "example-co"
+    assert default_state_dir("Head Office") == tmp_path / "xdg" / "kharness" / "head-office"
 
 
 def test_orchestrator_ready_follows_keys(monkeypatch):
@@ -181,7 +181,7 @@ def test_harness_refuses_a_state_dir_inside_data_dir(deployment):
     h0, _, _ = make_harness(deployment, [])
     for inside in (deployment, deployment / "state", deployment / "files" / "x"):
         with pytest.raises(ConfigError, match="inside the read-only data_dir"):
-            Harness(Settings("Acme", "s", deployment, inside), h0.router)
+            Harness(Settings("Enterprise", "s", deployment, inside), h0.router)
     assert not (deployment / "state").exists() and not (deployment / "files" / "x").exists()
 
 
@@ -246,5 +246,5 @@ def test_guard_resolves_symlinks_itself(tmp_path, deployment):
     ensure_outside(tmp_path / "elsewhere", deployment)  # a real directory outside is fine
     h0, _, _ = make_harness(deployment, [])
     with pytest.raises(ConfigError, match="inside the read-only data_dir"):
-        Harness(Settings("Acme", "s", deployment, link), h0.router)
+        Harness(Settings("Enterprise", "s", deployment, link), h0.router)
     assert not (deployment / "files" / "audit.jsonl").exists()

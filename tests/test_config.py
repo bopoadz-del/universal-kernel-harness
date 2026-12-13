@@ -14,7 +14,7 @@ from .test_end_to_end import SCOPE_OK, margin_script
 
 def write_config(tmp_path, data_dir, user):
     cfg = {
-        "enterprise_name": "Acme",
+        "enterprise_name": "Enterprise",
         "scope": "finance work",
         "data_dir": str(data_dir),
         "providers": [

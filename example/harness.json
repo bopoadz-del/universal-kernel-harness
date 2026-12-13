@@ -1,6 +1,6 @@
 {
-  "enterprise_name": "Example Co",
-  "scope": "Finance, project controls and operations questions about Example Co's own files.",
+  "enterprise_name": "Enterprise",
+  "scope": "Finance, project controls and operations questions about the enterprise's own files.",
   "data_dir": "data",
   "providers": [
     {

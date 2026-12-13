@@ -49,7 +49,10 @@
 #   KHARNESS_STACK (kernel-harness), KHARNESS_CPU (1024), KHARNESS_MEMORY (2048),
 #   KHARNESS_VPC_ID + KHARNESS_SUBNET_IDS (two comma-separated public subnets in two zones; default: the
 #     default VPC and its default subnets), KHARNESS_CERTIFICATE_ARN + KHARNESS_DOMAIN_NAME (HTTPS; both or
-#     neither), KHARNESS_CONFIG_FILE (deploy/harness.json, validated locally), KHARNESS_ALLOW_DESTRUCTIVE=1
+#     neither; without them apply refuses unless KHARNESS_ALLOW_HTTP=1, because bearer tokens would cross the
+#     internet in clear text), KHARNESS_ALLOWED_CIDR (0.0.0.0/0: who may reach the load balancer),
+#     KHARNESS_LOG_RETENTION_DAYS (30; 7, 14, 30, 60, 90, 180 or 365),
+#     KHARNESS_CONFIG_FILE (deploy/harness.json, validated locally), KHARNESS_ALLOW_DESTRUCTIVE=1
 #     (let apply replace or remove the state file system or log group, or delete and recreate a stack that was
 #     deployed before or holds state), KHARNESS_EXISTING_FILE_SYSTEM_ID (a retained file system to mount when the
 #     stack is created; default: the one the old stack held, or the one tagged Name=<stack>-state),
@@ -98,6 +101,9 @@ CPU="${KHARNESS_CPU:-1024}"
 MEMORY="${KHARNESS_MEMORY:-2048}"
 CERTIFICATE_ARN="${KHARNESS_CERTIFICATE_ARN:-}"
 DOMAIN_NAME="${KHARNESS_DOMAIN_NAME:-}"
+ALLOW_HTTP="${KHARNESS_ALLOW_HTTP:-0}"
+ALLOWED_CIDR="${KHARNESS_ALLOWED_CIDR:-0.0.0.0/0}"
+LOG_RETENTION_DAYS="${KHARNESS_LOG_RETENTION_DAYS:-30}"
 WAIT_SECONDS="${KHARNESS_WAIT_SECONDS:-1800}"
 POLL_SECONDS="${KHARNESS_POLL_SECONDS:-10}"
 SECRET_NAMES=(KHARNESS_ADMIN_TOKEN_SHA256 ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY)
@@ -110,6 +116,15 @@ MIN_PYTHON="3.11.0"
 
 die() { echo "deploy: $1" >&2; exit "${2:-1}"; }
 say() { echo "deploy: $*"; }
+# an IPv4 CIDR: four octets 0-255 (decimal, no leading-zero octal surprises) and a prefix length 0-32
+valid_cidr() {
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] || return 1
+  local i
+  for i in 1 2 3 4; do
+    ((10#${BASH_REMATCH[i]} <= 255)) || return 1
+  done
+  ((10#${BASH_REMATCH[5]} <= 32))
+}
 
 TMP="$(mktemp -d)"
 chmod 700 "$TMP"
@@ -175,7 +190,12 @@ if [ "$MODE" != rollback ]; then
       || die "KHARNESS_CERTIFICATE_ARN must be an ACM certificate ARN when HTTPS is wanted" 2
     [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
       || die "KHARNESS_DOMAIN_NAME (the host name the certificate covers) is required with KHARNESS_CERTIFICATE_ARN" 2
+  elif [ "$ALLOW_HTTP" != 1 ]; then
+    die "no KHARNESS_CERTIFICATE_ARN: the load balancer would serve plain HTTP and bearer tokens would travel in clear text; set KHARNESS_CERTIFICATE_ARN and KHARNESS_DOMAIN_NAME, or KHARNESS_ALLOW_HTTP=1 for a trial" 2
   fi
+  valid_cidr "$ALLOWED_CIDR" || die "KHARNESS_ALLOWED_CIDR must be an IPv4 CIDR such as 203.0.113.0/24" 2
+  [[ "$LOG_RETENTION_DAYS" =~ ^(7|14|30|60|90|180|365)$ ]] \
+    || die "KHARNESS_LOG_RETENTION_DAYS must be 7, 14, 30, 60, 90, 180 or 365" 2
   [[ "$CPU" =~ ^(512|1024|2048|4096)$ ]] || die "KHARNESS_CPU must be 512, 1024, 2048 or 4096" 2
   [[ "$MEMORY" =~ ^(1024|2048|3072|4096|8192)$ ]] || die "KHARNESS_MEMORY must be 1024, 2048, 3072, 4096 or 8192" 2
   TAG="${IMAGE_TAG:-$(git_head | cut -c1-12 || true)}"
@@ -498,6 +518,7 @@ if [ "$MODE" = plan ]; then
     fi
   fi
   export IMAGE_REF STACK CPU MEMORY CONFIG_IN_IMAGE HEALTH_PATH CERTIFICATE_ARN DOMAIN_NAME EXISTING_FS_ID EXISTING_LOG_GROUP
+  export ALLOWED_CIDR LOG_RETENTION_DAYS
   python3 "$LIB" params "$TMP/params.json"
   if [ "$CS_TYPE" = CREATE ]; then
     say "stack $STACK does not exist; apply will create it:"
@@ -609,6 +630,7 @@ if [ "$MODE" = apply ]; then
   verified_by_ci "$DIGEST" "deploy"
   IMAGE_REF="$REPO_URI@$DIGEST"
   export IMAGE_REF STACK CPU MEMORY CONFIG_IN_IMAGE HEALTH_PATH CERTIFICATE_ARN DOMAIN_NAME
+  export ALLOWED_CIDR LOG_RETENTION_DAYS
 
   # secrets (values via 0600 files only), before the task that reads them starts
   for name in "${SECRET_NAMES[@]}"; do

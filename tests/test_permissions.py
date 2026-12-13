@@ -154,8 +154,8 @@ def test_missing_manifest_fails_loudly_unless_allowed(tmp_path, deployment):
     users = {"omar": User("omar", "Omar", set(), hash_token("t"), admin=True), "sara": User("sara", "S", set(), "h")}
     h0, _, _ = make_harness(deployment, [])  # only for its router
     with pytest.raises(ConfigError, match=r"permissions manifest .* does not exist"):
-        Harness(Settings("Acme", "s", data, data.parent / "state", users), h0.router)
-    h = Harness(Settings("Acme", "s", data, data.parent / "state", users, allow_missing_permissions=True), h0.router)
+        Harness(Settings("Enterprise", "s", data, data.parent / "state", users), h0.router)
+    h = Harness(Settings("Enterprise", "s", data, data.parent / "state", users, allow_missing_permissions=True), h0.router)
     fid = h.catalogue.file_id_for("x.csv")
     assert not h.catalogue.can_read(fid, "sara", set())
     assert h.catalogue.can_read(fid, "omar", set(), admin=True)

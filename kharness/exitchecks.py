@@ -1,9 +1,16 @@
 """Exit checks: every figure in an answer must carry a verified source pointer or formula call record.
 
-A "figure" is any quantity the answer states, however it is written:
+A "figure" is a quantity the answer states in one of these forms:
 digits (1,200,000 / 1.2 / .5 / 5e6), signed (-5, U+2212 minus 5, (1,200) as an accounting negative),
-with a percent sign or word, glued to a currency (SAR1,200, US$5, $3),
+with a percent sign or word, glued to a currency (EUR1,200, US$5, $3),
 spelled in words (twelve thousand, two lakh, forty-two percent), or glued to letters (x5, AB12).
+
+Vague quantities (VAGUE_QUANTITY) are found but never verified, so they are always removed with a reason that
+starts "cannot be verified": vulgar fractions (½, 3⁄4), fraction words (a quarter, two thirds, half of),
+dozens (a dozen), multiplier words (doubled, tripled, twofold) and Roman numerals stated as a quantity (a Roman
+numeral next to a currency or a scale, as in "XII million"). A quantity written in any other way (for example
+"a couple of", "several") is not a figure and is not checked: the check covers the forms listed here, not every
+way English can state an amount.
 
 Scales. A figure with a scale is compared at full magnitude only ("2.1 billion" must match 2,100,000,000, never 2.1).
 The scale words are listed in SCALE_WORDS (thousand(s), million(s), mn, mln, mio, billion(s), bn, bln, trillion(s),
@@ -41,12 +48,13 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 from .catalogue import Catalogue
-from .formulas import FormulaRegistry
+from .formulas import CallRecord, FormulaRegistry
 from .iso4217 import CODES as ISO_CODES
 from .sandbox import Evidence
 
@@ -296,6 +304,82 @@ WORD_FIGURE = re.compile(
     re.IGNORECASE,
 )
 GLUED = re.compile(r"\b(?:[A-Za-z_]+\d\w*|[A-Za-z]+-\d\w*)\b")
+
+# Quantities stated without digits or number words, which no source value can confirm: each is unverifiable.
+VULGAR_FRACTIONS = "½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅐⅛⅜⅝⅞⅑⅒↉"  # with U+2044 FRACTION SLASH between digits (3\u20444)
+FRACTION_WORDS = [
+    "half",
+    "halves",
+    "third",
+    "thirds",
+    "quarter",
+    "quarters",
+    "fifth",
+    "fifths",
+    "sixth",
+    "sixths",
+    "seventh",
+    "sevenths",
+    "eighth",
+    "eighths",
+    "ninth",
+    "ninths",
+    "tenth",
+    "tenths",
+    "hundredth",
+    "hundredths",
+    "thousandth",
+    "thousandths",
+]
+_FRACTIONS = "|".join(FRACTION_WORDS)
+_COUNTS = "|".join([*(w for w in _UNITS if w not in ("zero", "one")), *_TENS])
+# a fraction word after "a"/"one" states a share only when "of" follows ("a quarter of the budget"); "a third party"
+# and "one quarter" (a period) do not. After any other number word ("two thirds") it always does.
+_FRACTION_PHRASE = (
+    rf"\b(?:(?:a|an|one)[ -](?:{_FRACTIONS})(?=\s+of\b)|(?:{_COUNTS})[ -](?:{_FRACTIONS})|(?:a|one)[ -]half)\b"
+)
+_HALF = (
+    r"(?<![\w-])(?<!first )(?<!second )(?<!latter )(?<!former )(?<!back )(?<!front )"
+    r"half(?=\s+(?:of|the|a|an|as|its|their|our|his|her|that|this|those|these|again)\b)"
+    r"|(?<=\bby )half\b|(?<=\bin )half\b"
+)
+_DOZEN = rf"\b(?:a|half\s+a|{'|'.join(w for w in _UNITS if w != 'zero')}|{'|'.join(_TENS)})\s+dozens?\b"
+MULTIPLIER_WORDS = [
+    "doubled",
+    "doubling",
+    "tripled",
+    "tripling",
+    "quadrupled",
+    "quadrupling",
+    "quintupled",
+    "halved",
+    "halving",
+    "twice",
+    "thrice",
+    "twofold",
+    "threefold",
+    "fourfold",
+    "fivefold",
+    "sixfold",
+    "sevenfold",
+    "eightfold",
+    "ninefold",
+    "tenfold",
+    "hundredfold",
+]
+_ROMAN = r"(?=[MDCLXVI]{2,}\b)M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
+_SCALE_AFTER = r"thousands?|millions?|billions?|trillions?|lakhs?|crores?|bn|mn|mln|bln|tn|k|K|M|B|MM"
+VAGUE_QUANTITY: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(rf"(?<![\d.,])[\d,]*\.?\d*(?:[{VULGAR_FRACTIONS}]|\u2044\d+)"), "a fraction written as a symbol"),
+    (re.compile(_FRACTION_PHRASE, re.IGNORECASE), "a fraction written in words"),
+    (re.compile(_HALF, re.IGNORECASE), "a fraction written in words"),
+    (re.compile(_DOZEN, re.IGNORECASE), "a count written as dozens"),
+    (re.compile(rf"\b(?:{'|'.join(MULTIPLIER_WORDS)})\b", re.IGNORECASE), "a multiple written in words"),
+    (
+        re.compile(rf"(?:(?:\b[A-Z]{{3}}|{_SYMBOLS})[ \t\u00a0]?)?\b{_ROMAN}\b(?:[ \t\u00a0](?:{_SCALE_AFTER})\b)?"),
+        "a Roman numeral",
+    ),
+]
 DATE = re.compile(r"(?<![\w.])(\d{4})-(\d{2})(?:-(\d{2}))?(?![\w.])")
 ORDINAL = re.compile(r"(?<!\w)\d+(?:st|nd|rd|th)\b", re.IGNORECASE)
 PERIOD = re.compile(r"^(?:Q[1-4]|H[12]|FY\d{2,4}|CY\d{2,4})$", re.IGNORECASE)
@@ -492,6 +576,12 @@ def find_figures(
         return any(a < e and s < b for s, e in spans)
 
     out: list[Figure] = []
+    for pattern, reason in VAGUE_QUANTITY:
+        for m in pattern.finditer(text):
+            if not m.group(0).strip() or blocked(m.start(), m.end()) or not _states_quantity(m, reason, text):
+                continue
+            out.append(Figure(m.start(), m.end(), m.group(0), 0.0, 0, unverifiable=reason))
+            spans.append((m.start(), m.end()))
     for m in DIGIT_FIGURE.finditer(text):
         num_end = m.end("close") if m.group("close") else m.end("exp") if m.group("exp") else m.end("num")
         if blocked(m.start(), num_end):
@@ -617,6 +707,20 @@ def find_figures(
     return out
 
 
+def _states_quantity(m: re.Match[str], reason: str, text: str) -> bool:
+    """A Roman numeral is a quantity only with a currency or a scale ("XII million", "USD IV bn"); alone it is a
+    label ("Phase II"). Every other vague-quantity match is one."""
+    if reason != "a Roman numeral":
+        return True
+    token = m.group(0)
+    roman = re.search(_ROMAN, token)
+    if roman is None:
+        return False
+    before, after = token[: roman.start()].strip(), token[roman.end() :].strip()
+    has_currency = bool(before) and (before in CURRENCY_CODES or before in CURRENCY_SYMBOLS)
+    return has_currency or bool(after)
+
+
 def _close(a: float, b: float, tol: float) -> bool:
     return abs(a - b) <= tol or math.isclose(a, b, rel_tol=1e-12)
 
@@ -698,7 +802,7 @@ def check_answer(
     question: str,
     evidence: Evidence,
     registry: FormulaRegistry,
-    call_ids: set[str],
+    call_ids: set[str] | Mapping[str, CallRecord],
     catalogue: Catalogue,
     user_id: str,
     groups: set[str],
@@ -729,7 +833,7 @@ def check_answer(
             # re-check readability at exit: a file the user can no longer read is not a source
             if not catalogue.can_read(fid, user_id, groups, admin):
                 return False, None, None, False, None
-            e = catalogue.entries[fid]
+            e = catalogue.entry(fid)
             return (
                 True,
                 evidence.values[ref],
@@ -737,9 +841,12 @@ def check_answer(
                 ref in evidence.percent_format,
                 {"kind": "file", "pointer": ref, "path": e.path, "version": e.version[:12]},
             )
-        if ref not in call_ids or ref not in registry.calls:
+        # a turn passes its own records; a bare set of ids is looked up in the registry's window of recent calls
+        rec = (
+            call_ids.get(ref) if isinstance(call_ids, Mapping) else registry.calls.get(ref) if ref in call_ids else None
+        )
+        if rec is None:
             return False, None, None, False, None
-        rec = registry.calls[ref]
         return (
             True,
             rec.output,

@@ -130,6 +130,30 @@ def test_deploy_jobs_need_lint_test_and_image() -> None:
     assert {"gate"} <= upstream("ci.yml", "deploy")
 
 
+def test_ci_deploy_waits_for_every_other_job_in_its_run() -> None:
+    """The deploy is the last step of ci: every other job of the workflow, the live smoke included, gates it."""
+    all_jobs = set(jobs("ci.yml"))
+    for wf, jid in deploy_jobs():
+        if wf == "ci.yml":
+            assert all_jobs - {jid} <= upstream(wf, jid), sorted(all_jobs - {jid} - upstream(wf, jid))
+
+
+def _https_choices() -> set[str]:
+    """The settings deploy_aws.sh names when it refuses to deploy without a certificate."""
+    script = (ROOT / "scripts" / "deploy_aws.sh").read_text()
+    line = next(ln for ln in script.splitlines() if "die" in ln and "clear text" in ln)
+    return set(re.findall(r"KHARNESS_[A-Z_]+", line))
+
+
+def test_deploy_jobs_pass_every_https_choice_the_script_offers() -> None:
+    names = _https_choices()
+    assert len(names) >= 3, names
+    for wf, jid in deploy_jobs():
+        for step in jobs(wf)[jid].get("steps", []):
+            if "./scripts/deploy_aws.sh" in str(step.get("run", "")):
+                assert names <= set(step.get("env", {})), (wf, jid, sorted(names - set(step.get("env", {}))))
+
+
 def test_ci_deploys_only_on_push_to_main_with_secrets() -> None:
     cond = jobs("ci.yml")["deploy"]["if"]
     for part in (

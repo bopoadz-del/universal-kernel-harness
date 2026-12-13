@@ -6,7 +6,15 @@ import os
 import pytest
 
 from kharness.audit import AuditLog
-from kharness.state import SCHEMA_VERSION, StateError, atomic_write_text, migrate, read_state, write_state
+from kharness.state import (
+    SCHEMA_VERSION,
+    CorruptStateError,
+    StateError,
+    atomic_write_text,
+    migrate,
+    read_state,
+    write_state,
+)
 
 from .conftest import make_harness
 
@@ -58,16 +66,30 @@ def test_unknown_fields_in_state_do_not_stop_boot(deployment):
 
 
 @pytest.mark.parametrize("name", ["formulas.json", "kernels.json", "permissions.json"])
-def test_torn_state_file_is_moved_aside_and_seed_used(deployment, name, caplog):
+def test_a_torn_state_file_stops_boot_and_stays_in_place(deployment, name):
     h, _, _ = make_harness(deployment, [])
     p = h.state_dir / name
-    p.write_text(p.read_text()[:25])  # a crash mid-write under the old non-atomic writer
-    h2, _, _ = make_harness(deployment, [])
+    torn = p.read_text()[:25]  # a crash mid-write under the old non-atomic writer
+    p.write_text(torn)
+    with pytest.raises(CorruptStateError, match="allow_state_reset"):
+        make_harness(deployment, [])
+    assert p.read_text() == torn and not list(h.state_dir.glob(f"{name}.corrupt-*"))
+
+
+@pytest.mark.parametrize("name", ["formulas.json", "kernels.json", "permissions.json"])
+def test_with_reset_allowed_a_torn_state_file_is_moved_aside_audited_and_the_seed_used(deployment, name, caplog):
+    h, _, _ = make_harness(deployment, [])
+    p = h.state_dir / name
+    p.write_text(p.read_text()[:25])
+    h2, _, _ = make_harness(deployment, [], allow_state_reset=True)
     moved = list(h.state_dir.glob(f"{name}.corrupt-*"))
     assert len(moved) == 1 and moved[0].read_text().startswith("{")
     assert "regional_margin" in [k["name"] for k in h2.kernels.index("sara")]
     assert any("moved aside" in r.getMessage() for r in caplog.records)
     assert json.loads(p.read_text())["schema_version"] == SCHEMA_VERSION
+    resets = [e["record"] for e in h2.audit.tail(50) if e["kind"] == "state_reset"]
+    assert resets == [{"file": name, "moved_to": moved[0].name, "reason": resets[0]["reason"]}]
+    assert resets[0]["reason"]
 
 
 def test_atomic_write_never_leaves_a_partial_file(tmp_path, monkeypatch):
@@ -92,8 +114,12 @@ def test_read_state_missing_and_parse_failure(tmp_path):
             raise ValueError("list expected")
         return items
 
-    assert read_state(tmp_path / "f.json", "formulas", parse) is None
-    assert list(tmp_path.glob("f.json.corrupt-*"))
+    with pytest.raises(CorruptStateError):
+        read_state(tmp_path / "f.json", "formulas", parse)
+    assert not list(tmp_path.glob("f.json.corrupt-*"))
+    seen = []
+    assert read_state(tmp_path / "f.json", "formulas", parse, lambda *a: seen.append(a)) is None
+    assert list(tmp_path.glob("f.json.corrupt-*")) and seen[0][0] == tmp_path / "f.json"
 
 
 def test_torn_final_audit_line_is_quarantined_and_recorded(tmp_path):

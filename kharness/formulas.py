@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import json
 import logging
 import math
 import operator
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError, model_validator
 
@@ -300,10 +303,62 @@ def validate_expression(expr: str) -> ast.Expression:
     return tree
 
 
+MAX_CALL_RECORDS = 10_000
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _locked(fn: _F) -> _F:
+    """Run a FormulaRegistry method under the registry's lock (re-entrant: methods call one another)."""
+
+    @functools.wraps(fn)
+    def wrapper(self: FormulaRegistry, *args: Any, **kwargs: Any) -> Any:
+        with self.lock:
+            return fn(self, *args, **kwargs)
+
+    return cast(_F, wrapper)
+
+
+class RecentCalls:
+    """The newest call records, oldest dropped first: a long-running server never keeps every call it served.
+
+    A turn keeps its own records (orchestrator.Session.call_records) for its exit check and audit entry; this
+    window only serves lookups of recent calls by id.
+    """
+
+    def __init__(self, limit: int = MAX_CALL_RECORDS) -> None:
+        self.limit = limit
+        self._items: OrderedDict[str, CallRecord] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def add(self, rec: CallRecord) -> None:
+        with self._lock:
+            self._items[rec.id] = rec
+            while len(self._items) > self.limit:
+                self._items.popitem(last=False)
+
+    def get(self, call_id: str) -> CallRecord | None:
+        with self._lock:
+            return self._items.get(call_id)
+
+    def __contains__(self, call_id: object) -> bool:
+        with self._lock:
+            return call_id in self._items
+
+    def __getitem__(self, call_id: str) -> CallRecord:
+        with self._lock:
+            return self._items[call_id]
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
 class FormulaRegistry:
-    def __init__(self) -> None:
+    def __init__(self, max_calls: int = MAX_CALL_RECORDS) -> None:
         self._formulas: dict[str, Formula] = {}
-        self.calls: dict[str, CallRecord] = {}
+        self.calls = RecentCalls(max_calls)
+        # saving, reviewing and loading formulas change several entries at once; answers read them concurrently
+        self.lock = threading.RLock()
         # called with (formula, event) after a formula is saved, reviewed or suspended
         self.listeners: list[Callable[[Formula, str], None]] = []
 
@@ -311,6 +366,7 @@ class FormulaRegistry:
         for fn in list(self.listeners):
             fn(f, event)
 
+    @_locked
     def dependents(self, qualified: str) -> set[str]:
         """The formula itself and every formula that calls it, directly or through other formulas."""
         out = {qualified}
@@ -340,21 +396,30 @@ class FormulaRegistry:
         return names
 
     # ---- lookup ----
+    @_locked
     def get(self, qualified: str) -> Formula:
         if qualified not in self._formulas:
             raise FormulaError(f"no formula named {qualified!r}")
         return self._formulas[qualified]
 
+    @_locked
     def visible(self, user_id: str) -> list[Formula]:
+        with self.lock:
+            return self._visible(user_id)
+
+    def _visible(self, user_id: str) -> list[Formula]:
         own = f"user.{user_id}"
         return [f for f in self._formulas.values() if f.namespace in (ENTERPRISE, own)]
 
+    @_locked
     def all(self) -> list[Formula]:
         return list(self._formulas.values())
 
+    @_locked
     def enterprise(self) -> list[Formula]:
         return [f for f in self._formulas.values() if f.namespace == ENTERPRISE]
 
+    @_locked
     def index(self, user_id: str) -> list[dict]:
         return [
             {
@@ -484,12 +549,14 @@ class FormulaRegistry:
             raise FormulaError(f"{f.qualified}: result is not a finite number")
         return result
 
+    @_locked
     def evaluate(self, f: Formula, values: dict[str, float]) -> float:
         try:
             return self._run(f, values, 0, time.monotonic() + TIME_LIMIT)
         except RecursionError:
             raise FormulaError(f"{f.qualified}: formula nests too deeply to evaluate") from None
 
+    @_locked
     def call(self, qualified: str, inputs: dict[str, Any], user_id: str) -> CallRecord:
         """Answer-time call. Inputs are {name: {"value": x, "unit": u}}; a wrong unit or range is refused."""
         f = self.get(qualified)
@@ -516,7 +583,7 @@ class FormulaRegistry:
             output=output,
             unit=f.unit,
         )
-        self.calls[rec.id] = rec
+        self.calls.add(rec)
         return rec
 
     # ---- saving ----
@@ -532,6 +599,7 @@ class FormulaRegistry:
             if not math.isclose(got, t.expected, rel_tol=1e-9, abs_tol=t.tolerance):
                 raise FormulaError(f"{f.qualified}: test {t.inputs} expected {t.expected}, got {got}")
 
+    @_locked
     def save(self, f: Formula) -> Formula:
         validate_expression(f.expression)
         if f.namespace != ENTERPRISE and not f.namespace.startswith("user."):
@@ -577,6 +645,7 @@ class FormulaRegistry:
                 f.review_note = json.dumps({"near_duplicate_of": e.qualified, "comparison": diffs})
                 return
 
+    @_locked
     def clear_review(self, qualified: str, approved: bool, reviewer: str) -> Formula:
         f = self.get(qualified)
         if f.status != "pending_review":
@@ -601,9 +670,12 @@ class FormulaRegistry:
                 self._notify(f, "suspended")
 
     # ---- persistence ----
+    @_locked
     def dump(self) -> list[dict]:
-        return [f.to_dict() for f in self._formulas.values()]
+        with self.lock:
+            return [f.to_dict() for f in self._formulas.values()]
 
+    @_locked
     def load(self, items: list[dict]) -> None:
         """Load saved or seed formulas. A saved formula that no longer passes its re-check is suspended, not fatal."""
         if not isinstance(items, list):

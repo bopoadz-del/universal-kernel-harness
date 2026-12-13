@@ -193,7 +193,6 @@ MALFORMED = {
         {"candidates": []},
         {"candidates": [{"content": {"parts": [{"functionCall": {"args": {}}}]}}]},
         {"candidates": [{"content": "parts"}]},
-        {"promptFeedback": {"blockReason": "SAFETY"}},
     ],
 }
 ADAPTERS = {

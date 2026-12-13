@@ -195,6 +195,8 @@ class Env:
             "GITHUB_TOKEN": GH_TOKEN,
             "KHARNESS_POLL_SECONDS": "0",
             "KHARNESS_STATE_DIR": str(self.tmp / "kstate"),
+            # these tests deploy without a certificate; the refusal itself is tested with this unset
+            "KHARNESS_ALLOW_HTTP": "1",
         }
         base.update(env)
         base = {k: v for k, v in base.items() if v != "<unset>"}
@@ -233,6 +235,8 @@ def deployed(
         "ConfigPath": "/app/deploy/harness.json",
         "Cpu": "1024",
         "Memory": "2048",
+        "AllowedCidr": "0.0.0.0/0",
+        "LogRetentionDays": "30",
         "AnthropicKey": "true",
         "OpenAIKey": "false",
         "GeminiKey": "false",
@@ -541,6 +545,20 @@ def test_https_with_certificate_and_domain(env: Env) -> None:
     assert gate[gate.index("--connect-to") + 1] == "harness.example.com:443:kh-alb-1.eu-central-1.elb.amazonaws.com:443"
 
 
+@pytest.mark.parametrize(("cidr", "days"), [("203.0.113.0/24", "90"), ("198.51.100.7/32", "7")])
+def test_ingress_cidr_and_log_retention_reach_the_stack(env: Env, cidr: str, days: str) -> None:
+    r = env.run("apply", KHARNESS_ALLOWED_CIDR=cidr, KHARNESS_LOG_RETENTION_DAYS=days)
+    assert r.returncode == 0, r.stderr
+    p = env.stack_params()
+    assert (p["AllowedCidr"], p["LogRetentionDays"]) == (cidr, days)
+
+
+def test_https_needs_no_http_opt_in(env: Env) -> None:
+    arn = "arn:aws:acm:eu-central-1:123456789012:certificate/0f0e-11"
+    r = env.run("apply", KHARNESS_ALLOW_HTTP="<unset>", KHARNESS_CERTIFICATE_ARN=arn, KHARNESS_DOMAIN_NAME="h.example.com")
+    assert r.returncode == 0, r.stderr
+
+
 def test_explicit_network_skips_discovery(env: Env) -> None:
     r = env.run("apply", KHARNESS_VPC_ID="vpc-0fff", KHARNESS_SUBNET_IDS="subnet-01,subnet-02")
     assert r.returncode == 0, r.stderr
@@ -692,6 +710,12 @@ def test_rollback_without_stack(env: Env) -> None:
         ({"KHARNESS_CERTIFICATE_ARN": "arn:aws:acm:eu-central-1:123456789012:certificate/ab"}, "KHARNESS_DOMAIN_NAME"),
         ({"KHARNESS_DOMAIN_NAME": "harness.example.com"}, "ACM certificate ARN"),
         ({"KHARNESS_CPU": "3"}, "KHARNESS_CPU must be"),
+        ({"KHARNESS_ALLOW_HTTP": "<unset>"}, "KHARNESS_ALLOW_HTTP=1"),
+        ({"KHARNESS_ALLOW_HTTP": "yes"}, "clear text"),
+        ({"KHARNESS_ALLOWED_CIDR": "10.0.0.0"}, "KHARNESS_ALLOWED_CIDR must be"),
+        ({"KHARNESS_ALLOWED_CIDR": "300.1.1.1/24"}, "KHARNESS_ALLOWED_CIDR must be"),
+        ({"KHARNESS_ALLOWED_CIDR": "10.0.0.0/33"}, "KHARNESS_ALLOWED_CIDR must be"),
+        ({"KHARNESS_LOG_RETENTION_DAYS": "45"}, "KHARNESS_LOG_RETENTION_DAYS must be"),
     ],
 )
 def test_validation_failures_stop_before_aws(env: Env, overrides: dict[str, str], message: str) -> None:

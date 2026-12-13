@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import re
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -39,7 +40,6 @@ class Table:
 class Paragraph:
     text: str
     pointer: str
-    confidence: str = "high"  # "low" for text recognised from scanned pages
 
 
 @dataclass
@@ -50,6 +50,21 @@ class ParsedFile:
     kind: str
     tables: list[Table] = field(default_factory=list)
     paragraphs: list[Paragraph] = field(default_factory=list)
+    # what parsing could not read, e.g. PDF pages with no text layer (scans): shown with the file, never guessed at
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ParseLimits:
+    """Caps a file must stay under before it is parsed in full; a file over a cap is refused and listed."""
+
+    max_cells: int = 2_000_000  # spreadsheet cells read, across every sheet
+    max_pages: int = 2_000  # PDF pages
+    max_unzipped_bytes: int = 512 * 1024 * 1024  # the uncompressed size of an XLSX archive's members
+
+
+class FileTooLarge(ValueError):
+    pass
 
 
 @dataclass
@@ -64,6 +79,7 @@ class CatalogueEntry:
     sheets: list[dict]
     date_range: list[str] | None
     summary: str
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -285,7 +301,8 @@ def _col_letter(i: int) -> str:
     return s
 
 
-def parse_file(path: Path, file_id: str, version: str) -> ParsedFile:
+def parse_file(path: Path, file_id: str, version: str, limits: ParseLimits | None = None) -> ParsedFile:
+    limits = limits or ParseLimits()
     ext = path.suffix.lower()
     pf = ParsedFile(file_id=file_id, path=str(path), version=version, kind=ext.lstrip("."))
     base = f"{file_id}@{version[:8]}"
@@ -296,11 +313,17 @@ def parse_file(path: Path, file_id: str, version: str) -> ParsedFile:
     elif ext in (".xlsx", ".xlsm"):
         import openpyxl
 
+        _check_archive(path, limits)
         wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        cells = 0
         for ws in wb.worksheets:
             sheet_rows: list[list] = []
             formats: list[list[bool]] = []
             for r in ws.iter_rows():
+                cells += len(r)
+                if cells > limits.max_cells:
+                    wb.close()
+                    raise FileTooLarge(f"the workbook has more than {limits.max_cells} cells")
                 values = [_fmt(getattr(c, "value", None)) for c in r]
                 if any(v is not None and v != "" for v in values):
                     sheet_rows.append(values)
@@ -321,12 +344,30 @@ def parse_file(path: Path, file_id: str, version: str) -> ParsedFile:
         from pypdf import PdfReader
 
         reader = PdfReader(str(path))
+        if len(reader.pages) > limits.max_pages:
+            raise FileTooLarge(f"the PDF has {len(reader.pages)} pages, more than {limits.max_pages}")
+        blank = []
         for n, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
+            if not text.strip():
+                blank.append(n)
             _paragraphs(pf, text, base, f"page{n}")
+        if blank:
+            pages = ", ".join(map(str, blank))
+            pf.warnings.append(f"no text layer on page(s) {pages}: scanned pages are not read, so they hold no sources")
     else:
         raise ValueError(f"unsupported file type {ext}")
     return pf
+
+
+def _check_archive(path: Path, limits: ParseLimits) -> None:
+    """Refuse an XLSX whose members would unpack past the cap, before any of it is decompressed."""
+    import zipfile
+
+    with zipfile.ZipFile(path) as zf:
+        total = sum(i.file_size for i in zf.infolist())
+    if total > limits.max_unzipped_bytes:
+        raise FileTooLarge(f"the workbook unpacks to {total} bytes, more than {limits.max_unzipped_bytes}")
 
 
 def is_percent_format(number_format: object) -> bool:
@@ -369,8 +410,17 @@ def _paragraphs(pf: ParsedFile, text: str, base: str, prefix: str) -> None:
 
 
 class Catalogue:
-    def __init__(self, root: Path, manifest: PermissionsManifest, extra_roots: dict[str, Path] | None = None):
+    def __init__(
+        self,
+        root: Path,
+        manifest: PermissionsManifest,
+        extra_roots: dict[str, Path] | None = None,
+        limits: ParseLimits | None = None,
+    ):
         """`root` holds the shipped files; each extra root is catalogued under its prefix (e.g. "uploads")."""
+        self.limits = limits or ParseLimits()
+        # ingest (an upload) changes entries while answers read them on other threads
+        self.lock = threading.RLock()
         self.root = Path(root)
         self.extra_roots = {k: Path(v) for k, v in (extra_roots or {}).items()}
         self.manifest = manifest
@@ -400,6 +450,10 @@ class Catalogue:
         return str(path.relative_to(self.root))
 
     def ingest(self, path: Path) -> CatalogueEntry | None:
+        with self.lock:
+            return self._ingest(path)
+
+    def _ingest(self, path: Path) -> CatalogueEntry | None:
         rel = self.rel_path(path)
         if path.suffix.lower() not in SUPPORTED:
             self.failures[rel] = f"unsupported file type {path.suffix or '(none)'}"
@@ -417,7 +471,7 @@ class Catalogue:
             self._apply_access(fid, access)
             return self.entries[fid]
         try:
-            pf = parse_file(path, fid, version)
+            pf = parse_file(path, fid, version, self.limits)
         except Exception as exc:  # noqa: BLE001 - any parser failure is listed for the admin, never silently skipped
             self.failures[rel] = f"parse failed: {exc}"
             return None
@@ -434,6 +488,7 @@ class Catalogue:
             sheets=[{"sheet": t.sheet, "columns": t.columns, "rows": len(t.rows)} for t in pf.tables],
             date_range=_date_range(pf),
             summary=_summary(pf),
+            warnings=list(pf.warnings),
         )
         self.entries[fid] = entry
         return entry
@@ -443,7 +498,8 @@ class Catalogue:
         e.owner, e.readers, e.data_class = access.owner, list(access.readers), access.data_class
 
     def can_read(self, file_id: str, user_id: str, groups: set[str], admin: bool = False) -> bool:
-        e = self.entries.get(file_id)
+        with self.lock:
+            e = self.entries.get(file_id)
         if not e:
             return False
         principals = {user_id, "*"} | {f"group:{g}" for g in groups}
@@ -452,13 +508,27 @@ class Catalogue:
         return e.owner == user_id or bool(principals & set(e.readers))
 
     def permitted(self, user_id: str, groups: set[str], admin: bool = False) -> set[str]:
-        return {fid for fid in self.entries if self.can_read(fid, user_id, groups, admin)}
+        with self.lock:
+            return {fid for fid in self.entries if self.can_read(fid, user_id, groups, admin)}
+
+    def entry(self, file_id: str) -> CatalogueEntry:
+        with self.lock:
+            return self.entries[file_id]
+
+    def snapshot(self) -> list[CatalogueEntry]:
+        with self.lock:
+            return list(self.entries.values())
+
+    def failure_list(self) -> dict[str, str]:
+        with self.lock:
+            return dict(self.failures)
 
     def query(self, text: str, permitted: set[str], limit: int = 8) -> list[dict]:
         terms = [t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 1]
         scored = []
-        for fid in permitted:
-            e = self.entries[fid]
+        with self.lock:
+            chosen = [self.entries[fid] for fid in permitted if fid in self.entries]
+        for e in chosen:
             hay = " ".join([e.path, e.summary, json.dumps(e.sheets)]).lower()
             score = sum(hay.count(t) for t in terms)
             if score or not terms:

@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "plan (show the change set only), apply (build if needed and deploy this commit) or rollback"
+        description: "plan (show the change set only), apply (deploy the image the checks job built and verified for this commit) or rollback"
         type: choice
         options: [plan, apply, rollback]
         default: plan
@@ -77,6 +77,9 @@ jobs:
           KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
           KHARNESS_CERTIFICATE_ARN: ${{ vars.KHARNESS_CERTIFICATE_ARN }}
           KHARNESS_DOMAIN_NAME: ${{ vars.KHARNESS_DOMAIN_NAME }}
+          KHARNESS_ALLOW_HTTP: ${{ vars.KHARNESS_ALLOW_HTTP }}
+          KHARNESS_ALLOWED_CIDR: ${{ vars.KHARNESS_ALLOWED_CIDR }}
+          KHARNESS_LOG_RETENTION_DAYS: ${{ vars.KHARNESS_LOG_RETENTION_DAYS }}
           # read-only token: the deploy trusts a CI run only once the GitHub API confirms it
           GITHUB_TOKEN: ${{ github.token }}
           MODE: ${{ inputs.mode }}
