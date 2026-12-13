@@ -709,3 +709,18 @@ def test_the_rekey_command_moves_notebooks_from_an_earlier_name(tmp_path, deploy
     with pytest.raises(SystemExit) as e:
         cli.main(["rekey-notebook", "--config", str(p), "--from", "Enterprise"])
     assert e.value.code == 2 and "nothing to move" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("first", "then"), [("1,150,000 USD", "1,175,000 USD"), ("480,000 USD", "495,000 USD")])
+def test_updating_a_user_choice_to_a_figure_the_user_states_is_saved(deployment, first, then):
+    def update(msgs):
+        rec = next(r for r in notebook_records(msgs) if r["type"] == "user_choice")
+        content = choice("North revenue", then, [first])
+        return [("update_note", {"scope": PERMANENT, "id": rec["id"], "type": "user_choice", "content": content})]
+
+    script = [SCOPE_OK, save(PERMANENT, "user_choice", choice("North revenue", first, ["1 USD"])), "Ok."]
+    h, _, _ = make_harness(deployment, [*script, SCOPE_OK, update, "Updated."])
+    ask(h, "sara", f"Use {first}, not 1 USD", "c1")
+    r = ask(h, "sara", f"Make it {then} instead of {first}", "c2")
+    assert last_result(r)["note"]["content"]["chosen"] == then
+    assert [n.content["chosen"] for n in h.notebook.notes("sara", None)] == [then]
