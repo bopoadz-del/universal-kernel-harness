@@ -163,6 +163,59 @@ def test_rotated_page_renders_and_reads_in_displayed_coordinates():
     assert drawings.text_layer(SHEET, 2, (240, 40, 270, 160)).strip() == "SPAN 1.234,5"
 
 
+# one page per rotation, same content in PDF space: "LEFT 1,250" near the top-left (x 20..83, y 260..269 from the
+# bottom), "RIGHT 7,800" near the bottom-right (x 300..371, y 30..39) and a filled box (x 20..60, y 100..130).
+# Displayed coordinates worked out by hand from the rotation:
+#   /Rotate 180 (400 x 300 shown): x = 400 - px, y = py.       /Rotate 270 (300 x 400 shown): x = 300 - py, y = 400 - px
+TURNED = make_pdf(
+    [
+        {
+            "w": 400,
+            "h": 300,
+            "rotate": rot,
+            "texts": [(20, 260, 12, "LEFT 1,250"), (300, 30, 12, "RIGHT 7,800")],
+            "rects": [(20, 100, 40, 30)],
+        }
+        for rot in (180, 270)
+    ]
+)
+TURNED_ZONES = {
+    # page: (zone around LEFT, zone around RIGHT, the box, an empty zone)
+    1: ((310, 255, 390, 275), (20, 25, 110, 45), (340, 100, 380, 130), (100, 100, 200, 200)),
+    2: ((25, 310, 45, 390), (255, 20, 275, 110), (170, 340, 200, 380), (100, 100, 200, 200)),
+}
+
+
+@pytest.mark.parametrize("page", [1, 2])
+def test_half_and_three_quarter_turned_pages_read_in_displayed_coordinates(page):
+    left, right, box, empty = TURNED_ZONES[page]
+    # the rendering (pdfium's own rotation) agrees with the hand-worked position of the box
+    assert dark_fraction(drawings.render_zone(TURNED, page, box, 2, 10**7)) == 1.0
+    assert dark_fraction(drawings.render_zone(TURNED, page, empty, 2, 10**7)) == 0.0
+    # and the text layer read for a zone is the text shown there, not the text at a mirrored position
+    assert drawings.text_layer(TURNED, page, left).strip() == "LEFT 1,250"
+    assert drawings.text_layer(TURNED, page, right).strip() == "RIGHT 7,800"
+    assert drawings.text_layer(TURNED, page, empty).strip() == ""
+
+
+@pytest.mark.parametrize("page", [1, 2])
+def test_verify_on_turned_pages_confirms_only_what_the_zone_holds(page):
+    left, right, _, _ = TURNED_ZONES[page]
+    items = [
+        {"text": "1,250", "type": "dimension", "confidence": "high"},
+        {"text": "7,800", "type": "dimension", "confidence": "high"},
+        {"text": "LEFT", "type": "label", "confidence": "high"},
+    ]
+    fake = FakeVision({"vision-primary": [(200, reply(items)), (200, reply(items))]})
+    cfg = vision_cfg(unit_scales=[1])
+    out = drawings.verify_zone(TURNED, page, left, "left", cfg, fake.client(), "internal")
+    assert [i["status"] for i in out["items"]] == ["confirmed", "unconfirmed", "confirmed"]
+    assert out["text_layer_chars"] == len("LEFT 1,250")
+    out = drawings.verify_zone(TURNED, page, right, "right", cfg, fake.client(), "internal")
+    assert [i["status"] for i in out["items"]] == ["unconfirmed", "confirmed", "unconfirmed"]
+    assert out["items"][0]["missing"] == ["1,250"] and out["text_layer_chars"] == len("RIGHT 7,800")
+
+
 def test_text_layer_is_only_the_zone():
     assert drawings.text_layer(SHEET, 1, ZONE_A).strip() == "WIDTH 3,400"
     assert drawings.text_layer(SHEET, 1, ZONE_B).strip() == "NOTE 12.5"
@@ -279,6 +332,56 @@ def test_empty_text_layer_confirms_nothing():
     assert drawings.verify_items(items, "", [1, 1000])[0].status == "unconfirmed"
 
 
+def one(text, layer, scales, confidence="high", kind="dimension"):
+    items = drawings.parse_reply(
+        json.dumps({"extracted_items": [{"text": text, "type": kind, "confidence": confidence}]})
+    )
+    return drawings.verify_items(items, layer, scales)[0]
+
+
+@pytest.mark.parametrize(
+    ("reading", "layer"),
+    [
+        ("3400", "3.4"),  # millimetres read, metres written
+        ("12500 mm", "L = 12.5 m"),
+        ("3.4", "3400"),  # metres read, millimetres written
+        ("12.5 m", "12500"),
+    ],
+)
+def test_declared_unit_scale_confirms_both_directions(reading, layer):
+    assert one(reading, layer, [1, 1000]).status == "confirmed"
+    # the same pair with the factor not declared is not confirmed, in either direction
+    item = one(reading, layer, [1])
+    assert item.status == "unconfirmed" and item.missing == drawings.numbers_in(reading)
+
+
+def test_only_declared_factors_count():
+    assert one("340", "3.4", [1, 1000]).status == "unconfirmed"  # 100 is not declared
+    assert one("340", "3.4", [1, 100]).status == "confirmed"
+    assert one("0.034", "3.4", [1, 100]).status == "confirmed"
+
+
+def test_unit_scales_confirm_generously_on_small_numbers():
+    # documented behaviour: with [1, 1000] a bare "3" in the zone (a grid label, say) confirms 3000 and 0.003,
+    # because each could be the same length in the other unit; only the declared factors widen what matches
+    for reading in ("3000", "0.003", "0.0030", "3 m"):
+        assert one(reading, "GRID 3", [1, 1000]).status == "confirmed"
+    for reading in ("3000", "0.0030"):
+        assert one(reading, "GRID 3", [1]).status == "unconfirmed"
+    # "0.003" also matches 3 under the separator rule alone (a thousands group after 0), with no factor at all
+    assert one("0.003", "GRID 3", [1]).status == "confirmed"
+    assert one("30", "GRID 3", [1, 1000]).status == "unconfirmed"
+
+
+@pytest.mark.parametrize("text", ["\u2300", "+/-", "#"])
+def test_item_with_neither_number_nor_word_is_never_confirmed(text):
+    # nothing in a text layer can vouch for a lone symbol, even when the same symbol is in the zone
+    for layer in (text, f"WIDTH 3,400 {text}"):
+        item = one(text, layer, [1, 1000], kind="note")
+        assert item.status == "unconfirmed" and item.checked == "words" and item.missing == [text]
+    assert one(text, text, [1], confidence="unreadable", kind="note").status == "unreadable"
+
+
 # ---------- the model call ----------
 
 
@@ -327,6 +430,31 @@ def test_fallback_model_answers_when_the_primary_errors():
     assert [(f["model"], f["kind"]) for f in result["failed_attempts"]] == [("vision-primary", "server")]
     assert [r["body"]["model"] for r in fake.requests] == ["vision-primary", "vision-backup"]
     assert result["items"][0]["status"] == "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("fallbacks", "answers"),
+    [
+        (["vision-backup"], {"vision-primary": (500, "down"), "vision-backup": (200, reply([]))}),
+        (
+            ["vision-backup", "vision-third"],
+            {
+                "vision-primary": (429, "slow down"),
+                "vision-backup": (200, {"choices": [{"message": {"content": "not json"}}]}),
+                "vision-third": (200, reply([])),
+            },
+        ),
+    ],
+)
+def test_every_model_attempt_asks_for_temperature_zero(fallbacks, answers):
+    fake = FakeVision(answers)
+    result = drawings.verify_zone(
+        SHEET, 1, ZONE_A, "a", vision_cfg(fallback_models=fallbacks), fake.client(), "internal"
+    )
+    assert result["model"] == fallbacks[-1]
+    assert [r["body"]["model"] for r in fake.requests] == ["vision-primary", *fallbacks]
+    for r in fake.requests:
+        assert "temperature" in r["body"] and r["body"]["temperature"] == 0 and r["body"]["temperature"] is not False
 
 
 def test_malformed_primary_reply_falls_back_and_is_recorded():
@@ -534,3 +662,60 @@ def test_api_error_mapping(api):
     assert any(e["kind"] == "drawing_read_failed" for e in h.audit.tail(10, None))
     h.vision = None
     assert c.post("/api/drawings/read", json=body("finance/sheet.pdf"), headers=SARA).status_code == 503
+
+
+@pytest.fixture
+def api_files(deployment):
+    """A catalogue with drawings under names that are not .pdf: a CSV, and real PDF bytes saved as .txt."""
+    (deployment / "files" / "finance" / "sheet.pdf").write_bytes(SHEET)
+    (deployment / "files" / "finance" / "sheet.txt").write_bytes(SHEET)
+    h, _, _ = make_harness(deployment, [])
+    fake = FakeVision({"vision-primary": (200, reply([{"text": "3,400", "type": "dimension", "confidence": "high"}]))})
+    h.vision, h.http_client = vision_cfg(), fake.client()
+    return TestClient(create_app(h), raise_server_exceptions=False), h, fake
+
+
+def refusals(h):
+    return [e["record"] for e in h.audit.tail(30, None) if e["kind"] == "drawing_read_refused"]
+
+
+@pytest.mark.parametrize("path", ["finance/sales.csv", "finance/sheet.txt"])
+def test_non_pdf_catalogue_entry_is_refused_before_pdfium(api_files, monkeypatch, path):
+    c, h, fake = api_files
+    assert any(e.path == path for e in h.catalogue.entries.values())
+    opened = []
+
+    def no_pdfium(*args, **kwargs):
+        opened.append(args)
+        raise AssertionError("pdfium must not open a file that is not a PDF")
+
+    monkeypatch.setattr(drawings.pdfium, "PdfDocument", no_pdfium)
+    r = c.post("/api/drawings/read", json=body(path), headers=SARA)
+    assert r.status_code == 400 and r.json()["detail"] == f"{path} is not a PDF"
+    sara = h.authenticate("sara-token")
+    with pytest.raises(drawings.DrawingError, match="is not a PDF"):
+        drawings.read_catalogue_drawing(h, sara, path, 1, ZONE_A, "a")
+    assert opened == [] and fake.requests == []
+    refused = refusals(h)
+    assert [x["reason"] for x in refused] == [f"{path} is not a PDF"] * 2
+    assert refused[0]["user"] == "sara" and refused[0]["file"] == path and refused[0]["data_class"] == "internal"
+
+
+def test_refused_reads_are_audited_with_the_reason(api):
+    c, h, fake = api
+    cases = [
+        (body("hr/sheet.pdf"), OMAR, 409, "restricted"),  # data class the vision provider may not receive
+        (body("finance/sheet.pdf", zone=(0, 0, 500, 10)), SARA, 400, "outside the page"),
+        (body("finance/sheet.pdf", page=3), SARA, 400, "out of range"),
+        (body("finance/none.pdf"), SARA, 404, "no file 'finance/none.pdf' that you can read"),
+    ]
+    for payload, who, status, _ in cases:
+        assert c.post("/api/drawings/read", json=payload, headers=who).status_code == status
+    refused = refusals(h)
+    assert len(refused) == len(cases)
+    for rec, (payload, who, _, reason) in zip(refused, cases, strict=True):
+        assert reason in rec["reason"] and rec["file"] == payload["file"] and rec["page"] == payload["page"]
+        assert rec["user"] == ("omar" if who is OMAR else "sara")
+    assert refused[0]["data_class"] == "restricted" and "data_class" not in refused[3]
+    assert fake.requests == []  # no refused read reached the model
+    assert not any(e["kind"] == "drawing_read" for e in h.audit.tail(30, None))

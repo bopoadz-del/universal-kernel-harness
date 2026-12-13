@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pypdfium2 as pdfium
 
-from .adapters.base import _error_from_status
+from .adapters.base import error_from_status
 from .config import VisionSpec
 from .router import redact
 from .types import PolicyError, ProviderError
@@ -275,7 +275,7 @@ def _call(cfg: VisionSpec, client: httpx.Client, model: str, png: bytes, name: s
     except httpx.HTTPError as exc:
         raise ProviderError("network", str(exc)) from exc
     if resp.status_code >= 400:
-        raise _error_from_status(resp)
+        raise error_from_status(resp)
     try:
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
@@ -414,21 +414,28 @@ class VisionNotConfigured(RuntimeError):
 
 
 def read_catalogue_drawing(harness: Harness, user: User, path: str, page: int, zone: Zone, name: str) -> dict[str, Any]:
-    """Read a zone of a catalogued PDF the user may read, under that file's data class; audited either way."""
+    """Read a zone of a catalogued PDF the user may read, under that file's data class.
+
+    Every attempt is audited: drawing_read when the model answered, drawing_read_failed when every vision model
+    failed, and drawing_read_refused (with the reason) when the file, its type, its data class, the page or the zone
+    stopped the read before any model was asked.
+    """
     cfg = harness.vision
     if cfg is None:
         raise VisionNotConfigured("no vision model is configured (add a vision section to the config)")
-    permitted = harness.catalogue.permitted(user.id, user.groups, user.admin)
-    entry = next((harness.catalogue.entries[i] for i in permitted if harness.catalogue.entries[i].path == path), None)
-    if entry is None:
-        raise LookupError(f"no file {path!r} that you can read")
-    if Path(entry.path).suffix.lower() != ".pdf":
-        raise DrawingError(f"{entry.path} is not a PDF")
-    head, _, rest = entry.path.partition("/")
-    root = harness.catalogue.extra_roots.get(head)
-    source = root / rest if root is not None and rest else harness.catalogue.root / entry.path
-    record: dict[str, Any] = {"user": user.id, "file": entry.path, "page": page, "zone": list(zone), "name": name}
+    record: dict[str, Any] = {"user": user.id, "file": path, "page": page, "zone": list(zone), "name": name}
     try:
+        permitted = harness.catalogue.permitted(user.id, user.groups, user.admin)
+        entries = harness.catalogue.entries
+        entry = next((entries[i] for i in permitted if entries[i].path == path), None)
+        if entry is None:
+            raise LookupError(f"no file {path!r} that you can read")
+        record["data_class"] = entry.data_class
+        if Path(entry.path).suffix.lower() != ".pdf":
+            raise DrawingError(f"{entry.path} is not a PDF")
+        head, _, rest = entry.path.partition("/")
+        root = harness.catalogue.extra_roots.get(head)
+        source = root / rest if root is not None and rest else harness.catalogue.root / entry.path
         if harness.http_client is not None:
             result = verify_zone(source, page, zone, name, cfg, harness.http_client, entry.data_class)
         else:
@@ -436,6 +443,9 @@ def read_catalogue_drawing(harness: Harness, user: User, path: str, page: int, z
                 result = verify_zone(source, page, zone, name, cfg, client, entry.data_class)
     except ProviderError as exc:
         harness.audit.append("drawing_read_failed", {**record, "provider": cfg.provider, "failures": exc.failures})
+        raise
+    except (LookupError, DrawingError, PolicyError) as exc:
+        harness.audit.append("drawing_read_refused", {**record, "reason": str(exc)})
         raise
     harness.audit.append(
         "drawing_read",
@@ -447,4 +457,4 @@ def read_catalogue_drawing(harness: Harness, user: User, path: str, page: int, z
             "failed_models": [f["model"] for f in result["failed_attempts"]],
         },
     )
-    return {"file": entry.path, **result}
+    return {"file": path, **result}
