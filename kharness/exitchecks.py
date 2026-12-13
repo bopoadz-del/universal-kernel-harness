@@ -6,9 +6,9 @@ with a percent sign or word, glued to a currency (EUR1,200, US$5, $3),
 spelled in words (twelve thousand, two lakh, forty-two percent), or glued to letters (x5, AB12).
 
 Vague quantities (VAGUE_QUANTITY) are found but never verified, so they are always removed with a reason that
-starts "cannot be verified": vulgar fractions (½, 3⁄4), fraction words (a quarter, two thirds, half of),
-dozens (a dozen), multiplier words (doubled, tripled, twofold) and Roman numerals stated as a quantity (a Roman
-numeral next to a currency or a scale, as in "XII million"). A quantity written in any other way (for example
+starts "cannot be verified": vulgar fractions (½, or 3/4 with a fraction slash), fraction words (a quarter, two thirds,
+half of), dozens (a dozen), multiplier words (doubled, tripled, twofold) and Roman numerals stated as a quantity
+(a Roman numeral next to a currency or a scale, as in "XII million"). A quantity written in any other way (for example
 "a couple of", "several") is not a figure and is not checked: the check covers the forms listed here, not every
 way English can state an amount.
 

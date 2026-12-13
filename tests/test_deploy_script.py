@@ -555,7 +555,9 @@ def test_ingress_cidr_and_log_retention_reach_the_stack(env: Env, cidr: str, day
 
 def test_https_needs_no_http_opt_in(env: Env) -> None:
     arn = "arn:aws:acm:eu-central-1:123456789012:certificate/0f0e-11"
-    r = env.run("apply", KHARNESS_ALLOW_HTTP="<unset>", KHARNESS_CERTIFICATE_ARN=arn, KHARNESS_DOMAIN_NAME="h.example.com")
+    r = env.run(
+        "apply", KHARNESS_ALLOW_HTTP="<unset>", KHARNESS_CERTIFICATE_ARN=arn, KHARNESS_DOMAIN_NAME="h.example.com"
+    )
     assert r.returncode == 0, r.stderr
 
 

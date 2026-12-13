@@ -147,8 +147,15 @@ def test_plain_http_base_url_only_for_loopback_or_keyless(url, key, headers, ok)
 
 @pytest.mark.parametrize(
     ("host", "loop"),
-    [("localhost", True), ("a.localhost", True), ("127.9.9.9", True), ("[::1]", True), ("10.0.0.1", False),
-     ("localhost.example", False), ("example.com", False)],
+    [
+        ("localhost", True),
+        ("a.localhost", True),
+        ("127.9.9.9", True),
+        ("[::1]", True),
+        ("10.0.0.1", False),
+        ("localhost.example", False),
+        ("example.com", False),
+    ],
 )
 def test_loopback_hosts(host, loop):
     assert is_loopback_host(host) is loop
@@ -207,8 +214,12 @@ def test_expiry_and_rotation_load_from_config(tmp_path, deployment):
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("token_expires", "2030-01-01T00:00:00"), ("token_expires", "next year"), ("tokens", [{"sha256": "abc"}]),
-     ("tokens", [{"sha256": hash_token("x"), "expires": "2030-01-01"}])],
+    [
+        ("token_expires", "2030-01-01T00:00:00"),
+        ("token_expires", "next year"),
+        ("tokens", [{"sha256": "abc"}]),
+        ("tokens", [{"sha256": hash_token("x"), "expires": "2030-01-01"}]),
+    ],
 )
 def test_bad_expiry_or_token_rejected(tmp_path, deployment, field, value):
     user = {"id": "ops", "admin": True, "token_sha256": hash_token("main"), field: value}

@@ -14,7 +14,7 @@ from .conftest import make_harness
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _formula(name, author, expr):
+def _formula(name, author, expr, expected):
     return Formula(
         name,
         f"user.{author}",
@@ -22,17 +22,20 @@ def _formula(name, author, expr):
         "ratio",
         [FormulaInput("a", "USD", 0), FormulaInput("b", "USD", 0)],
         expr,
-        [FormulaTest({"a": 4, "b": 2}, eval(expr, {}, {"a": 4, "b": 2}))],
+        [FormulaTest({"a": 4, "b": 2}, expected)],
         author,
     )
 
 
 @pytest.mark.parametrize(
-    "staged", [[("sara", "share", "b / a")], [("sara", "share", "b / a"), ("omar", "gap", "(a - b) / a")]]
+    "staged",
+    [[("sara", "share", "b / a", 0.5)], [("sara", "share", "b / a", 0.5), ("omar", "gap", "(a - b) / a", 0.5)]],
 )
 def test_drafts_survive_a_restart_and_approval_clears_them(deployment, staged):
     h, _, _ = make_harness(deployment, [])
-    ids = {h.stage_formula(owner, _formula(name, owner, expr)): (owner, name) for owner, name, expr in staged}
+    ids = {
+        h.stage_formula(owner, _formula(name, owner, expr, want)): (owner, name) for owner, name, expr, want in staged
+    }
     again, _, _ = make_harness(deployment, [])  # a new process on the same state dir
     assert {d: (o, f.name) for d, (o, f) in again.drafts.items()} == ids
     first, (owner, _name) = next(iter(ids.items()))
