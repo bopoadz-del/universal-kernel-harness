@@ -63,7 +63,7 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 | `kharness token` | a new user token and its sha256 for the config |
 | `kharness check-config [--require-provider]` | validates a config; exit 2 on an invalid config, 3 when `--require-provider` and no orchestrator model has a key |
 | `kharness smoke --question ...` | one real question through the configured models; fails if the exit check removed any figure or the answer cites no source |
-| `kharness eval --questions example/questions.json [--model M] [--min-score 0.75] [--report r.json]` | runs a scored question set (below) |
+| `kharness eval --questions example/questions.json [--model M] [--min-score 0.9] [--report r.json]` | runs a scored question set (below) |
 | `kharness verify-audit` | checks the audit hash chain and its anchor, read-only (exit 1 on a break) |
 | `kharness migrate-state [--down [--from-backup]]` | upgrades the state files to this release's schema; `--down` rewrites them for release 0.1.0 (see [Rolling back a release](#rolling-back-a-release)) |
 

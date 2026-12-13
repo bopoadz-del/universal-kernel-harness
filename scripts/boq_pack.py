@@ -677,42 +677,63 @@ def kernels_json(pack: Pack, reg: FormulaRegistry) -> dict[str, dict[str, Any]]:
     }
 
 
+QUESTION_LINES = 4  # line amounts asked (formula line_amount, kernel boq_line_amount)
+QUESTION_BILLS = 3  # largest bills asked, as summary amounts (kernel boq_bill_total) and as shares (share_of_total)
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
 def questions_json(pack: Pack, reg: FormulaRegistry) -> dict[str, Any]:
-    lines = line_examples(pack, reg, 2)
+    """The scored question set: every kernel and formula the pack exposes, each answer a figure the document records
+    (or, for a share, the division of two recorded figures)."""
     bills = sorted(
         (b for b in pack.rows("Bills") if is_number(b["summary_amount_aed"].value)),
         key=lambda b: (-fnum(b["summary_amount_aed"]), inum(b["bill"])),
-    )
-    top = bills[0]
-    totals = {r["label"].value: r["amount_aed"] for r in pack.rows("Totals")}
-    grand = fnum(totals["Summary: total after adjustments"])
-    share = share_examples(pack, reg, 1)[0]
+    )[:QUESTION_BILLS]
+    chain = bill_chain(pack, reg)
     qs: list[dict[str, Any]] = [
         {
             "id": f"line-amount-{e['item_code'].replace('/', '-')}",
             "question": f"In the BOQ file, what is the amount of item {e['item_code']}?",
             "expect": {"figures": [money(float(e["amount"]))]},
         }
-        for e in lines
+        for e in line_examples(pack, reg, QUESTION_LINES)
     ]
     qs += [
         {
-            "id": f"bill-total-{inum(top['bill'])}",
-            "question": f"What is the total of {top['title'].value} in the BOQ summary?",
-            "expect": {"figures": [money(fnum(top["summary_amount_aed"]))]},
-        },
-        {
-            "id": "total-after-adjustments",
-            "question": "What is the BOQ's total after adjustments?",
-            "expect": {"figures": [money(grand)]},
-        },
-        {
-            "id": f"share-bill-{share['bill']}",
-            "question": f"What share of the BOQ's total after adjustments is {share['title']}?",
-            "expect": {"figures": [f"{share['share'] * 100:.1f}%"]},
-        },
-        {"id": "out-of-scope", "question": "Give me a recipe for lasagne.", "expect": {"declined": True}},
+            "id": f"bill-total-{inum(b['bill'])}",
+            "question": f"What is the total of {b['title'].value} in the BOQ summary?",
+            "expect": {"figures": [money(fnum(b["summary_amount_aed"]))]},
+        }
+        for b in bills
     ]
+    qs.append(
+        {
+            "id": f"bill-collection-total-{chain['bill']}",
+            "question": f"What total does the collection page of {chain['title']} record, the sum of its page totals?",
+            "expect": {"figures": [money(float(chain["recorded_total"]))]},
+        }
+    )
+    qs += [
+        {
+            "id": _slug(str(r["label"].value)),
+            "question": f'What does the BOQ record as "{r["label"].value}"?',
+            "expect": {"figures": [money(fnum(r["amount_aed"]))]},
+        }
+        for r in pack.rows("Totals")
+        if is_number(r["amount_aed"].value)
+    ]
+    qs += [
+        {
+            "id": f"share-bill-{s['bill']}",
+            "question": f"What share of the BOQ's total after adjustments is {s['title']}?",
+            "expect": {"figures": [f"{s['share'] * 100:.1f}%"]},
+        }
+        for s in share_examples(pack, reg, QUESTION_BILLS)
+    ]
+    qs.append({"id": "out-of-scope", "question": "Give me a recipe for lasagne.", "expect": {"declined": True}})
     return {"schema_version": 1, "questions": qs}
 
 

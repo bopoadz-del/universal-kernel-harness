@@ -463,7 +463,7 @@ def test_deploy_steps_verify_the_image_id() -> None:
     assert "KHARNESS_EXPECT_IMAGE_ID" in (ROOT / "scripts" / "deploy_aws.sh").read_text()
 
 
-LIVE_SMOKE_MIN_SCORE = 0.75  # the scored question set must keep at least this score on the real providers
+LIVE_SMOKE_MIN_SCORE = 0.9  # the scored question set must keep at least this score on the real providers
 
 
 def test_live_smoke_minimum_score_is_pinned_and_positive() -> None:

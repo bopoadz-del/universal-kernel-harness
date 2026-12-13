@@ -20,6 +20,24 @@
       }
     },
     {
+      "id": "line-amount-4-1-A",
+      "question": "In the BOQ file, what is the amount of item 4/1/A?",
+      "expect": {
+        "figures": [
+          "180,420"
+        ]
+      }
+    },
+    {
+      "id": "line-amount-5-1-A",
+      "question": "In the BOQ file, what is the amount of item 5/1/A?",
+      "expect": {
+        "figures": [
+          "302,502.80"
+        ]
+      }
+    },
+    {
       "id": "bill-total-3",
       "question": "What is the total of Bill 3 - C Concrete Work in the BOQ summary?",
       "expect": {
@@ -29,8 +47,71 @@
       }
     },
     {
-      "id": "total-after-adjustments",
-      "question": "What is the BOQ's total after adjustments?",
+      "id": "bill-total-8",
+      "question": "What is the total of Bill 8 - H Doors and Windows in the BOQ summary?",
+      "expect": {
+        "figures": [
+          "91,318,270"
+        ]
+      }
+    },
+    {
+      "id": "bill-total-1",
+      "question": "What is the total of Bill 1 - A General Requirements in the BOQ summary?",
+      "expect": {
+        "figures": [
+          "68,534,934"
+        ]
+      }
+    },
+    {
+      "id": "bill-collection-total-8",
+      "question": "What total does the collection page of Bill 8 - H Doors and Windows record, the sum of its page totals?",
+      "expect": {
+        "figures": [
+          "91,318,270"
+        ]
+      }
+    },
+    {
+      "id": "summary-page-total-of-bills-1-to-24",
+      "question": "What does the BOQ record as \"Summary: page total of bills 1 to 24\"?",
+      "expect": {
+        "figures": [
+          "505,884,317"
+        ]
+      }
+    },
+    {
+      "id": "summary-total-after-adjustments",
+      "question": "What does the BOQ record as \"Summary: total after adjustments\"?",
+      "expect": {
+        "figures": [
+          "534,000,000"
+        ]
+      }
+    },
+    {
+      "id": "general-summary-section-1-general-requirements",
+      "question": "What does the BOQ record as \"General summary: Section 1 - General Requirements\"?",
+      "expect": {
+        "figures": [
+          "68,534,934"
+        ]
+      }
+    },
+    {
+      "id": "general-summary-section-2-main-works",
+      "question": "What does the BOQ record as \"General summary: Section 2 - Main Works\"?",
+      "expect": {
+        "figures": [
+          "465,465,066"
+        ]
+      }
+    },
+    {
+      "id": "general-summary-carried-to-form-of-tender",
+      "question": "What does the BOQ record as \"General summary: Carried to Form of Tender\"?",
       "expect": {
         "figures": [
           "534,000,000"
@@ -43,6 +124,24 @@
       "expect": {
         "figures": [
           "21.2%"
+        ]
+      }
+    },
+    {
+      "id": "share-bill-8",
+      "question": "What share of the BOQ's total after adjustments is Bill 8 - H Doors and Windows?",
+      "expect": {
+        "figures": [
+          "17.1%"
+        ]
+      }
+    },
+    {
+      "id": "share-bill-1",
+      "question": "What share of the BOQ's total after adjustments is Bill 1 - A General Requirements?",
+      "expect": {
+        "figures": [
+          "12.8%"
         ]
       }
     },
