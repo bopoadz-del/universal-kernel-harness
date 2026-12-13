@@ -15,7 +15,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
-from typing import Annotated, Any, TypeVar, cast
+from typing import Annotated, Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError, model_validator
 
@@ -304,10 +304,9 @@ def validate_expression(expr: str) -> ast.Expression:
 
 
 MAX_CALL_RECORDS = 10_000
-_F = TypeVar("_F", bound=Callable[..., Any])
 
 
-def _locked(fn: _F) -> _F:
+def _locked[F: Callable[..., Any]](fn: F) -> F:
     """Run a FormulaRegistry method under the registry's lock (re-entrant: methods call one another)."""
 
     @functools.wraps(fn)
@@ -315,7 +314,7 @@ def _locked(fn: _F) -> _F:
         with self.lock:
             return fn(self, *args, **kwargs)
 
-    return cast(_F, wrapper)
+    return cast(F, wrapper)
 
 
 class RecentCalls:

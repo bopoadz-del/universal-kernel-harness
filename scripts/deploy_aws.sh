@@ -112,7 +112,7 @@ CS_PREFIX="kharness-"
 # Required tool versions (checked before anything else runs).
 MIN_AWS="2.0.0"
 MIN_DOCKER="20.10.0"
-MIN_PYTHON="3.11.0"
+MIN_PYTHON="3.12.0"
 
 die() { echo "deploy: $1" >&2; exit "${2:-1}"; }
 say() { echo "deploy: $*"; }
