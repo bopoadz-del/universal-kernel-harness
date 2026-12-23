@@ -22,6 +22,7 @@ from .kernels import KernelError, kernel_from_draft
 from .notebook import CHAT, NOTE_FIELDS, PERMANENT, SCOPES, USER_CHOICE, Note, NotebookError, render
 from .sandbox import Sandbox, SandboxError
 from .types import (
+    FINISH_COMPLETE,
     FINISH_REFUSED,
     FINISH_TRUNCATED,
     Message,
@@ -706,16 +707,18 @@ class Session:
             *history,
             Message("user", question),
         ]
-        best: ModelResponse | None = None  # the answer with the fewest figures to remove, and how many those are
-        fewest = 0
+        best: tuple[ModelResponse, CheckedAnswer] | None = None  # the answer to show, unless a correction beats it
         corrections = b.correction_rounds
+        asked: list[dict] = []  # what the exit check found in the last answer, before the model hears of it
         tool_rounds = 0
         for _ in range(b.max_rounds):
             if self.over_budget():
                 break
+            self.corrected += asked
+            asked = []
             try:
-                resp = self._complete("orchestrator", messages, ORCHESTRATOR_TOOLS)
-            except (ProviderError, PolicyError) as exc:
+                resp, results = self._step(messages)
+            except (ProviderError, PolicyError) as exc:  # of this model, or of a worker's
                 if best is None:
                     raise
                 log.warning("an answer could not be corrected; the first one stands", extra={"reason": str(exc)})
@@ -731,32 +734,37 @@ class Session:
             messages.append(resp.as_message())
             if not resp.tool_calls:
                 checked = self._check(resp.text, question)
-                if best is None or len(checked.removed) < fewest:
-                    best, fewest = resp, len(checked.removed)
+                if best is None or _beats(checked, best[1]):
+                    best = resp, checked
                 if not checked.removed or not corrections:
                     break
                 corrections -= 1
-                self.corrected += checked.removed
+                asked = checked.removed
                 wrong = "\n".join(f"- {r['figure']}: {r['reason']}" for r in checked.removed)
                 messages.append(Message("user", CORRECTION.format(wrong=wrong)))
                 continue
             tool_rounds += 1
-            for c in resp.tool_calls:
-                messages.append(
-                    Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name)
-                )
+            messages += results
         note = ""
         if best is None:
             messages.append(Message("user", FINAL_NUDGE))
             resp = self._complete("orchestrator", messages, [])
             if resp.finish == FINISH_REFUSED:
                 return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
-            best = resp
+            best = resp, self._check(resp.text, question)
             note = TRUNCATED_NOTE if resp.finish == FINISH_TRUNCATED else ""
-        self.reply = best.as_text()
-        checked = self._check(best.text, question)  # as everything stands at the exit
+        self.reply = best[0].as_text()
+        checked = self._check(best[0].text, question)  # as everything stands at the exit
         suggest = tool_rounds >= 2 and not any(k["layer"] == "user" for k in self.loaded_kernels)
         return self._finish(question, checked, declined=False, started=started, suggest=suggest, note=note)
+
+    def _step(self, messages: list[Message]) -> tuple[ModelResponse, list[Message]]:
+        """The model's next reply and, where it is whole and calls tools, their results."""
+        resp = self._complete("orchestrator", messages, ORCHESTRATOR_TOOLS)
+        calls = resp.tool_calls if resp.finish == FINISH_COMPLETE else []
+        return resp, [
+            Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name) for c in calls
+        ]
 
     def _check(self, text: str, question: str) -> CheckedAnswer:
         """The exit check over a text of this session. `question`: whose own figures need no source in it."""
@@ -818,6 +826,13 @@ class Session:
             models=self.models,
             audit_hash=entry["hash"],
         )
+
+
+def _beats(correction: CheckedAnswer, first: CheckedAnswer) -> bool:
+    """Whether a corrected answer is shown instead of the one it corrects: it has fewer figures without a source, and
+    it still answers. One that is empty, or cites nothing where the first did, gave up what was already verified."""
+    still_answers = bool(correction.text.strip()) and (bool(correction.sources) or not first.sources)
+    return still_answers and len(correction.removed) < len(first.removed)
 
 
 def _read_verdict(text: str) -> tuple[bool, str] | None:

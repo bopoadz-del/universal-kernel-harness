@@ -517,17 +517,19 @@ def test_live_smoke_scores_the_set_even_when_the_first_question_fails(tmp_path, 
 
 @pytest.mark.parametrize("keys", [True, False])
 @pytest.mark.parametrize("aws", [True, False])
+@pytest.mark.parametrize("scan", ["passed", "failed"])
 @pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch"])
-def test_live_smoke_spends_money_only_by_hand_or_before_a_deploy(event: str, aws: bool, keys: bool) -> None:
+def test_live_smoke_spends_money_only_by_hand_or_before_a_deploy(event: str, scan: str, aws: bool, keys: bool) -> None:
     said = " ".join(jobs("ci.yml")["live-smoke"]["if"].split())
     for name, value in {
         "github.event_name": event,
         "needs.gate.outputs.have_aws": str(aws).lower(),
+        "needs.checks.outputs.image_scan": scan,
         "needs.gate.outputs.have_provider_keys": str(keys).lower(),
     }.items():
         said = said.replace(name, repr(value))
     runs = eval(said.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})  # noqa: S307
-    assert runs is (keys and (event == "workflow_dispatch" or (event == "push" and aws)))
+    assert runs is (keys and (event == "workflow_dispatch" or (event == "push" and aws and scan == "passed")))
 
 
 def test_image_job_saves_the_image_the_deploy_jobs_consume() -> None:

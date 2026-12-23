@@ -8,7 +8,7 @@ from kharness import cli
 from kharness.config import ConfigError, parse_config
 from kharness.harness import load_config
 from kharness.orchestrator import Budgets
-from kharness.types import FINISH_REFUSED, ModelResponse, ProviderError, Usage
+from kharness.types import FINISH_REFUSED, FINISH_TRUNCATED, ModelResponse, ProviderError, ToolCall, Usage
 
 from .conftest import make_harness
 from .test_config_schema import GOOD
@@ -96,10 +96,87 @@ def test_it_stays_within_the_budgets(deployment, budgets):
     assert len(model.seen) == 3
 
 
+def test_a_correction_that_spends_the_budget_leaves_the_first_answer(deployment):
+    _, model, r = ask(deployment, one_missing, READ, all_tagged, max_tokens=59)
+    assert r.answer == "Revenue 1,200,000 [1] and cost [figure removed]."
+    assert len(model.script) == 1  # it was reading for the correction when the tokens were spent
+
+
 def test_a_correction_that_runs_out_of_rounds_leaves_the_first_answer(deployment):
     _, model, r = ask(deployment, one_missing, READ, READ, max_rounds=4)
     assert r.answer == "Revenue 1,200,000 [1] and cost [figure removed]."
     assert (model.script, r.missing_note) == ([], "")
+
+
+@pytest.mark.parametrize("second", ["", "  \n", "I cannot answer that.", "Costs were not checked."])
+def test_a_correction_that_gives_up_what_was_verified_leaves_the_first_answer(deployment, second):
+    h, _, r = ask(deployment, one_missing, second)
+    assert r.answer == "Revenue 1,200,000 [1] and cost [figure removed]."
+    assert h.audit.tail(1)[0]["record"]["answer"] == r.answer
+
+
+@pytest.mark.parametrize(
+    ("second", "shown"),
+    [("", "It was [figure removed]."), (" \n", "It was [figure removed]."), ("Not in the files.", "Not in the files.")],
+)
+def test_a_first_answer_with_nothing_verified_can_be_taken_back_but_not_blanked(deployment, second, shown):
+    _, _, r = ask(deployment, "It was 900,000.", second)
+    assert r.answer == shown
+
+
+def test_of_two_equally_good_answers_the_first_stands(deployment):
+    def other(messages):
+        return one_missing(messages).replace("Revenue", "Sales")
+
+    _, _, r = ask(deployment, one_missing, other)
+    assert r.answer.startswith("Revenue")
+
+
+def workers_down(deployment):
+    call = [("spawn_workers", {"tasks": [{"task": "read the cost", "file_ids": [FID]}]})]
+    return make_harness(
+        deployment, [SCOPE_OK, READ, one_missing, call], worker_script=[broken] * 20, budgets=Budgets()
+    )[0]
+
+
+def nobody_may_receive_it(deployment):
+    def made_stricter(messages):
+        h.catalogue.entries[FID].data_class = "restricted"
+        return READ
+
+    h, _, _ = make_harness(deployment, [SCOPE_OK, READ, one_missing, made_stricter], budgets=Budgets())
+    h.router.profiles["local-main"].data_classes = {"public", "internal"}
+    return h
+
+
+@pytest.mark.parametrize("trouble", [workers_down, nobody_may_receive_it])
+def test_what_breaks_the_correction_later_on_leaves_the_first_answer(deployment, trouble):
+    h = trouble(deployment)
+    r = h.ask(h.settings.users["sara"], QUESTION, "c1")
+    assert r.answer == "Revenue 1,200,000 [1] and cost [figure removed]."
+    record = h.audit.tail(1)[0]["record"]
+    assert (record["answer"], [c["figure"] for c in record["corrected"]]) == (r.answer, ["900,000"])
+
+
+def test_half_a_tool_call_is_never_run(deployment):
+    def half(messages):
+        call = ToolCall("c1", "list_files", {})
+        return ModelResponse("", [call], Usage(1, 1), "m", "scripted", finish=FINISH_TRUNCATED)
+
+    _, _, r = ask(deployment, half, all_tagged)
+    assert [t["tool"] for t in r.trace] == ["read_rows"]
+
+
+def test_the_audit_names_only_what_the_model_was_asked_to_correct(deployment):
+    h, _, _ = ask(deployment, one_missing, max_rounds=2)
+    assert h.audit.tail(1)[0]["record"]["corrected"] == []
+
+
+def test_without_an_answer_a_failure_is_still_a_failure(deployment):
+    h, model, _ = make_harness(deployment, [SCOPE_OK, READ, *[broken] * 20], budgets=Budgets())
+    with pytest.raises(ProviderError):
+        h.ask(h.settings.users["sara"], QUESTION, "c1")
+    assert len(model.script) >= 10  # it stopped there and asked for no closing answer
 
 
 def refused(messages):
@@ -107,10 +184,18 @@ def refused(messages):
 
 
 def broken(messages):
-    raise ProviderError("scripted", "server_error", "down", 500)
+    raise ProviderError("server", "down", 500)
 
 
-@pytest.mark.parametrize("trouble", [refused, broken])
+def cut_off(messages):
+    return ModelResponse("Revenue 1,200,000 and", [], Usage(1, 1), "m", "scripted", finish=FINISH_TRUNCATED)
+
+
+def late(messages):
+    raise ProviderError("deadline", "the question's time is up")
+
+
+@pytest.mark.parametrize("trouble", [refused, broken, cut_off, late])
 def test_a_correction_nobody_gives_leaves_the_first_answer(deployment, trouble):
     h, model, _ = make_harness(deployment, [SCOPE_OK, READ, one_missing], budgets=Budgets())
     model.script += [trouble] * 20
