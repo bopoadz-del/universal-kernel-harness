@@ -16,7 +16,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, TypeVar, cast
 
 from pydantic import (
     AfterValidator,
@@ -325,7 +325,10 @@ MAX_CALL_RECORDS = 10_000
 Changes = list[tuple[Formula, str]]  # formulas that changed, each with what happened to it
 
 
-def locked[F: Callable[..., Any]](fn: F) -> F:
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+def locked(fn: F) -> F:
     """Run a method under its object's `lock` (re-entrant: methods call one another)."""
 
     @functools.wraps(fn)

@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from pydantic import ValidationError
@@ -122,6 +122,9 @@ class Settings:
     allow_missing_permissions: bool = False  # True: boot without permissions.json (then only admins read files)
     # True: a corrupt state file is moved aside (and the reset audited) and the seed used; False: boot stops
     allow_state_reset: bool = False
+
+
+T = TypeVar("T")
 
 
 class Harness:
@@ -763,7 +766,7 @@ class Harness:
             self._kernels_flagged(flagged, f"published by {admin.id}")
         return out
 
-    def _change[T](self, change: Callable[[FormulaRegistry, KernelStore], T]) -> T:
+    def _change(self, change: Callable[[FormulaRegistry, KernelStore], T]) -> T:
         """Make a change on copies of the formulas and kernels and put them in place saved, or not at all."""
         flagged: list[tuple[list[Kernel], str]] = []
         with self._lock, self.registry.lock:
