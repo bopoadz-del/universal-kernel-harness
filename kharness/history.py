@@ -257,7 +257,8 @@ class ConversationStore:
                 self._asking[key].remove(asking)
                 if not self._asking[key]:
                     del self._asking[key]
-                    if asking.ended and conversation_id not in self._users.get(user_id, ()):
+                    # ended meanwhile, or its first question failed: a chat nobody has, whose notes nothing would end
+                    if conversation_id not in self._users.get(user_id, ()):
                         self._dropped(user_id, conversation_id, None)
 
     def record(
@@ -336,6 +337,13 @@ class ConversationStore:
                 asking.ended = True
             self._dropped(user_id, conversation_id, chat)
             return chat is not None
+
+    def end_all(self, user_id: str) -> None:
+        """End every conversation of a user, also one whose first question is still being answered."""
+        with self._lock:
+            started = [cid for user, cid in self._asking if user == user_id]
+        for conversation_id in {*started, *(c["id"] for c in self.listing(user_id))}:
+            self.end(user_id, conversation_id)
 
     def listing(self, user_id: str) -> list[dict[str, Any]]:
         """The user's conversations, last used first."""

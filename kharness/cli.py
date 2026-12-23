@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import secrets
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,10 +17,11 @@ from .config import ConfigError, orchestrator_ready, read_config, resolve_dirs, 
 from .drawings import parse_zone, verify_zone
 from .exitchecks import find_figures, same_quantity
 from .formulas import FormulaError
-from .harness import Harness, User, hash_token, load_config, unknown_owners
+from .harness import Harness, User, added_people, hash_token, load_config, unknown_owners
 from .kernels import KernelError
 from .logs import configure_logging
 from .notebook import Notebook, NotebookError
+from .people import new_token
 from .router import ModelRouter
 from .state import StateError, downgrade_state_dir, upgrade_state_dir
 from .types import PolicyError, ProviderError, check_data_class
@@ -87,7 +87,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 def run(args: argparse.Namespace) -> None:
     if args.cmd == "token":
-        t = secrets.token_urlsafe(24)
+        t = new_token()
         print(f"token (give to the user):        {t}")
         print(f"token_sha256 (put in config):    {hash_token(t)}")
     elif args.cmd == "check-config":
@@ -162,9 +162,9 @@ def check_config(path: Path, require_provider: bool) -> int:
         data_dir, state_dir = resolve_dirs(cfg, path)
         for u in cfg.users:
             resolve_token_hash(u)
-        owners = unknown_owners(data_dir, {u.id for u in cfg.users})
+        owners = unknown_owners(data_dir, {u.id for u in cfg.users} | added_people(state_dir))
         if owners:
-            raise ConfigError(f"permissions.json names owners that are not users of this config: {owners}")
+            raise ConfigError(f"permissions.json names owners that are not users: {owners}")
     except ConfigError as exc:
         print(f"FAIL: {exc}")
         return 2

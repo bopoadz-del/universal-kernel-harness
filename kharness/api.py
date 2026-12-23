@@ -11,7 +11,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
@@ -19,13 +20,16 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from .catalogue import CatalogueEntry
+from .config import Name
 from .drawings import DrawingError, VisionNotConfigured, read_catalogue_drawing
 from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
-from .types import PolicyError, ProviderError
+from .people import PeopleError
+from .types import NotAllowedError, PolicyError, ProviderError
 
 UI = Path(__file__).parent / "ui" / "index.html"
 log = logging.getLogger("kharness.api")
@@ -79,6 +83,48 @@ class DrawingBody(BaseModel):
     page: Annotated[int, Field(ge=1)]
     zone: Annotated[list[float], Field(min_length=4, max_length=4)]
     name: Annotated[str, Field(min_length=1, max_length=200)]
+
+
+class FileAccessBody(BaseModel):
+    """The whole new access of an uploaded file: `share_groups` replaces the groups it was shared with."""
+
+    data_class: str
+    share_groups: list[Annotated[str, Field(min_length=1, max_length=64)]]
+
+
+@contextmanager
+def file_errors() -> Iterator[None]:
+    """Map what a change to a file may raise to an HTTP status."""
+    try:
+        yield
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except NotAllowedError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+class NewUserBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Name
+    name: Annotated[str, Field(max_length=200)] = ""
+    groups: list[Name] = Field(default_factory=list)
+    admin: bool = False
+    expires: str | None = None  # when the first token stops working (ISO 8601 with an offset)
+
+
+class UserChangeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Annotated[str, Field(max_length=200)] | None = None
+    groups: list[Name] | None = None
+    admin: bool | None = None
+    disabled: bool | None = None
+
+
+class TokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expires: str | None = None
 
 
 class ReviewBody(BaseModel):
@@ -220,31 +266,67 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.get("/api/files")
     def files(u: User = Depends(user)) -> list[dict]:
         ids = harness.catalogue.permitted(u.id, u.groups, u.admin)
-        out = [asdict(harness.catalogue.entry(i)) for i in ids]
-        for e in out:
-            e.pop("readers", None)
-            e["version"] = e["version"][:12]
-        return sorted(out, key=lambda e: e["path"])
+        out = []
+        for entry in harness.catalogue.entries_for(ids):
+            mine = harness.may_change(u, entry)
+            e = asdict(entry) | {"version": entry.version[:12], "can_change": mine}
+            e.pop("readers")
+            if mine:  # who a file is shared with is shown only to those who may change it
+                e["share_groups"] = [r.removeprefix("group:") for r in entry.readers if r.startswith("group:")]
+            out.append(e)
+        return out
 
+    def read_capped(file: UploadFile) -> bytes:
+        cap = harness.limits.max_upload_bytes
+        data = file.file.read(cap + 1)
+        if len(data) > cap:
+            raise HTTPException(413, f"file is larger than {cap} bytes")
+        return data
+
+    def stored(result: tuple[CatalogueEntry | None, str | None]) -> dict:
+        entry, failure = result
+        if entry is None:
+            raise HTTPException(422, failure or "file could not be ingested")
+        return {
+            "file_id": entry.file_id,
+            "path": entry.path,
+            "sheets": entry.sheets,
+            "summary": entry.summary[:300],
+            "warnings": entry.warnings,
+        }
+
+    # plain functions, so reading a large file runs on a worker thread and the server keeps answering others
     @app.post("/api/files")
-    async def upload(
+    def upload(
         file: Annotated[UploadFile, File()],
         data_class: Annotated[str, Form()] = "internal",
         share_groups: Annotated[str, Form()] = "",
         u: User = Depends(rate_limited),
     ) -> dict:
-        cap = harness.limits.max_upload_bytes
-        data = await file.read(cap + 1)
-        if len(data) > cap:
-            raise HTTPException(413, f"file is larger than {cap} bytes")
+        data = read_capped(file)
         groups = [g.strip() for g in share_groups.split(",") if g.strip()]
         try:
-            entry, failure = harness.upload(u, file.filename or "", data, groups, data_class)
+            return stored(harness.upload(u, file.filename or "", data, groups, data_class))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
-        if entry is None:
-            raise HTTPException(422, failure or "file could not be ingested")
-        return {"file_id": entry.file_id, "path": entry.path, "sheets": entry.sheets, "summary": entry.summary[:300]}
+
+    @app.put("/api/files/{file_id}")
+    def replace_file(file_id: str, file: Annotated[UploadFile, File()], u: User = Depends(rate_limited)) -> dict:
+        """New content for an uploaded file; its name, sharing and data class stay."""
+        with file_errors():
+            return stored(harness.replace_file(u, file_id, read_capped(file)))
+
+    @app.patch("/api/files/{file_id}")
+    def change_file_access(file_id: str, body: FileAccessBody, u: User = Depends(user)) -> dict:
+        with file_errors():
+            e = harness.set_file_access(u, file_id, body.share_groups, body.data_class)
+        return {"file_id": e.file_id, "path": e.path, "data_class": e.data_class, "share_groups": body.share_groups}
+
+    @app.delete("/api/files/{file_id}")
+    def delete_file(file_id: str, u: User = Depends(user)) -> dict:
+        with file_errors():
+            e = harness.delete_file(u, file_id)
+        return {"deleted": e.path}
 
     @app.get("/api/kernels")
     def kernels(u: User = Depends(user)) -> dict:
@@ -408,6 +490,49 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.get("/api/audit")
     def audit(u: User = Depends(user)) -> list[dict]:
         return harness.audit_view(u)
+
+    @contextmanager
+    def people_errors() -> Iterator[None]:
+        try:
+            yield
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(404, f"no such person or token: {exc.args[0]}") from None
+        except PeopleError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/admin/users")
+    def users(_: User = Depends(admin)) -> list[dict]:
+        return harness.people.view()
+
+    @app.post("/api/admin/users")
+    def add_user(body: NewUserBody, u: User = Depends(admin)) -> dict:
+        """Add a person. The answer holds their first token, which is shown here once and cannot be read again."""
+        with people_errors():
+            token, token_id = harness.people.add(u, body.id, body.name, body.groups, body.admin, body.expires)
+        return {"id": body.id, "token": token, "token_id": token_id}
+
+    @app.patch("/api/admin/users/{person}")
+    def change_user(person: str, body: UserChangeBody, u: User = Depends(admin)) -> dict:
+        changes = body.model_dump(exclude_none=True)
+        with people_errors():
+            harness.people.change(u, person, **changes)
+        return {"id": person, "changed": sorted(changes)}
+
+    @app.post("/api/admin/users/{person}/tokens")
+    def issue_token(person: str, body: TokenBody, u: User = Depends(admin)) -> dict:
+        with people_errors():
+            token, token_id = harness.people.issue_token(u, person, body.expires)
+        return {"id": person, "token": token, "token_id": token_id}
+
+    @app.delete("/api/admin/users/{person}/tokens/{token_id}")
+    def revoke_token(person: str, token_id: str, u: User = Depends(admin)) -> dict:
+        with people_errors():
+            harness.people.revoke_token(u, person, token_id)
+        return {"id": person, "revoked": token_id}
 
     @app.get("/api/admin/status")
     def admin_status(u: User = Depends(admin)) -> dict:
