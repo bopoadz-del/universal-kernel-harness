@@ -54,7 +54,7 @@ def state_lock(state_dir: Path, alone: bool = False, seconds: float = 60.0) -> I
     if sys.platform == "win32":
         yield False
         return
-    with (Path(state_dir) / LOCK).open("a") as fh:
+    with (Path(state_dir) / LOCK).open("a+") as fh:  # NFS shares a lock only on a file open for reading as well
         end = time.monotonic() + seconds
         while True:
             try:

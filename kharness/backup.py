@@ -13,6 +13,7 @@ A restore writes only into an empty state directory and only once every file has
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -202,6 +203,8 @@ def _check(found: dict[str, str], manifest: dict[str, Any], enterprise_name: str
             f"it was made for {manifest['enterprise_name']!r} and this config is {enterprise_name!r}; restore it "
             "under its own name, then rename"
         )
+    if isinstance(manifest["created"], bool) or not isinstance(manifest["created"], (int, float)):
+        raise BackupError(f"its manifest gives {manifest['created']!r} as the time it was made")
     listed = {name: about["sha256"] for name, about in manifest["files"].items()}
     wrong = sorted(n for n in {*listed, *found} if listed.get(n) != found.get(n))
     if wrong:
@@ -211,7 +214,7 @@ def _check(found: dict[str, str], manifest: dict[str, Any], enterprise_name: str
 def restore_backup(archive: Path, state_dir: Path, enterprise_name: str) -> dict[str, Any]:
     """Fill an empty (or absent) state directory from an archive, or leave it as it was. Returns the manifest."""
     archive, state_dir = Path(archive), Path(state_dir)
-    if state_dir.exists() and any(state_dir.iterdir()):
+    if state_dir.exists() and {p.name for p in state_dir.iterdir()} - {LOCK}:
         raise BackupError(
             f"the state directory {state_dir} is not empty; stop the server and move it aside, then restore again"
         )
@@ -219,10 +222,17 @@ def restore_backup(archive: Path, state_dir: Path, enterprise_name: str) -> dict
     stage = state_dir / STAGE
     stage.mkdir(parents=True)
     try:
-        with tarfile.open(archive, mode="r:gz") as tar:
-            found, manifest = _unpack(tar, stage)
+        with archive.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        with gzip.open(archive) as packed:
+            with tarfile.open(fileobj=packed, mode="r:") as tar:
+                found, manifest = _unpack(tar, stage)
+            while packed.read(BLOCK):  # its own checksum stands at the very end
+                pass
         _check(found, manifest, enterprise_name)
         ok, _, message = AuditLog.open_readonly(stage / LOG).verify()
+        entry = {"archive_sha256": digest, "created": manifest["created"], "audit_intact": ok, "audit_message": message}
+        AuditLog(stage / LOG).append("state_restored", entry)
     except BaseException as exc:  # whatever is wrong with an archive, the state directory is left as it was
         shutil.rmtree(stage)
         if not existed:
@@ -233,8 +243,4 @@ def restore_backup(archive: Path, state_dir: Path, enterprise_name: str) -> dict
     for path in stage.iterdir():
         os.replace(path, state_dir / path.name)
     stage.rmdir()
-    with archive.open("rb") as fh:
-        digest = hashlib.file_digest(fh, "sha256").hexdigest()
-    entry = {"archive_sha256": digest, "created": manifest["created"], "audit_intact": ok, "audit_message": message}
-    AuditLog(state_dir / LOG).append("state_restored", entry)
     return manifest | {"audit_intact": ok, "audit_message": message}

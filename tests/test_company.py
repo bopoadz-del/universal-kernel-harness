@@ -1,6 +1,7 @@
 """Starting an empty company, and bringing a deployment's state back from a backup."""
 
 import errno
+import fcntl
 import gzip
 import io
 import json
@@ -8,6 +9,7 @@ import os
 import shutil
 import tarfile
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -150,8 +152,9 @@ def test_a_restored_deployment_is_the_one_that_was_backed_up(tmp_path, deploymen
     write_backup(h.state_dir, archive, "Enterprise")
     assert archive.stat().st_mode & 0o077 == 0 and [p.name for p in archive.parent.iterdir()] == ["b.tar.gz"]
     shutil.rmtree(h.state_dir)
-    if not absent:
+    if not absent:  # emptied by hand: `mv state/* aside/` leaves the hidden lock file
         h.state_dir.mkdir()
+        (h.state_dir / LOCK).touch()
     restore_backup(archive, h.state_dir, "Enterprise")
     after = contents(h.state_dir)
     assert {k: v for k, v in after.items() if k not in (LOG, ANCHOR)} == {
@@ -265,6 +268,54 @@ def test_without_file_locks_a_backup_needs_the_word_that_the_server_is_stopped(
         assert (tmp_path / "b.tar.gz").exists()
 
 
+def test_the_locks_are_ones_a_network_file_system_gives(tmp_path, deployment, monkeypatch):
+    """NFS, as on AWS, gives a shared lock only on a file open for reading and an exclusive one only for writing."""
+    real, asked = fcntl.flock, set()
+
+    def flock(fh, how):
+        kind, mode = how & ~fcntl.LOCK_NB, fcntl.fcntl(fh, fcntl.F_GETFL) & os.O_ACCMODE
+        if mode == (os.O_WRONLY if kind == fcntl.LOCK_SH else os.O_RDONLY):
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        asked.add(kind)
+        real(fh, how)
+
+    monkeypatch.setattr("kharness.state.fcntl.flock", flock)
+    h, _ = used(deployment)
+    write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise")
+    assert asked == {fcntl.LOCK_SH, fcntl.LOCK_EX}
+
+
+def test_every_damaged_byte_near_the_end_of_an_archive_is_found_before_anything_is_put_in_place(tmp_path, deployment):
+    h, _ = used(deployment)
+    archive, bad = tmp_path / "b.tar.gz", tmp_path / "bad.tar.gz"
+    write_backup(h.state_dir, archive, "Enterprise")
+    data = archive.read_bytes()
+    for at in range(len(data) - 200, len(data)):  # where the manifest ends and the archive's own checksum stands
+        for flip in (1, 128):
+            bad.write_bytes(data[:at] + bytes([data[at] ^ flip]) + data[at + 1 :])
+            try:
+                same = gzip.decompress(bad.read_bytes()) == gzip.decompress(data)  # a bit that only fills a byte up
+            except (OSError, EOFError, zlib.error):
+                same = False
+            if not same:
+                with pytest.raises(BackupError, match="was not restored"):
+                    restore_backup(bad, tmp_path / "s", "Enterprise")
+                assert not (tmp_path / "s").exists()
+
+
+def test_a_restore_that_cannot_be_recorded_puts_nothing_in_place(tmp_path, deployment, monkeypatch):
+    h, _ = used(deployment)
+    write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise")
+
+    def full(*_):
+        raise OSError(errno.ENOSPC, "no space left")
+
+    monkeypatch.setattr(AuditLog, "append", full)
+    with pytest.raises(BackupError, match="no space left"):
+        restore_backup(tmp_path / "b.tar.gz", tmp_path / "s", "Enterprise")
+    assert not (tmp_path / "s").exists()
+
+
 def test_a_backup_gives_up_when_the_state_never_comes_to_rest(tmp_path):
     busy = pytest.raises(StateError, match="in use for")
     with state_lock(tmp_path), state_lock(tmp_path), busy, state_lock(tmp_path, alone=True, seconds=0.05):
@@ -374,6 +425,11 @@ DAMAGE = {
     "no manifest": (lambda n, d: [] if n == MANIFEST else [(n, d)], "no manifest"),
     "more after the manifest": (lambda n, d: [(n, d), ("state/x", b"")] if n == MANIFEST else [(n, d)], "follows"),
     "another format": (relabelled(format=2), "format is 2"),
+    "no time": (
+        lambda n, d: [(n, d.replace(b'"created"', b'"creation"') if n == MANIFEST else d)],
+        "KeyError: 'created'",
+    ),
+    "a time that is none": (relabelled(created="today"), "'today' as the time"),
     "another company": (relabelled(enterprise_name="Other"), "'Other'"),
 }
 
