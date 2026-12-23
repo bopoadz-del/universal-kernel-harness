@@ -307,6 +307,8 @@ class Session:
         # this turn's own formula calls: the exit check and the audit entry use these, never the registry's window
         self.call_records: dict[str, CallRecord] = {}
         self.loaded_kernels: list[dict] = []
+        # the model's own final turn, when it wrote the answer: its provider may want its reasoning back next turn
+        self.reply: Message | None = None
         self.trace: list[dict] = []
         self.usage = Usage()
         self.models: list[str] = []
@@ -563,7 +565,7 @@ class Session:
                 return {"values": [], "missing": ["the worker's model declined the task"], "rejected": []}
             if resp.finish == FINISH_TRUNCATED:
                 # a cut-off reply may hold half a tool call or half a JSON result: never act on it
-                messages += [Message("assistant", resp.text), Message("user", TRUNCATED_NUDGE)]
+                messages += [resp.as_text(), Message("user", TRUNCATED_NUDGE)]
                 continue
             messages.append(resp.as_message())
             if not resp.tool_calls:
@@ -646,7 +648,7 @@ class Session:
                 return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
             if resp.finish == FINISH_TRUNCATED:
                 # never run half a tool call or present half an answer as final: ask again, shorter
-                messages += [Message("assistant", resp.text), Message("user", TRUNCATED_NUDGE)]
+                messages += [resp.as_text(), Message("user", TRUNCATED_NUDGE)]
                 continue
             messages.append(resp.as_message())
             if not resp.tool_calls:
@@ -665,6 +667,7 @@ class Session:
                 return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
             final_text = resp.text
             note = TRUNCATED_NOTE if resp.finish == FINISH_TRUNCATED else ""
+        self.reply = resp.as_text()
         checked = check_answer(
             final_text,
             question,

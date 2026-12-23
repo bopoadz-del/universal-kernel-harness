@@ -44,7 +44,7 @@
 #   KHARNESS_ADMIN_TOKEN_SHA256              required except for rollback; 64 hex characters (`kharness token`)
 #   GITHUB_TOKEN (or GH_TOKEN)               apply and rollback: a token that can read this repository's Actions
 #                                            runs and check-run annotations (in CI: the workflow's own token)
-#   ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY   at least one, unless KHARNESS_ALLOW_NO_PROVIDER=1
+#   ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / DEEPSEEK_API_KEY   at least one, unless KHARNESS_ALLOW_NO_PROVIDER=1
 #                                            (then the load balancer and the gate check /api/health instead)
 #   KHARNESS_STACK (kernel-harness), KHARNESS_CPU (1024), KHARNESS_MEMORY (2048),
 #   KHARNESS_VPC_ID + KHARNESS_SUBNET_IDS (two comma-separated public subnets in two zones; default: the
@@ -106,7 +106,7 @@ ALLOWED_CIDR="${KHARNESS_ALLOWED_CIDR:-0.0.0.0/0}"
 LOG_RETENTION_DAYS="${KHARNESS_LOG_RETENTION_DAYS:-30}"
 WAIT_SECONDS="${KHARNESS_WAIT_SECONDS:-1800}"
 POLL_SECONDS="${KHARNESS_POLL_SECONDS:-10}"
-SECRET_NAMES=(KHARNESS_ADMIN_TOKEN_SHA256 ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY)
+SECRET_NAMES=(KHARNESS_ADMIN_TOKEN_SHA256 ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY DEEPSEEK_API_KEY)
 CS_PREFIX="kharness-"
 
 # Required tool versions (checked before anything else runs).
@@ -169,7 +169,7 @@ export AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
 [ -f "$TEMPLATE" ] || die "template $TEMPLATE not found" 2
 TAG_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
 HAVE_PROVIDER=0
-for name in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do
+for name in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY DEEPSEEK_API_KEY; do
   [ -z "${!name:-}" ] || HAVE_PROVIDER=1
 done
 if [ "$MODE" != rollback ]; then
@@ -177,7 +177,7 @@ if [ "$MODE" != rollback ]; then
   [[ "$KHARNESS_ADMIN_TOKEN_SHA256" =~ ^[0-9a-f]{64}$ ]] \
     || die "KHARNESS_ADMIN_TOKEN_SHA256 must be 64 lower-case hex characters (a sha256), not the token itself" 2
   if [ "$HAVE_PROVIDER" = 0 ] && [ "${KHARNESS_ALLOW_NO_PROVIDER:-0}" != 1 ]; then
-    die "no provider key set (ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY); set KHARNESS_ALLOW_NO_PROVIDER=1 to deploy a service that cannot answer" 2
+    die "no provider key set (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY or DEEPSEEK_API_KEY); set KHARNESS_ALLOW_NO_PROVIDER=1 to deploy a service that cannot answer" 2
   fi
   [ -f "$CONFIG_FILE" ] || die "config $CONFIG_FILE not found" 2
   REQ=()

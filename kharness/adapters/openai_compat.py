@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 from typing import ClassVar
 
+import httpx
+
 from ..types import (
     FINISH_COMPLETE,
     FINISH_REFUSED,
@@ -19,11 +21,20 @@ from ..types import (
     ToolSpec,
     Usage,
 )
-from .base import ModelAdapter, as_arguments, token_count
+from .base import ModelAdapter, ProviderConfig, as_arguments, token_count
 
 
 class OpenAICompatAdapter(ModelAdapter):
     FINISH_REASONS: ClassVar[dict[str, str]] = {"length": FINISH_TRUNCATED, "content_filter": FINISH_REFUSED}
+    # the server gave up part-way: what came back is not an answer, so the call failed and may be tried again
+    FAILED_REASONS: ClassVar[frozenset[str]] = frozenset({"insufficient_system_resource", "aborted", "error"})
+    # Reasoning a server returns beside `content`. A server that thinks may refuse (400) a request whose earlier
+    # assistant turns come back without it, so it is replayed to the provider that sent it.
+    REPLAY_FIELDS: ClassVar[tuple[str, ...]] = ("reasoning_content", "reasoning", "reasoning_details")
+
+    def __init__(self, config: ProviderConfig, client: httpx.Client | None = None) -> None:
+        super().__init__(config, client)
+        self._reasons: dict[str, set[str]] = {}  # model -> the reasoning fields its replies have carried
 
     def _build_request(
         self, model: str, messages: list[Message], tools: list[ToolSpec], max_tokens: int
@@ -33,7 +44,7 @@ class OpenAICompatAdapter(ModelAdapter):
         key = self.config.api_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        body: dict = {"model": model, "messages": [self._message(m) for m in messages], "max_tokens": max_tokens}
+        body: dict = {"model": model, "messages": self._messages(model, messages), "max_tokens": max_tokens}
         if tools:
             body["tools"] = [
                 {
@@ -44,6 +55,19 @@ class OpenAICompatAdapter(ModelAdapter):
             ]
             body["tool_choice"] = "auto"
         return url, headers, body
+
+    def _messages(self, model: str, messages: list[Message]) -> list[dict]:
+        own = [m.replay for m in messages if m.replay and m.provider == self.config.name]
+        fields = self._reasons.get(model, set()).union(*own)
+        out = []
+        for m in messages:
+            d = self._message(m)
+            if m.role == "assistant" and fields:
+                # a turn this provider did not write (another model's, or the harness's own words) had no reasoning
+                kept = m.replay if m.replay and m.provider == self.config.name else {}
+                d |= {f: kept.get(f, [] if f == "reasoning_details" else "") for f in sorted(fields)}
+            out.append(d)
+        return out
 
     @staticmethod
     def _message(m: Message) -> dict:
@@ -65,6 +89,12 @@ class OpenAICompatAdapter(ModelAdapter):
             raise ProviderError("bad_response", f"unexpected response shape: {str(data)[:200]}") from exc
         if not isinstance(msg, dict):
             raise ProviderError("bad_response", f"message is not an object: {str(msg)[:200]}")
+        stop = choice.get("finish_reason") or ""
+        if stop in self.FAILED_REASONS:
+            raise ProviderError("server", f"the provider stopped before finishing its reply ({stop})")
+        replay = {f: msg[f] for f in self.REPLAY_FIELDS if msg.get(f)}
+        if replay:
+            self._reasons.setdefault(model, set()).update(replay)
         calls: list[ToolCall] = []
         for c in msg.get("tool_calls") or []:
             raw = c["function"].get("arguments") or "{}"
@@ -92,6 +122,7 @@ class OpenAICompatAdapter(ModelAdapter):
             usage=usage,
             model=model,
             provider=self.config.name,
-            stop_reason=choice.get("finish_reason") or "",
+            stop_reason=stop,
+            replay=replay or None,
             finish=FINISH_REFUSED if msg.get("refusal") else FINISH_COMPLETE,
         )

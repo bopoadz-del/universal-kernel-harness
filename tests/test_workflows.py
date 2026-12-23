@@ -343,7 +343,14 @@ def test_image_job_asserts_readiness_is_503_without_provider_keys(tmp_path: Path
 # ---------------------------------------------------------------- secrets: gate and dispatched deploy
 
 
-GATE_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+GATE_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+)
 
 
 def _gate(tmp_path: Path, **env: str) -> tuple[subprocess.CompletedProcess, str]:

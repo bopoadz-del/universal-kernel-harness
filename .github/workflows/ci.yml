@@ -8,7 +8,7 @@
 #                   pypi.org, files.pythonhosted.org; results.github.com / *.blob.core.windows.net (artifact upload);
 #                   github.com release downloads (the pinned scanner binary), mirror.gcr.io / ghcr.io (its
 #                   vulnerability database)
-#   live-smoke      api.anthropic.com, api.openai.com, generativelanguage.googleapis.com
+#   live-smoke      api.anthropic.com, api.openai.com, generativelanguage.googleapis.com, api.deepseek.com
 #   deploy          pypi.org, files.pythonhosted.org, artifact download (as image),
 #                   sts/ecr/api.ecr/ec2/ssm/cloudformation/ecs.<region>.amazonaws.com,
 #                   <account>.dkr.ecr.<region>.amazonaws.com and its layer storage (prod-<region>-starport-layer-
@@ -50,13 +50,14 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           KHARNESS_ADMIN_TOKEN_SHA256: ${{ secrets.KHARNESS_ADMIN_TOKEN_SHA256 }}
           REQUIRE_LIVE: ${{ github.event_name == 'workflow_dispatch' && inputs.require_live }}
         run: |
           keys=false; aws=false
-          if [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY" ]; then keys=true; fi
+          if [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY$DEEPSEEK_API_KEY" ]; then keys=true; fi
           if [ -n "$AWS_ACCESS_KEY_ID" ] && [ -n "$AWS_SECRET_ACCESS_KEY" ] && [ -n "$KHARNESS_ADMIN_TOKEN_SHA256" ] && [ "$keys" = true ]; then aws=true; fi
           echo "have_provider_keys=$keys" >> "$GITHUB_OUTPUT"
           echo "have_aws=$aws" >> "$GITHUB_OUTPUT"
@@ -79,7 +80,7 @@ jobs:
     needs: [gate, checks]
     if: needs.gate.outputs.have_provider_keys == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -97,6 +98,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
         run: |
           KHARNESS_ADMIN_TOKEN_SHA256="$(python3 -c "import hashlib;print(hashlib.sha256(b'smoke').hexdigest())")"
@@ -149,6 +151,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
           KHARNESS_CERTIFICATE_ARN: ${{ vars.KHARNESS_CERTIFICATE_ARN }}
           KHARNESS_DOMAIN_NAME: ${{ vars.KHARNESS_DOMAIN_NAME }}

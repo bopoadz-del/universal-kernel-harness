@@ -20,12 +20,20 @@
       "kind": "gemini",
       "base_url": "https://generativelanguage.googleapis.com",
       "api_key_env": "GEMINI_API_KEY"
+    },
+    {
+      "name": "deepseek",
+      "kind": "openai_compat",
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "timeout": 240
     }
   ],
   "allowed_providers": [
     "anthropic",
     "openai",
-    "gemini"
+    "gemini",
+    "deepseek"
   ],
   "models": [
     {
@@ -39,7 +47,8 @@
         "confidential"
       ],
       "input_cost_per_mtok": 2.0,
-      "output_cost_per_mtok": 10.0
+      "output_cost_per_mtok": 10.0,
+      "max_output_tokens": 16000
     },
     {
       "name": "gpt",
@@ -63,19 +72,50 @@
         "internal"
       ],
       "input_cost_per_mtok": 1.25,
-      "output_cost_per_mtok": 10.0
+      "output_cost_per_mtok": 10.0,
+      "max_output_tokens": 16000
+    },
+    {
+      "name": "deepseek-pro",
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "context_tokens": 1000000,
+      "data_classes": [
+        "public",
+        "internal"
+      ],
+      "input_cost_per_mtok": 1.32,
+      "output_cost_per_mtok": 3.96,
+      "max_output_tokens": 32000
+    },
+    {
+      "name": "deepseek-flash",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "context_tokens": 1000000,
+      "data_classes": [
+        "public",
+        "internal"
+      ],
+      "input_cost_per_mtok": 0.3,
+      "output_cost_per_mtok": 1.2,
+      "max_output_tokens": 32000
     }
   ],
   "roles": {
     "orchestrator": [
       "claude",
       "gpt",
-      "gemini"
+      "gemini",
+      "deepseek-pro",
+      "deepseek-flash"
     ],
     "worker": [
       "claude",
       "gpt",
-      "gemini"
+      "gemini",
+      "deepseek-flash",
+      "deepseek-pro"
     ]
   },
   "users": [

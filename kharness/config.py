@@ -8,7 +8,7 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -19,6 +19,10 @@ Name = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][
 EnvVar = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 ROLES = ("orchestrator", "worker")
+# request fields that carry the conversation, the tools or the reply's form: a model profile may not replace them
+HARNESS_FIELDS = frozenset(
+    {"model", "messages", "contents", "system", "systemInstruction", "tools", "tool_choice", "toolConfig", "stream"}
+)
 
 
 class ConfigError(ValueError):
@@ -81,11 +85,20 @@ class ModelSpec(_Strict):
     input_cost_per_mtok: Annotated[float, Field(ge=0)] = 0.0
     output_cost_per_mtok: Annotated[float, Field(ge=0)] = 0.0
     max_output_tokens: Annotated[int, Field(gt=0, le=1_000_000)] = 4096
+    request_fields: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("data_classes")
     @classmethod
     def _classes(cls, v: list[str]) -> list[str]:
         return check_data_classes(v)
+
+    @field_validator("request_fields")
+    @classmethod
+    def _fields(cls, v: dict[str, Any]) -> dict[str, Any]:
+        owned = sorted(set(v) & HARNESS_FIELDS)
+        if owned:
+            raise ValueError(f"request_fields may not set {owned}: the harness writes those itself")
+        return v
 
 
 def parse_expiry(value: str) -> datetime:

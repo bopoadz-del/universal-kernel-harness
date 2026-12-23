@@ -65,9 +65,14 @@ class ModelAdapter(ABC):
         tools: list[ToolSpec] | None = None,
         max_tokens: int = 4096,
         timeout: float | None = None,
+        request_fields: dict | None = None,
     ) -> ModelResponse:
-        """One request. timeout, when given, caps this call below the provider's own timeout (a turn deadline)."""
+        """One request. timeout, when given, caps this call below the provider's own timeout (a turn deadline).
+
+        request_fields are the model profile's own additions to the request body (see merge_fields).
+        """
         url, headers, body = self._build_request(model, messages, tools or [], max_tokens)
+        body = merge_fields(body, request_fields or {})
         headers = {**headers, **self.config.extra_headers}
         limit = self.config.timeout if timeout is None else max(0.001, min(self.config.timeout, timeout))
         started = time.monotonic()
@@ -134,6 +139,19 @@ def build_adapter(config: ProviderConfig, client: httpx.Client | None = None) ->
     if config.kind not in kinds:
         raise ValueError(f"unknown provider kind {config.kind!r}; expected one of {sorted(kinds)}")
     return kinds[config.kind](config, client)
+
+
+def merge_fields(body: dict, fields: dict) -> dict:
+    """The request body with a profile's own fields: an object is merged into, null removes a field, else it is set."""
+    out = dict(body)
+    for name, value in fields.items():
+        if value is None:
+            out.pop(name, None)
+        elif isinstance(value, dict) and isinstance(out.get(name), dict):
+            out[name] = merge_fields(out[name], value)
+        else:
+            out[name] = value
+    return out
 
 
 def merge_turn(out: list[dict], role: str, key: str, blocks: list[dict]) -> None:

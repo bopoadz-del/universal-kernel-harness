@@ -38,7 +38,10 @@ CHARS_PER_TOKEN = 3  # a deliberately high estimate of tokens per character of r
 def estimate_tokens(messages: list[Message], tools: list[ToolSpec]) -> int:
     """A cautious token estimate for a request: its message text, tool calls and tool schemas, in characters / 3."""
     chars = sum(
-        len(m.content) + sum(len(c.name) + len(json.dumps(c.arguments)) for c in m.tool_calls) for m in messages
+        len(m.content)
+        + sum(len(c.name) + len(json.dumps(c.arguments)) for c in m.tool_calls)
+        + (len(json.dumps(m.replay)) if m.replay else 0)
+        for m in messages
     )
     chars += sum(len(t.name) + len(t.description) + len(json.dumps(t.parameters)) for t in tools)
     return chars // CHARS_PER_TOKEN + 1
@@ -55,6 +58,8 @@ class ModelProfile:
     input_cost_per_mtok: float = 0.0
     output_cost_per_mtok: float = 0.0
     max_output_tokens: int = 4096
+    # what this model needs in the request beyond the adapter's own fields, e.g. a reasoning effort
+    request_fields: dict[str, Any] = field(default_factory=dict)
 
 
 class ModelRouter:
@@ -158,10 +163,12 @@ class ModelRouter:
                     )
                 try:
                     limit = min(max_tokens or profile.max_output_tokens, profile.max_output_tokens)
-                    if remaining is None:
-                        resp = adapter.complete(profile.model, messages, tools, max_tokens=limit)
-                    else:
-                        resp = adapter.complete(profile.model, messages, tools, max_tokens=limit, timeout=remaining)
+                    options: dict[str, Any] = {}
+                    if remaining is not None:
+                        options["timeout"] = remaining
+                    if profile.request_fields:
+                        options["request_fields"] = profile.request_fields
+                    resp = adapter.complete(profile.model, messages, tools, max_tokens=limit, **options)
                     resp.usage.cost = (
                         resp.usage.input_tokens * profile.input_cost_per_mtok
                         + resp.usage.output_tokens * profile.output_cost_per_mtok

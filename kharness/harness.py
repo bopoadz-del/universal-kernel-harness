@@ -311,7 +311,9 @@ class Harness:
         history, classes = self.conversations.context(user.id, conversation_id)
         session = self.session(user, conversation_id)
         result = session.ask(question, history, classes)
-        self.conversations.record(user.id, conversation_id, question, result.answer, session.data_classes())
+        self.conversations.record(
+            user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
+        )
         return result
 
     # ---------- uploads ----------
@@ -527,6 +529,7 @@ def build_router(cfg: HarnessConfig, client: httpx.Client | None = None) -> Mode
             input_cost_per_mtok=m.input_cost_per_mtok,
             output_cost_per_mtok=m.output_cost_per_mtok,
             max_output_tokens=m.max_output_tokens,
+            request_fields=dict(m.request_fields),
         )
         for m in cfg.models
     ]
