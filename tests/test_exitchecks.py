@@ -248,3 +248,12 @@ def test_spaced_single_letter_is_a_unit_not_a_scale(small_cells):
 def test_line_start_numbers_outside_a_list_sequence_are_verified(ctx, answer):
     out = check(ctx, answer)
     assert out.removed and all(r["reason"] == "no source" for r in out.removed), out
+
+
+def test_a_number_inside_a_quoted_name_passes_with_its_own_tag_and_not_without(ctx):
+    """What the standing rules tell the model to do with a name such as "Lot 7 - Earthworks": tag the number itself."""
+    _, sb, _, _ = ctx
+    pointer = next(iter(sb.evidence.values))
+    sb.evidence.values[pointer] = "Lot 7 - Earthworks"
+    assert check(ctx, f"The largest is Lot 7 [[src:{pointer}]] - Earthworks.").passed
+    assert not check(ctx, "The largest is Lot 7 - Earthworks.").passed

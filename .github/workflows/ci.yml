@@ -8,7 +8,8 @@
 #                   pypi.org, files.pythonhosted.org; results.github.com / *.blob.core.windows.net (artifact upload);
 #                   github.com release downloads (the pinned scanner binary), mirror.gcr.io / ghcr.io (its
 #                   vulnerability database)
-#   live-smoke      api.anthropic.com, api.openai.com, generativelanguage.googleapis.com, api.deepseek.com
+#   live-smoke      api.anthropic.com, api.openai.com, generativelanguage.googleapis.com, api.deepseek.com;
+#                   artifact upload (as image)
 #   deploy          pypi.org, files.pythonhosted.org, artifact download (as image),
 #                   sts/ecr/api.ecr/ec2/ssm/cloudformation/ecs.<region>.amazonaws.com,
 #                   <account>.dkr.ecr.<region>.amazonaws.com and its layer storage (prod-<region>-starport-layer-
@@ -17,7 +18,7 @@
 #
 # Jobs that need secrets are skipped at job level (they show as "skipped", not as a green no-op) when
 # the secrets are absent. A manual run (workflow_dispatch) asks for the live smoke explicitly, so a
-# manual run without provider keys fails in the gate job instead of skipping.
+# manual run without provider keys fails in the gate job instead of skipping. A pull request never runs it.
 name: ci
 on:
   push:
@@ -77,8 +78,10 @@ jobs:
 
   live-smoke:
     # one real question and the scored question set through the real providers
+    # it costs money on the provider's account each time, so a pull request does not run it: a push to main and a
+    # manual run do
     needs: [gate, checks]
-    if: needs.gate.outputs.have_provider_keys == 'true'
+    if: needs.gate.outputs.have_provider_keys == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -104,9 +107,19 @@ jobs:
           KHARNESS_ADMIN_TOKEN_SHA256="$(python3 -c "import hashlib;print(hashlib.sha256(b'smoke').hexdigest())")"
           export KHARNESS_ADMIN_TOKEN_SHA256
           kharness check-config --config deploy/harness.json --require-provider
+          failed=0  # the scored set runs, and reports, also when the first question fails; either one fails the job
           kharness smoke --config deploy/harness.json \
-            --question "What is the BOQ's total after adjustments, and what share of it is the largest bill?"
-          kharness eval --config deploy/harness.json --questions example/questions.json --min-score 0.9 --report eval-report.json
+            --question "What is the BOQ's total after adjustments, and what share of it is the largest bill?" || failed=1
+          kharness eval --config deploy/harness.json --questions example/questions.json --min-score 0.9 --report eval-report.json || failed=1
+          exit "$failed"
+      - name: keep the scored report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-report
+          path: eval-report.json
+          retention-days: 30
+          if-no-files-found: ignore
 
   deploy:
     # deploys only after the lint, test and image jobs (checks, whose image job also scans the image for fixable

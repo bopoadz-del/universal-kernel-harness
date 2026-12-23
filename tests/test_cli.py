@@ -109,6 +109,10 @@ def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
     assert e.value.code == 0 and "SCORE 2/3" in out and "FAIL invented" in out and "figure(s) failed" in out
     data = json.loads(report.read_text())
     assert [r["passed"] for r in data["results"]] == [True, False, True]
+    assert "answer: 'North net margin was [figure removed].'" in out  # what a failed question got, in the log
+    records = [r["record"]["cost"] for r in h.audit.tail(100) if r["kind"] == "answer"]
+    assert len(records) == 3 and data["spent"]["tokens_in"] == sum(c["tokens_in"] for c in records) > 0
+    assert f"spent: {data['spent']['tokens_in']} tokens in" in out
 
 
 @pytest.mark.parametrize("cmd", ["eval", "smoke"])
