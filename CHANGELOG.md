@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- An uploaded file can be replaced (`PUT`), shared or reclassified (`PATCH`) and deleted (`DELETE /api/files/{id}`) by
+  its owner or an admin, from the API and the page.
+
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.
 - Provider keys and extra headers are refused over plain `http` to a non-loopback host.
@@ -11,6 +15,9 @@
 - The AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; ingress CIDR and log retention are settable.
 
 ### Fixed
+- An upload that cannot be read no longer destroys the stored file of the same name: the new file is read in full first.
+- Sharing an upload with a group you are not in is refused; it used to be dropped without a word.
+- Reading a large upload no longer stops the server from answering other requests.
 - A reply cut off at the token limit, or a refusal, is no longer taken as the final answer.
 - The Anthropic adapter keeps thinking blocks and never sends an empty text block.
 - Shared state is locked against concurrent requests; the per-question time budget reaches provider calls.

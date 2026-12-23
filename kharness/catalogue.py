@@ -7,8 +7,11 @@ import fnmatch
 import hashlib
 import io
 import json
+import os
 import re
 import threading
+import uuid
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -67,6 +70,10 @@ class FileTooLarge(ValueError):
     pass
 
 
+class UnreadableFile(ValueError):
+    """An upload that cannot be read (unknown type, damaged, over a cap): it is refused and nothing stored changes."""
+
+
 @dataclass
 class CatalogueEntry:
     file_id: str
@@ -117,6 +124,7 @@ def _validate_rules(rules: Any, where: str) -> dict[str, dict]:
 
 
 UPLOADS = "uploads"
+INCOMING = ".incoming-"  # an upload being read, before it takes its place
 ADMIN_PRINCIPAL = "role:admin"  # held by admin users; the only reader of a file no rule covers
 _GLOB_CHARS = set("*?[")
 
@@ -263,6 +271,10 @@ class PermissionsManifest:
         """Record a run-time rule (an upload). It goes to the overlay; shipped rules are never rewritten."""
         self.overlay[rel_path] = asdict(access)
 
+    def drop(self, rel_path: str) -> None:
+        """Forget a run-time rule (its upload was deleted)."""
+        self.overlay.pop(rel_path, None)
+
 
 def _strictest(rules: list[FileAccess]) -> FileAccess:
     """Tied rules combined: readers every rule allows ("*" allows everyone), the highest data class, and the owner
@@ -383,6 +395,8 @@ def is_percent_format(number_format: object) -> bool:
 
 
 def _table(sheet: str, rows: list[list], base: str, formats: list[list[bool]] | None = None) -> Table:
+    if not rows:
+        raise ValueError("the file is empty")
     header = [str(c) if c is not None else _col_letter(i) for i, c in enumerate(rows[0])]
     out = []
     for r_i, row in enumerate(rows[1:], start=2):
@@ -434,6 +448,12 @@ class Catalogue:
         # an identifier, not a security control; kept as sha1 so file ids stay stable across releases
         return "f_" + hashlib.sha1(rel.encode(), usedforsecurity=False).hexdigest()[:10]
 
+    def clear_incoming(self) -> None:
+        """Remove what an upload cut off by a crash left half-written; it was never part of the catalogue."""
+        for root in self.extra_roots.values():
+            for p in root.rglob(f"{INCOMING}*"):
+                p.unlink(missing_ok=True)
+
     def ingest_all(self) -> None:
         for root in [self.root, *self.extra_roots.values()]:
             if not root.exists():
@@ -475,13 +495,17 @@ class Catalogue:
         except Exception as exc:  # noqa: BLE001 - any parser failure is listed for the admin, never silently skipped
             self.failures[rel] = f"parse failed: {exc}"
             return None
+        return self._admit(rel, pf, access)
+
+    def _admit(self, rel: str, pf: ParsedFile, access: FileAccess) -> CatalogueEntry:
+        fid = pf.file_id
         self.failures.pop(rel, None)
         self.parsed[fid] = pf
         entry = CatalogueEntry(
             file_id=fid,
             path=rel,
             kind=pf.kind,
-            version=version,
+            version=pf.version,
             owner=access.owner,
             readers=list(access.readers),
             data_class=access.data_class,
@@ -493,19 +517,85 @@ class Catalogue:
         self.entries[fid] = entry
         return entry
 
+    def store(self, rel: str, data: bytes, access: FileAccess | None) -> CatalogueEntry:
+        """Store an upload at `rel`: read in full first, and only then put in place of whatever is there.
+
+        The bytes go to a hidden file beside the target and are parsed there, so a file that cannot be read raises
+        and leaves the stored file, its entry and its access rule exactly as they were. With no `access`, the file
+        there keeps its own (as it is when the new content goes in); LookupError when it has gone by then.
+        """
+        prefix, _, below = rel.partition("/")
+        dest = self.extra_roots[prefix] / below
+        if dest.suffix.lower() not in SUPPORTED:
+            raise UnreadableFile(f"unsupported file type {dest.suffix or '(none)'}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        incoming = dest.with_name(f"{INCOMING}{uuid.uuid4().hex}{dest.suffix}")  # hidden: a scan never lists it
+        try:
+            with incoming.open("wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                pf = parse_file(incoming, self.file_id_for(rel), hashlib.sha256(data).hexdigest(), self.limits)
+            except Exception as exc:  # any parser failure: the upload is refused, and the reason given
+                raise UnreadableFile(f"parse failed: {exc}") from exc
+            pf.path = str(dest)
+            with self.lock:  # the file, its rule and its entry change together for every reader
+                if access is None:
+                    access = self.manifest.access_for(rel)
+                    if access is None:
+                        raise LookupError("no such file")
+                os.replace(incoming, dest)
+                self.manifest.set(rel, access)
+                self.unmatched.discard(rel)
+                return self._admit(rel, pf, access)
+        finally:
+            incoming.unlink(missing_ok=True)
+
+    def set_access(self, file_id: str, access: FileAccess) -> CatalogueEntry:
+        """Change who may read an uploaded file, and its data class."""
+        with self.lock:
+            entry = self.entries[file_id]
+            self.manifest.set(entry.path, access)
+            self._apply_access(file_id, access)
+            return entry
+
+    def remove(self, file_id: str) -> CatalogueEntry:
+        """Delete an uploaded file: the file itself, its parsed copy, its entry and its access rule."""
+        with self.lock:
+            entry = self.entries[file_id]
+            prefix, _, below = entry.path.partition("/")
+            (self.extra_roots[prefix] / below).unlink(missing_ok=True)
+            self.manifest.drop(entry.path)
+            self.parsed.pop(file_id, None)
+            return self.entries.pop(file_id)
+
+    def note_refused(self, rel: str, reason: str) -> None:
+        """List a refused upload for the admin, unless a good file is stored under that name (it still serves)."""
+        with self.lock:
+            if self.file_id_for(rel) not in self.entries:
+                self.failures[rel] = reason
+
+    def is_upload(self, rel: str) -> bool:
+        return rel.partition("/")[0] in self.extra_roots
+
     def _apply_access(self, fid: str, access: FileAccess) -> None:
         e = self.entries[fid]
         e.owner, e.readers, e.data_class = access.owner, list(access.readers), access.data_class
 
     def can_read(self, file_id: str, user_id: str, groups: set[str], admin: bool = False) -> bool:
+        return self.readable(file_id, user_id, groups, admin) is not None
+
+    def readable(self, file_id: str, user_id: str, groups: set[str], admin: bool = False) -> CatalogueEntry | None:
+        """The file's entry when this user may read it now; None when they may not, or it has been deleted."""
         with self.lock:
             e = self.entries.get(file_id)
-        if not e:
-            return False
+        if e is None:
+            return None
         principals = {user_id, "*"} | {f"group:{g}" for g in groups}
         if admin:
             principals.add(ADMIN_PRINCIPAL)
-        return e.owner == user_id or bool(principals & set(e.readers))
+        return e if e.owner == user_id or principals & set(e.readers) else None
 
     def permitted(self, user_id: str, groups: set[str], admin: bool = False) -> set[str]:
         with self.lock:
@@ -514,6 +604,11 @@ class Catalogue:
     def entry(self, file_id: str) -> CatalogueEntry:
         with self.lock:
             return self.entries[file_id]
+
+    def entries_for(self, file_ids: Iterable[str]) -> list[CatalogueEntry]:
+        """The entries of these files, by path; a file deleted since the ids were listed is left out."""
+        with self.lock:
+            return sorted((self.entries[i] for i in file_ids if i in self.entries), key=lambda e: e.path)
 
     def snapshot(self) -> list[CatalogueEntry]:
         with self.lock:

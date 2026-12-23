@@ -251,7 +251,9 @@ Zones are `x0,y0,x1,y1` in PDF points from the top-left corner of the page as di
 | `GET /api/health` | liveness: 200 while the process serves, with `ok` and `ready`; a signed-in caller also gets the file count, the models and which providers have a key |
 | `GET /api/ready` | readiness: 200 when an orchestrator model has a key and an allowed provider, else 503; the body is `{"ready": ...}`, and only a signed-in caller gets the reason and the providers |
 | `GET /api/me` | the signed-in user |
-| `GET /api/files`, `POST /api/files` | list files; upload (413 over the size cap, 400 for an unknown data class or bad name) |
+| `GET /api/files`, `POST /api/files` | list files; upload (413 over the size cap, 400 for an unknown data class, a bad name or a group you are not in, 422 for a file that cannot be read). A file of the same name is replaced only after the new one has been read in full |
+| `PUT /api/files/{id}` | new content for an uploaded file; its name, sharing and data class stay (422 and nothing changes when it cannot be read) |
+| `PATCH /api/files/{id}`, `DELETE /api/files/{id}` | `{"data_class", "share_groups"}`: the file's whole new access; delete it for everyone. Only an upload's owner or an admin may (403); shipped files never change |
 | `GET /api/kernels`, `POST /api/kernels/{name}/approve`, `.../retire` | kernels |
 | `GET /api/formulas`, `POST /api/formulas/drafts/{id}/approve` | formulas; only a draft's owner may approve it |
 | `POST /api/formulas/review`, `POST /api/admin/formulas` | admin: clear near-duplicates; publish an enterprise formula (re-verifies dependent kernels and flags any that fail) |

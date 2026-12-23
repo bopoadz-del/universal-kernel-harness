@@ -26,6 +26,7 @@ form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)
 .src{font-size:12.5px}.src b{color:var(--accent)}code{font-size:11.5px;word-break:break-all;color:var(--muted)}
 .trace{font-size:12px;font-family:ui-monospace,Menlo,monospace}.trace .bad{color:var(--bad)}.empty{color:var(--muted);font-size:13px}
 #login{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center}#login .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px;width:340px}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}button.small{padding:3px 8px;font-size:12px}button.danger{color:var(--bad)}.warn{color:var(--bad);font-size:12px;display:block}
 .mt0{margin-top:0}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt12{margin-top:12px}
 @media (max-width:1000px){main{grid-template-columns:1fr}aside{max-height:none}}
 </style>
@@ -35,6 +36,7 @@ form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)
 <main>
   <aside class="left">
     <div class="block"><h2>Upload documents</h2>
+      <input type="file" id="replaceInput" hidden>
       <div class="drop" id="drop">Drop files here or click to choose<br><small>CSV, XLSX, PDF, TXT, MD, JSON</small></div>
       <input type="file" id="fileInput" multiple hidden>
       <label>Data class</label><select id="dataClass"><option>internal</option><option>public</option><option>confidential</option><option>restricted</option></select>
@@ -66,7 +68,11 @@ function showLogin(){$('login').style.display='flex'}
 $('signin').onclick=async()=>{token=$('token').value.trim();try{await boot();sessionStorage.setItem('kh_token',token)}catch(e){$('loginErr').hidden=false;$('loginErr').textContent=e.message}};
 $('logout').onclick=()=>{sessionStorage.removeItem('kh_token');token='';showLogin()};
 async function boot(){const me=await api('/api/me');$('login').style.display='none';$('who').textContent=me.name+(me.admin?' · admin':'');$('ent').textContent=me.enterprise+' · Kernel Harness';await Promise.all([loadFiles(),loadKernels(),loadFormulas(),loadAudit()])}
-async function loadFiles(){const f=await api('/api/files');$('files').innerHTML=f.length?f.map(e=>`<div class="item">${esc(e.path)}<span class="tag">${esc(e.data_class)}</span><small>${esc(e.sheets.map(s=>s.sheet+' ('+s.rows+' rows)').join(', ')||e.kind)}</small></div>`).join(''):'<div class="empty">No files yet.</div>'}
+let files={};const CLASSES=[...$('dataClass').options].map(o=>o.value);
+async function loadFiles(){const f=await api('/api/files');files=Object.fromEntries(f.map(e=>[e.file_id,e]));$('files').innerHTML=f.length?f.map(fileItem).join(''):'<div class="empty">No files yet.</div>'}
+function fileItem(e){const shared=(e.share_groups||[]).length?' · shared with '+e.share_groups.join(', '):'';
+return `<div class="item" id="file_${esc(e.file_id)}">${esc(e.path)}<span class="tag">${esc(e.data_class)}</span><small>${esc((e.sheets.map(s=>s.sheet+' ('+s.rows+' rows)').join(', ')||e.kind)+shared)}</small>`+e.warnings.map(w=>`<span class="warn">${esc(w)}</span>`).join('')+
+(e.can_change?`<div class="row"><button class="ghost small" data-act="replaceFile" data-arg="${esc(e.file_id)}">Replace</button><button class="ghost small" data-act="editAccess" data-arg="${esc(e.file_id)}">Sharing</button><button class="ghost small danger" data-act="deleteFile" data-arg="${esc(e.file_id)}">Delete</button></div>`:'')+'</div>'}
 async function loadKernels(){const k=await api('/api/kernels');let h=k.kernels.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.layer}</span><small>${esc(x.purpose)} · used ${x.uses}</small></div>`).join('');
 h+=k.drafts.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.status}</span><small>${esc(x.purpose)}${x.note?' · '+esc(x.note):''}</small><button class="ghost" data-act="approveKernel" data-arg="${esc(x.name)}">Approve</button></div>`).join('');
 h+=k.merge_candidates.map(m=>`<div class="item"><small>Overlapping: ${esc(m[0])} and ${esc(m[1])}</small></div>`).join('');
@@ -74,12 +80,19 @@ h+=k.retire_candidates.map(n=>`<div class="item"><small>Unused for 90 days: ${es
 async function loadFormulas(){const f=await api('/api/formulas');let h=f.formulas.map(x=>`<div class="item">${esc(x.name)}${x.status!=='active'?`<span class="tag">${x.status}</span>`:''}<small>${esc(x.quantity)} (${esc(x.unit)}) from ${esc(x.inputs.map(i=>i.name).join(', '))}</small></div>`).join('');
 h+=f.drafts.map(d=>`<div class="item">${esc(d.name)}<span class="tag">draft</span><small>${esc(d.expression)}</small><button class="ghost" data-act="approveFormula" data-arg="${esc(d.draft_id)}">Approve</button></div>`).join('');$('formulas').innerHTML=h||'<div class="empty">No formulas yet.</div>'}
 async function loadAudit(){const a=await api('/api/audit');$('audit').innerHTML=a.slice().reverse().slice(0,15).map(e=>`<div class="item"><b>${esc(e.kind)}</b><small>${new Date(e.ts*1000).toLocaleString()} · ${esc((e.record.question||e.record.kernel||e.record.formula||e.record.path||'').toString().slice(0,60))}</small><code>${e.hash.slice(0,16)}</code></div>`).join('')||'<div class="empty">No records yet.</div>'}
-const acts={};
+const acts={};let replacing='';
+acts.replaceFile=id=>{replacing=id;$('replaceInput').value='';$('replaceInput').click()};
+$('replaceInput').onchange=async e=>{const f=e.target.files[0];if(!f)return;const fd=new FormData();fd.append('file',f);const path=files[replacing].path;status('Replacing '+path+'…');try{const r=await api('/api/files/'+replacing,{method:'PUT',body:fd});status('Replaced '+r.path)}catch(err){status(path+' was not changed: '+err.message,true)}loadFiles();loadAudit()};
+acts.editAccess=id=>{const e=files[id],box=$('file_'+id).querySelector('.row');box.innerHTML=`<select>${CLASSES.map(c=>`<option${c===e.data_class?' selected':''}>${c}</option>`).join('')}</select><input placeholder="Groups, comma separated" value="${esc(e.share_groups.join(', '))}"><button class="small" data-act="saveAccess" data-arg="${esc(id)}">Save</button><button class="ghost small" data-act="cancelAccess" data-arg="">Cancel</button>`};
+acts.cancelAccess=loadFiles;
+acts.saveAccess=async id=>{const box=$('file_'+id).querySelector('.row');try{await api('/api/files/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({data_class:box.querySelector('select').value,share_groups:box.querySelector('input').value.split(',').map(g=>g.trim()).filter(Boolean)})});status('Sharing saved for '+files[id].path);loadFiles();loadAudit()}catch(err){status(err.message,true)}};
+acts.deleteFile=async id=>{if(!confirm('Delete '+files[id].path+' for everyone it is shared with?'))return;try{const r=await api('/api/files/'+id,{method:'DELETE'});status('Deleted '+r.deleted)}catch(err){status(err.message,true)}loadFiles();loadAudit()};
+function status(text,bad){$('uploadStatus').innerHTML=`<span class="${bad?'removed':''}">${esc(text)}</span>`}
 acts.approveKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/approve`,{method:'POST'});loadKernels();loadAudit()}catch(e){alert(e.message)}};
 acts.retireKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/retire`,{method:'POST'});loadKernels()}catch(e){alert(e.message)}};
 acts.approveFormula=async d=>{try{const r=await api(`/api/formulas/drafts/${encodeURIComponent(d)}/approve`,{method:'POST'});if(r.status!=='active')alert('Saved, waiting for review: '+r.review_note);loadFormulas();loadAudit()}catch(e){alert(e.message)}};
 document.addEventListener('click',e=>{const b=e.target.closest('button[data-act]');if(b&&Object.hasOwn(acts,b.dataset.act))acts[b.dataset.act](b.dataset.arg)});
-async function upload(files){for(const f of files){$('uploadStatus').textContent='Uploading '+f.name+'…';const fd=new FormData();fd.append('file',f);fd.append('data_class',$('dataClass').value);fd.append('share_groups',$('shareGroups').value);try{const r=await api('/api/files',{method:'POST',body:fd});$('uploadStatus').textContent='Added '+r.path}catch(e){$('uploadStatus').innerHTML='<span class="removed">'+esc(f.name)+': '+esc(e.message)+'</span>'}}loadFiles();loadAudit()}
+async function upload(files){for(const f of files){status('Uploading '+f.name+'…');const fd=new FormData();fd.append('file',f);fd.append('data_class',$('dataClass').value);fd.append('share_groups',$('shareGroups').value);try{const r=await api('/api/files',{method:'POST',body:fd});status('Added '+r.path)}catch(e){status(f.name+': '+e.message,true)}}loadFiles();loadAudit()}
 const drop=$('drop');drop.onclick=()=>$('fileInput').click();$('fileInput').onchange=e=>upload(e.target.files);
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');upload(e.dataTransfer.files)};
 function addMsg(cls,html){const d=document.createElement('div');d.className='msg '+cls;d.innerHTML=html;$('log').appendChild(d);$('log').scrollTop=1e9;return d}
