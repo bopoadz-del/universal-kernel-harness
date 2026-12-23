@@ -22,6 +22,9 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 | `kharness/people.py` | Who may sign in: the config's users, and the people, groups and tokens an admin changes at run time (`users.json` in the state directory; token hashes only). |
 | `kharness/orchestrator.py` | The model loop, tools (arguments validated against their schemas), workers in parallel, round/token/time budgets, a scope check that fails closed (one retry, then the question is declined). |
 | `kharness/exitchecks.py` | Verifies the figures in the answer (digits, thousands separators, scale words and letters at full magnitude, number words, negatives, currency and unit adjacency, ratios stated as percents, tables) against the values the session actually read, and that the user may still read the cited file; an unknown word next to a figure makes it unverifiable. Details in [What the exit check verifies](#what-the-exit-check-verifies). |
+| `kharness/doors.py`, `kharness/contract.py`, `kharness/egress.py` | The tools that act or look outside the files, the one contract their results keep, and the one way out: allowlist, consent, at most one execution, a trace. See [Messages, sheets, schedules and conversation memory](#messages-sheets-schedules-and-conversation-memory). |
+| `kharness/messaging.py`, `kharness/sheets.py`, `kharness/scheduler.py`, `kharness/memory.py` | The four capabilities, with no service's name in them. |
+| `kharness/providers/` | The services behind messages and spreadsheets, one module each. |
 | `kharness/history.py` | Conversations saved in the state directory, with the data classes and files behind each answer (a replayed answer counts with the class each of its files has now); bounded by turns per conversation, conversations per user (least recently used evicted) and idle expiry. |
 | `kharness/audit.py` | Append-only, hash-chained audit log with a head anchor; what it does and does not detect is listed below. |
 | `kharness/config.py` | The config schema (pydantic, strict). |
@@ -83,6 +86,7 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 | `kharness check-config [--require-provider]` | validates a config; exit 2 on an invalid config, 3 when `--require-provider` and no orchestrator model has a key |
 | `kharness smoke --question ...` | one real question through the configured models; fails if the exit check removed any figure or the answer cites no source |
 | `kharness eval --questions example/questions.json [--model M] [--min-score 0.9] [--report r.json]` | runs a scored question set (below) |
+| `kharness device-proof --key-env V --action ID --digest D` | on a user's own device: the proof that approves an action whose policy asks for that device |
 | `kharness verify-audit` | checks the audit hash chain and its anchor, read-only (exit 1 on a break) |
 | `kharness read-drawing --pdf F --page N --zone x0,y0,x1,y1 --name Z [--data-class C]` | reads one zone of a PDF drawing with the declared vision model and prints the verified JSON (see [Drawing reader](#drawing-reader)); exit 1 when every vision model failed |
 | `kharness migrate-state [--down [--from-backup]]` | upgrades the state files to this release's schema; `--down` rewrites them for release 0.1.0 (see [Rolling back a release](#rolling-back-a-release)) |
@@ -116,7 +120,9 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 | `models[].request_fields` | optional fields for one model, added to every request it gets: an object is merged into, `null` removes a field, anything else is set. Examples: `{"thinking": {"type": "disabled"}}`, `{"reasoning_effort": "low"}`, or, for a model that rejects `max_tokens`, `{"max_tokens": null, "max_completion_tokens": 16000}`. The conversation, the tools and `stream` are the harness's own and are refused here. A model that thinks counts its thinking in `max_output_tokens`: give it room (16000 or more) |
 | `users` | id, name, admin flag, and exactly one of `token_sha256` or `token_sha256_env`; optional `token_expires` (ISO 8601 with a time zone, such as `2027-06-30T00:00:00+00:00`; after it the token is refused) and `tokens`, extra `{"sha256", "expires"}` entries that are accepted too, so a new token can be issued before the old one is retired. Tokens are compared in constant time. More people and tokens are added in the running server ([People and tokens](#people-and-tokens)) |
 | `budgets` | per question: `max_rounds`, `max_tokens`, `max_seconds`, `worker_rounds`, `max_workers`, `correction_rounds` (1; how often the model is told which figures of its answer have no verified source, and may write it again, within the other budgets; the corrected answer is shown when it has fewer of them and still cites what it states; 0 turns it off) |
-| `limits` | `max_question_chars` (4000), `rate_limit_per_minute` per user (30), `max_upload_bytes` (50 MB), `max_history_turns` (5; how many earlier turns of a chat a model is shown), `max_saved_turns` (200; how many its user can read back, never fewer than `max_history_turns`), `max_conversations_per_user` (50; the least recently used is dropped), `conversation_ttl_seconds` (2592000, 30 days, at most a year; idle conversations expire), `notebook_max_records` (200 live notes per notebook) and `notebook_max_bytes` (32 KiB per notebook), and caps on what one file may expand to when it is read: `max_cells` (2,000,000 spreadsheet cells), `max_pdf_pages` (2000) and `max_unzipped_bytes` (512 MiB for an XLSX's unpacked parts); a file over a cap is refused, not read in part |
+| `limits` | `max_question_chars` (4000), `rate_limit_per_minute` per user (30), `max_upload_bytes` (50 MB), `max_history_turns` (5; how many earlier turns of a chat a model is shown), `max_saved_turns` (200; how many its user can read back, never fewer than `max_history_turns`), `max_conversations_per_user` (50; the least recently used is dropped), `conversation_ttl_seconds` (2592000, 30 days, at most a year; idle conversations expire), `memory_max_items` (100) and `memory_max_chars` (32768) kept for one chat, `max_open_actions` (50 per user, waiting or scheduled), `approval_ttl_seconds` (86400; how long an action waits for its approval), `actions_kept_seconds` (90 days after it ended), `messages_kept` (500 received messages per user), `notebook_max_records` (200 live notes per notebook) and `notebook_max_bytes` (32 KiB per notebook), and caps on what one file may expand to when it is read: `max_cells` (2,000,000 spreadsheet cells), `max_pdf_pages` (2000) and `max_unzipped_bytes` (512 MiB for an XLSX's unpacked parts); a file over a cap is refused, not read in part |
+| `messaging`, `spreadsheet`, `schedule` | the services behind messages and sheets, and the scheduler's pace; see [Messages, sheets, schedules and conversation memory](#messages-sheets-schedules-and-conversation-memory) |
+| `users[].device_key_env` | optional: the environment variable that holds the key of this user's own device (32 characters or more, as `kharness token` makes), for consent `device` |
 | `allow_missing_permissions` | default `false`: a missing `<data_dir>/permissions.json` stops the process. `true` starts without it, and then every file is readable by admins only |
 | `allow_state_reset` | default `false`: a state file that cannot be read stops the process (see [Restart and recovery](#restart-and-recovery)). `true` moves it aside, records a `state_reset` audit entry and starts from the seed |
 
@@ -149,7 +155,7 @@ When several rules cover a file, exactly one order decides which applies:
 
 ### Shipped files vs runtime state
 
-The harness never writes into `data_dir` or anywhere in the source tree. Everything it writes (audit log, uploads, conversations, approved formulas and kernels, formula drafts waiting for approval in `drafts.json`, permission changes) goes to the state directory: `$KHARNESS_STATE_DIR` if set, else `state_dir` from the config, else `$XDG_STATE_HOME/kharness/<enterprise>` (default `~/.local/state/kharness/<enterprise>`). The image sets `KHARNESS_STATE_DIR=/var/lib/kharness`.
+The harness never writes into `data_dir` or anywhere in the source tree. Everything it writes (audit log, uploads, conversations, approved formulas and kernels, formula drafts waiting for approval in `drafts.json`, permission changes, received messages, actions, conversation memory) goes to the state directory: `$KHARNESS_STATE_DIR` if set, else `state_dir` from the config, else `$XDG_STATE_HOME/kharness/<enterprise>` (default `~/.local/state/kharness/<enterprise>`). The image sets `KHARNESS_STATE_DIR=/var/lib/kharness`.
 
 This is enforced, not just a convention: the config schema rejects a `state_dir` inside `data_dir`, and at start-up (config load and `Harness` itself) the resolved state directory, symlinks followed, is refused with an error if it is `data_dir` or anything below it, whichever of the three sources chose it. Every write goes under that state directory, so nothing is ever written inside `data_dir`; `tests/test_config_schema.py` runs a whole session (upload, formula draft and approval, restart) and checks that `data_dir` is byte-for-byte unchanged.
 
@@ -240,6 +246,98 @@ A record is `{id, scope, type, content, created_turn, updated_turn}` plus `delet
 
 At the start of every turn the live notes of both scopes go to the model as a second system message, "Your notebook", after the fixed instructions, so the instructions stay a stable prefix. Notes carry the data classes and the files of the turns that wrote them, so a turn that sees them goes only to models allowed those classes and the class each of those files has now. A note that no configured model may receive is left out, and the model is told how many are. Only a `user_choice` is evidence: an answer may state its chosen figure with `[[note:ID]]`, and the exit check keeps it only when the value matches. A `user_choice` is saved or updated only when `chosen` states a figure and every figure in `chosen` and in each `over` value matches, by the exit check's figure matcher, a figure in the user's own messages of that chat or in an answer that chat already showed after its exit check; anything else is refused and the refusal is audited, so the model cannot mint evidence for its own answer. A stored choice is not re-checked when a later chat cites it. A figure tagged with any other note is removed. Saves, updates, deletes, refusals and cleared chat notebooks go to the audit log. The notebooks are JSON state files in the state directory's `notebook/` folder, one per project and user (permanent) and one per conversation (chat), fit for a single instance. Expired conversations are cleared before every notebook read, so `GET /api/notebook` never shows the chat notes of a chat that idled past `conversation_ttl_seconds`. The permanent notebook is keyed by the project name (`enterprise_name`) and the user. A notebook file whose stored project or user differs from its key is refused, never served. After `enterprise_name` changes, notebooks under the earlier name are not read; the service logs a warning at start with their count, and `kharness rekey-notebook --config harness.json --from "<earlier name>"` moves them to the current name (it refuses if any user already has a notebook under the current name).
 
+## Messages, sheets, schedules and conversation memory
+
+Nine tools the model has beside the files. Each is declared once in `kharness/doors.py`; the schema the model sees and the schema its result is checked against are generated from that, and are the same for every company, question and provider. Which service stands behind a tool is one setting. A tool whose service is not configured is not offered.
+
+| Capability | Tools | Setting |
+| --- | --- | --- |
+| Conversation memory | `write_memory`, `read_memory` | none (sizes: `limits.memory_max_items`, `memory_max_chars`) |
+| Scheduler | `schedule_step`, `list_actions`, `cancel_action` | `schedule` (optional) |
+| Messages | `read_messages`, `send_message` | `messaging.provider`: `whatsapp_cloud` |
+| Spreadsheets | `read_sheet`, `write_sheet` | `spreadsheet.provider`: `google_sheets` |
+
+**One contract** (`kharness/contract.py`). Every result has a `status` and either `spans` (each cell or message with the pointer an answer cites) or `no_span`, the reason there is none:
+
+| Status | |
+| --- | --- |
+| `OK` | it happened. For a message: the service took it, not that it was delivered or read |
+| `DENIED` | a policy said no: the destination, the user's rights, a data class, or consent that is missing |
+| `UNSUPPORTED` | nothing stands behind it: no provider, or a missing setting, which `reason` names |
+| `INVALID` | the arguments cannot be carried out |
+| `FAILED` | it was tried and did not happen |
+| `UNKNOWN` | it was tried and nobody can tell whether it happened; it is never repeated by itself |
+
+Every execution leaves one trace event in the audit log and in the answer's trace: the call, its arguments, its result, when and how long, and the consent it ran under.
+
+**The way out** (`kharness/egress.py`). A message, a written row and a scheduled step are *actions*, one state file each. The order is always: check the arguments, the allowlist, every figure and the data classes; ask for consent where the policy says so, showing what will be done; check again just before; mark it started; call the service once. A refusal is an `egress_denied` row in the audit log.
+
+- Consent is `none`, `user` or `device`. `user`: the person the model works for approves it on the page or through the API. `device`: only with a proof made on that person's own device, an HMAC-SHA256 of the action's id and digest under a key kept on that device and, to check it, in the server's variable `users[].device_key_env`; the key itself is never sent. The page makes the proof (it needs https or localhost), and so does `kharness device-proof`. An approval names the digest of what was shown, so nothing else can be carried out under it.
+- Figures in an outgoing text, and numbers written to a sheet, need the same verified source as in an answer, and may be rounded as one may in an answer. What will be written is shown exactly.
+- A write is never repeated. Reads are retried a few times. When a service does not answer a write, the action ends `unknown` and its user is told.
+- An action rests on files. If its user may no longer read one, or a data class was raised above what the provider may receive, it is refused when it is due.
+
+**Messages.** Only the config's `destinations` can be written to, and only the config's `senders` are listened to, each as the user it names. A delivery must carry the service's signature. A received message is kept once and read by the model as data; it starts nothing by itself. An attachment goes through the ordinary upload: read in full, given `inbound_data_class` and its owner, or refused with the reason kept.
+
+**Sheets.** Only the config's `sheets`, with the columns and types it gives; the header is compared before every use. A change always needs its user's approval of a cell-by-cell before and after, and a row that changed meanwhile is not overwritten, and neither is anything once the config's columns changed after the approval was shown. What was written is read back; an answer cites a written cell as it stands when it is asked about. A sheet counts like a file behind an answer, a memory or an action: whoever may no longer read it no longer sees them.
+
+**Schedules.** A step is `remind`, `send_message` or `write_sheet` at a time. The running server carries it out, without a model. The same step at the same time in a chat is one step. When the checks before a step cannot be made, they are tried again up to `max_attempts` times; the step itself runs once. A step found more than `max_late_seconds` after its time is missed, and says so.
+
+**Conversation memory.** For one chat; it ends with the chat. Each item has its provenance (`user_stated`, `from_source`, `model_inference`), its retention, and the data classes and files its turn had seen, which every turn that reads it takes on. A memory is never a source: a figure is kept only with the pointer of the file it was read from, and is shown again only while the file still says so.
+
+```json
+"messaging": {
+  "provider": "whatsapp_cloud",
+  "settings": {
+    "base_url": "https://graph.facebook.com",
+    "api_version": "v23.0",
+    "phone_number_id": "100200300400500",
+    "access_token_env": "WHATSAPP_TOKEN",
+    "app_secret_env": "WHATSAPP_APP_SECRET",
+    "verify_token_env": "WHATSAPP_VERIFY_TOKEN"
+  },
+  "destinations": [{"name": "site-team", "address": "+15550100001", "groups": ["operations"]}],
+  "senders": [{"address": "+15550100003", "user": "admin"}],
+  "consent": "user",
+  "data_classes": ["public", "internal"],
+  "inbound_data_class": "internal"
+},
+"spreadsheet": {
+  "provider": "google_sheets",
+  "settings": {
+    "base_url": "https://sheets.googleapis.com",
+    "token_url": "https://oauth2.googleapis.com/token",
+    "client_id_env": "GOOGLE_CLIENT_ID",
+    "client_secret_env": "GOOGLE_CLIENT_SECRET",
+    "refresh_token_env": "GOOGLE_REFRESH_TOKEN"
+  },
+  "sheets": [{
+    "name": "register",
+    "target": "SPREADSHEET_ID/Tab name",
+    "columns": [{"name": "item", "type": "text"}, {"name": "amount", "type": "number"}],
+    "groups": ["finance"],
+    "data_class": "internal"
+  }],
+  "consent": "user"
+},
+"schedule": {"poll_seconds": 5, "max_attempts": 3, "retry_seconds": 60, "max_late_seconds": 86400}
+```
+
+The `*_env` settings name environment variables; a secret is never written in the config. A missing one stops the start and is named. Set the service's webhook to `https://<host>/api/messaging/webhook`; it must be able to reach that address, which the AWS deploy's `KHARNESS_ALLOWED_CIDR` may prevent.
+
+Limits to know:
+
+- The two provider modules are tested against a stand-in that speaks the services' documented HTTP. No live WhatsApp or Google account has been used with them yet.
+- WhatsApp takes a free text only within 24 hours of the other side's last message; after that it wants an approved template, which `send_message` does not send. Delivery receipts are not kept.
+- A date is written to Google Sheets as the text `YYYY-MM-DD`, and a text is never read as a formula.
+- Between the last look at a row and the write there is a moment in which somebody else could change it; the service offers no lock for it.
+- A schedule is one step at one time; there is no recurrence. It needs a running server. A step stays scheduled when its chat is deleted: cancel it on the page if it is no longer wanted.
+- A memory cannot be taken back by itself: it goes at its date or with its chat.
+- The trace holds the first 2000 characters of a result. It is in the audit log, which grows and is never trimmed.
+- `kharness restore` ends actions that were open in the backup as `unknown`, so none is carried out a second time; they can be asked for again. A state directory put back any other way (a disk snapshot) has no such protection.
+
+A new service is one module in `kharness/providers/` that implements `MessagingProvider` or `SheetProvider` (`base.py`) and one line in the registry. `tests/test_conformance.py` fails for a declared tool without a recorded round trip.
+
 ## Drawing reader
 
 Python cuts the image, a vision model reads the text, Python and the kernels do the math. `kharness/drawings.py` renders one zone of a PDF page to PNG (pypdfium2, permissive licence), sends it to the vision model the config declares with an instruction to return only `{"extracted_items": [{"text", "type": "dimension" | "label" | "note", "confidence": "high" | "low" | "unreadable"}]}` (`response_format: json_object`), and holds the reply strictly to that shape: anything else is a `malformed_reply` failure, never a silent default. On an error or a malformed reply it tries each fallback model in order; the result and the audit record name the provider, the endpoint and the model that actually answered, plus every failed attempt.
@@ -284,6 +382,10 @@ Zones are `x0,y0,x1,y1` in PDF points from the top-left corner of the page as di
 | `GET /api/conversations`, `GET /api/conversations/{id}`, `DELETE /api/conversations/{id}` | the user's own chats, last used first; one chat with every turn as it was shown (404 when it is not theirs); end a chat (its history and chat notebook are deleted) |
 | `GET /api/notebook?conversation_id=` | the user's live notes of both scopes |
 | `POST /api/ask` | ask (413 over the length cap, 429 over the per-user rate limit, 409 policy refusal, 502 when every provider failed) |
+| `GET /api/actions` | the user's own outward actions and scheduled steps, newest first: what each would do or did, its state, consent level and digest |
+| `POST /api/actions/{id}/decide` | `{"approve": true or false, "device_proof"}`: the user's own answer to an action that waits (404 when it does not wait for them, 403 when this approval does not count) |
+| `POST /api/actions/{id}/cancel` | cancel one that waits or is scheduled |
+| `GET`, `POST /api/messaging/webhook` | for the messaging service only: its set-up check, and its signed deliveries (403 unsigned, 503 with no service configured) |
 | `POST /api/drawings/read` | read one zone of a catalogued PDF the user may read: `{"file", "page", "zone": [x0, y0, x1, y1], "name"}` (404 for a file the user cannot read, 400 for a bad page or zone, 409 when the file's data class may not go to the vision provider, 502 when every vision model failed, 503 with no vision section); every attempt is audited: `drawing_read`, `drawing_read_failed`, or `drawing_read_refused` with the reason when the file, its type (only `.pdf` is opened), its data class, the page or the zone stopped the read before any model was asked |
 | `GET /api/admin/users`, `POST /api/admin/users` | admin: everyone, with the ids and expiry of their tokens; add a person: `{"id", "name", "groups", "admin", "expires"}`. The answer holds their first token, shown this once (409 when the id is taken) |
 | `PATCH /api/admin/users/{id}` | admin: change `name`, `groups`, `admin` or `disabled` (409 for a config user's fields other than `disabled`, and for a change after which no admin could sign in) |

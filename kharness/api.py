@@ -11,32 +11,35 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .catalogue import CatalogueEntry
 from .config import Name
+from .contract import DENIED, Refusal
 from .drawings import DrawingError, VisionNotConfigured, read_catalogue_drawing
 from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
 from .knowledge import KERNEL_LAYERS, export
 from .people import PeopleError
-from .types import NotAllowedError, PolicyError, ProviderError
+from .types import NotAllowedError, PolicyError, ProviderError, whole_text
 
 UI = Path(__file__).parent / "ui" / "index.html"
 ADMIN_UI = UI.with_name("admin.html")
 log = logging.getLogger("kharness.api")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _INLINE = re.compile(r"<(script|style)>(.*?)</\1>", re.S)
+MAX_DELIVERY_BYTES = 4 * 1024 * 1024  # one webhook delivery; attachments are fetched, never delivered
 HSTS = "max-age=31536000; includeSubDomains"
 
 
@@ -75,19 +78,28 @@ def security_headers(request: Request, csp: str) -> dict[str, str]:
 CONVERSATION_ID = {"min_length": 1, "max_length": 64, "pattern": r"^[A-Za-z0-9._-]+$"}
 
 
-class AskBody(BaseModel):
+class Body(BaseModel):
+    """What a request says, with every text in it fit to be stored and sent back."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _whole(cls, data: Any) -> Any:
+        return whole_text(data)
+
+
+class AskBody(Body):
     question: str
     conversation_id: Annotated[str, Field(**CONVERSATION_ID)] = "default"
 
 
-class DrawingBody(BaseModel):
+class DrawingBody(Body):
     file: Annotated[str, Field(min_length=1, max_length=1024)]
     page: Annotated[int, Field(ge=1)]
     zone: Annotated[list[float], Field(min_length=4, max_length=4)]
     name: Annotated[str, Field(min_length=1, max_length=200)]
 
 
-class FileAccessBody(BaseModel):
+class FileAccessBody(Body):
     """The whole new access of an uploaded file: `share_groups` replaces the groups it was shared with."""
 
     data_class: str
@@ -107,7 +119,7 @@ def file_errors() -> Iterator[None]:
         raise HTTPException(400, str(exc)) from None
 
 
-class NewUserBody(BaseModel):
+class NewUserBody(Body):
     model_config = ConfigDict(extra="forbid")
     id: Name
     name: Annotated[str, Field(max_length=200)] = ""
@@ -116,7 +128,7 @@ class NewUserBody(BaseModel):
     expires: str | None = None  # when the first token stops working (ISO 8601 with an offset)
 
 
-class UserChangeBody(BaseModel):
+class UserChangeBody(Body):
     model_config = ConfigDict(extra="forbid")
     name: Annotated[str, Field(max_length=200)] | None = None
     groups: list[Name] | None = None
@@ -124,12 +136,21 @@ class UserChangeBody(BaseModel):
     disabled: bool | None = None
 
 
-class TokenBody(BaseModel):
+class TokenBody(Body):
     model_config = ConfigDict(extra="forbid")
     expires: str | None = None
 
 
-class ReviewBody(BaseModel):
+class DecisionBody(Body):
+    """The user's own answer to an action that waits for them."""
+
+    model_config = ConfigDict(extra="forbid")
+    approve: bool
+    # made on the user's own device (kharness/egress.py, device_proof), where the policy asks for one
+    device_proof: Annotated[str, Field(max_length=128)] | None = None
+
+
+class ReviewBody(Body):
     formula: str
     approved: bool
 
@@ -156,8 +177,23 @@ class RateLimiter:
             return None
 
 
+class ReadableJSON(JSONResponse):
+    """JSON that can always be sent, also when a text saved by an earlier release holds half of a character."""
+
+    def render(self, content: Any) -> bytes:
+        return super().render(whole_text(content))
+
+
 def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
-    app = FastAPI(title="Universal Kernel Harness")
+    @asynccontextmanager
+    async def running(_: FastAPI) -> AsyncIterator[None]:
+        harness.scheduler.start()
+        try:
+            yield
+        finally:
+            await run_in_threadpool(harness.scheduler.stop)
+
+    app = FastAPI(title="Universal Kernel Harness", lifespan=running, default_response_class=ReadableJSON)
     limiter = limiter or RateLimiter(harness.limits.rate_limit_per_minute)
     csp = content_security_policy(UI.read_text(encoding="utf-8"))
     admin_csp = content_security_policy(ADMIN_UI.read_text(encoding="utf-8"))
@@ -514,6 +550,63 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     ) -> dict:
         """End a chat: its history and chat notes are dropped; the permanent notebook stays."""
         return {"ended": harness.end_conversation(u, conversation_id)}
+
+    @app.get("/api/actions")
+    def actions(u: User = Depends(user)) -> list[dict]:
+        """The user's own outward actions and scheduled steps, newest first, each with what it would do or did."""
+        return harness.actions_view(u)
+
+    @app.post("/api/actions/{action_id}/decide")
+    def decide(action_id: str, body: DecisionBody, u: User = Depends(rate_limited)) -> dict:
+        """Approve or decline an action that waits. Approved, it is carried out now, or when it is due."""
+        try:
+            outcome = harness.egress.decide(u, action_id, body.approve, body.device_proof)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except Refusal as exc:
+            raise HTTPException(403, {"status": exc.status, "message": exc.reason}) from None
+        return {"approved": body.approve, "outcome": outcome.result() if outcome else None}
+
+    @app.post("/api/actions/{action_id}/cancel")
+    def cancel_action(action_id: str, u: User = Depends(user)) -> dict:
+        try:
+            return {"id": action_id, "state": harness.egress.cancel(u, action_id).state}
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    @contextmanager
+    def webhook_errors() -> Iterator[None]:
+        try:
+            yield
+        except Refusal as exc:  # no service connected, or a secret of it is missing: the log says which
+            log.error("a messaging delivery could not be taken in", extra={"reason": exc.reason})
+            raise HTTPException(503, exc.status) from None
+        except PermissionError as exc:
+            log.warning("a messaging delivery was refused", extra={"reason": str(exc)})
+            raise HTTPException(403, DENIED) from None
+        except ValueError as exc:
+            log.warning("a messaging delivery was malformed", extra={"reason": str(exc)})
+            raise HTTPException(400, "malformed delivery") from None
+
+    @app.get("/api/messaging/webhook")
+    def webhook_check(request: Request) -> PlainTextResponse:
+        """The messaging service asks whether this address is ours, with a word only it and the config know."""
+        with webhook_errors():
+            answer = harness.messaging_door().provider.handshake(dict(request.query_params))
+        if answer is None:
+            raise HTTPException(403, DENIED)
+        return PlainTextResponse(answer)
+
+    @app.post("/api/messaging/webhook")
+    async def webhook(request: Request) -> dict:
+        """One delivery of the messaging service: signed by it, or refused before it is read."""
+        body = b""
+        async for block in request.stream():
+            body += block
+            if len(body) > MAX_DELIVERY_BYTES:
+                raise HTTPException(413, f"a delivery is larger than {MAX_DELIVERY_BYTES} bytes")
+        with webhook_errors():
+            return dict(await run_in_threadpool(harness.receive, dict(request.headers), body))
 
     @app.post("/api/drawings/read")
     def read_drawing(body: DrawingBody, u: User = Depends(rate_limited)) -> dict:

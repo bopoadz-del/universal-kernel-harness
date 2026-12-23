@@ -39,7 +39,9 @@ Each figure must be followed, within a short gap that holds no other figure, by 
 [[calc:CALL_ID]] tag that this session really produced, for a file the user can still read, and whose value matches
 within half a unit of the figure's last written digit. The one other source is the user's own figure: a
 [[note:NOTE_ID]] tag naming a live user_choice note in this user's notebook (``user_choices``), whose chosen value
-matches. Any other note is context, never evidence, so a [[note:...]] tag on it verifies nothing.
+matches. Any other note is context, never evidence, so a [[note:...]] tag on it verifies nothing, and neither does a
+[[memory:...]] tag. A [[src:POINTER]] may also name a sheet's cell or a received message that a tool of this turn
+returned as a span (kharness/contract.py).
 Exempt: figures the question itself contains (see in_question: the same numeric value at the same magnitude; a
 currency or unit must match only when both carry one; trailing nouns never matter), valid ISO dates (2026-10-31) and
 year-months (2026-10), period labels (Q3, H1, FY2026), ordinals (3rd), list markers numbered 1, 2, 3 at line starts,
@@ -60,7 +62,7 @@ from .formulas import CallRecord, FormulaRegistry
 from .iso4217 import CODES as ISO_CODES
 from .sandbox import Evidence
 
-TAG = re.compile(r"\[\[(src|calc|note):([^\]]+)\]\]")
+TAG = re.compile(r"\[\[(src|calc|note|memory):([^\]]+)\]\]")
 GAP = 16  # characters allowed between a figure and its tag (a unit, a currency code, a table bar)
 
 # Scale words, compared case-insensitively. A figure with one of these states base * scale, and only that.
@@ -829,9 +831,13 @@ def check_answer(
     def tag_ok(m: re.Match[str]) -> tuple[bool, Any, str | None, bool, dict | None]:
         """(verified, value, unit or column header of the value, shown as a percent, source record)."""
         kind, ref = m.group(1), m.group(2).strip()
+        if kind == "memory":  # what the model kept for itself is never evidence
+            return False, None, None, False, None
         if kind == "src":
             if ref not in evidence.values:
                 return False, None, None, False, None
+            if ref in evidence.spans:  # a sheet's cell or a received message, read or written in this turn
+                return True, evidence.values[ref], evidence.labels.get(ref), False, evidence.spans[ref]
             fid = ref.split("@", 1)[0]
             # re-check readability at exit: a file the user can no longer read, or since deleted, is not a source
             e = catalogue.readable(fid, user_id, groups, admin)

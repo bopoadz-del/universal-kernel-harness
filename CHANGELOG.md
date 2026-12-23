@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Messages, sheets, schedules and conversation memory
+- `send_message` and `read_messages` through a messaging service, WhatsApp's Cloud API first, with a signed webhook.
+- `read_sheet` and `write_sheet` for typed rows, Google Sheets first. A write is shown and approved before it is made.
+- `schedule_step`, `list_actions` and `cancel_action`: reminders, messages and sheet writes at a set time, once.
+- `write_memory` and `read_memory`: what the model keeps for one chat, with its provenance, retention and taint.
+- One contract for all of them, one path out with an allowlist and consent (`none`, `user` or `device`), an Actions
+  block on the page, `/api/actions`, and `kharness device-proof`. Tool arguments are now checked against `enum` too.
+- A restored backup ends the actions that were open in it, so none is carried out twice.
+
 ### Live test
 - An answer with figures that have no verified source goes back to the model once, with the reasons, before the exit
   check removes them (`budgets.correction_rounds`). The check itself is unchanged and has the last word,

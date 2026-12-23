@@ -13,11 +13,12 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .types import DATA_CLASSES
+from .types import DATA_CLASSES, check_data_class
 
 Name = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
 EnvVar = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+MIN_DEVICE_KEY_CHARS = 32
 ROLES = ("orchestrator", "worker")
 # request fields that carry the conversation, the tools or the reply's form: a model profile may not replace them
 HARNESS_FIELDS = frozenset(
@@ -163,6 +164,7 @@ class UserSpec(_Strict):
     admin: bool = False
     token_sha256: str | None = None
     token_sha256_env: EnvVar | None = None
+    device_key_env: EnvVar | None = None  # holds the key of this user's own device, for consent "device"
     token_expires: str | None = None  # the main token stops working at this time (ISO 8601 with offset)
     tokens: list[TokenSpec] = Field(default_factory=list)  # further tokens, each with its own expiry
 
@@ -202,6 +204,97 @@ class LimitsSpec(_Strict):
     max_cells: Annotated[int, Field(ge=1, le=100_000_000)] = 2_000_000
     max_pdf_pages: Annotated[int, Field(ge=1, le=100_000)] = 2_000
     max_unzipped_bytes: Annotated[int, Field(ge=1, le=16 * 1024**3)] = 512 * 1024 * 1024
+    memory_max_items: Annotated[int, Field(ge=1, le=10_000)] = 100  # kept for one chat
+    memory_max_chars: Annotated[int, Field(ge=1, le=4_000_000)] = 32 * 1024
+    max_open_actions: Annotated[int, Field(ge=1, le=10_000)] = 50  # waiting or scheduled, for one user
+    approval_ttl_seconds: Annotated[float, Field(gt=0, le=30 * 86_400)] = 86_400.0
+    actions_kept_seconds: Annotated[float, Field(ge=3600, le=3650 * 86_400)] = 90 * 86_400.0
+    messages_kept: Annotated[int, Field(ge=1, le=100_000)] = 500  # received messages, for one user
+
+
+class DestinationSpec(_Strict):
+    """Somebody messages may be sent to. Nobody else can be reached."""
+
+    name: Annotated[str, Field(min_length=1, max_length=64)]
+    address: Annotated[str, Field(min_length=1, max_length=256)]
+    groups: list[Name] = Field(default_factory=list)  # who may send there; empty: every user
+
+
+class SenderSpec(_Strict):
+    """The user a received message belongs to, by the address it came from."""
+
+    address: Annotated[str, Field(min_length=1, max_length=256)]
+    user: Name
+
+
+class _Outward(_Strict):
+    """A service the harness acts on: one of kharness/providers, by name, with that service's own settings."""
+
+    provider: Name
+    settings: dict[str, Any]
+    data_classes: list[str] = Field(default_factory=lambda: ["public", "internal"], min_length=1)
+
+    @field_validator("data_classes")
+    @classmethod
+    def _classes(cls, v: list[str]) -> list[str]:
+        return check_data_classes(v)
+
+
+class MessagingSpec(_Outward):
+    destinations: list[DestinationSpec] = Field(default_factory=list)
+    senders: list[SenderSpec] = Field(default_factory=list)
+    consent: Literal["none", "user", "device"] = "user"
+    inbound_data_class: str = "internal"
+
+    @field_validator("inbound_data_class")
+    @classmethod
+    def _inbound(cls, v: str) -> str:
+        return check_data_class(v)
+
+
+class ColumnSpec(_Strict):
+    name: Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[^\[\]\s](?:[^\[\]\n\r\t]*[^\[\]\s])?$")]
+    type: Literal["text", "number", "date", "boolean"]
+
+
+class SheetSpec(_Strict):
+    name: Name
+    target: Annotated[str, Field(min_length=1, max_length=256)]  # in the provider's own terms
+    columns: list[ColumnSpec] = Field(min_length=1, max_length=200)  # every column from the first, in order
+    groups: list[Name] = Field(default_factory=list)  # who may read and write it; empty: every user
+    data_class: str = "internal"
+
+    @field_validator("data_class")
+    @classmethod
+    def _class(cls, v: str) -> str:
+        return check_data_class(v)
+
+    @model_validator(mode="after")
+    def _columns_once(self) -> SheetSpec:
+        if len({c.name for c in self.columns}) != len(self.columns):
+            raise ValueError(f"sheet {self.name}: a column name appears twice")
+        return self
+
+
+class SpreadsheetSpec(_Outward):
+    sheets: list[SheetSpec] = Field(min_length=1)
+    consent: Literal["user", "device"] = "user"  # a change is always shown before it is written
+
+    @model_validator(mode="after")
+    def _sheets_once(self) -> SpreadsheetSpec:
+        if len({s.name for s in self.sheets}) != len(self.sheets):
+            raise ValueError("spreadsheet: a sheet name appears twice")
+        held = sorted({s.data_class for s in self.sheets} - set(self.data_classes))
+        if held:
+            raise ValueError(f"spreadsheet: data_classes lacks {held}, which its own sheets hold")
+        return self
+
+
+class ScheduleSpec(_Strict):
+    poll_seconds: Annotated[float, Field(gt=0, le=3600)] = 5.0
+    max_attempts: Annotated[int, Field(ge=1, le=20)] = 3  # tries at looking before a step; a step runs once
+    retry_seconds: Annotated[float, Field(gt=0, le=86_400)] = 60.0
+    max_late_seconds: Annotated[float, Field(ge=60, le=30 * 86_400)] = 86_400.0
 
 
 class VisionSpec(_Strict):
@@ -263,6 +356,9 @@ class HarnessConfig(_Strict):
     budgets: BudgetSpec = Field(default_factory=BudgetSpec)
     limits: LimitsSpec = Field(default_factory=LimitsSpec)
     vision: VisionSpec | None = None
+    messaging: MessagingSpec | None = None
+    spreadsheet: SpreadsheetSpec | None = None
+    schedule: ScheduleSpec = Field(default_factory=ScheduleSpec)
 
     @field_validator("enterprise_name", "scope", "data_dir")
     @classmethod
@@ -323,6 +419,9 @@ class HarnessConfig(_Strict):
                 problems.append(f"role {role!r} names unknown models {unknown}")
             elif not any(models[n].provider in allowed for n in names):
                 problems.append(f"role {role!r} has no model whose provider is in allowed_providers")
+        outward = [o for o in (self.messaging, self.spreadsheet) if o is not None]
+        if any(o.consent == "device" for o in outward) and not any(u.device_key_env for u in self.users):
+            problems.append('consent "device" needs a user with device_key_env, or nobody could ever approve')
         if not any(u.admin for u in self.users):
             problems.append("at least one user must be an admin")
         if problems:
@@ -411,6 +510,15 @@ def resolve_token_hash(u: UserSpec) -> str:
             raise ConfigError(f"user {u.id}: env var {u.token_sha256_env} must hold a sha256 hex token hash")
         return value
     return (u.token_sha256 or "").strip().lower()
+
+
+def check_device_key(u: UserSpec) -> None:
+    """A device key named in the config must be set, and long enough that nobody can guess it."""
+    if u.device_key_env and len(os.environ.get(u.device_key_env, "")) < MIN_DEVICE_KEY_CHARS:
+        raise ConfigError(
+            f"user {u.id}: env var {u.device_key_env} must hold a device key of at least {MIN_DEVICE_KEY_CHARS} "
+            "characters (run `kharness token` for one)"
+        )
 
 
 def orchestrator_ready(cfg: HarnessConfig) -> list[str]:

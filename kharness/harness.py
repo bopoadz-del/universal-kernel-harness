@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from . import knowledge
+from . import knowledge, providers
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
 from .backup import STAGE
@@ -39,22 +39,32 @@ from .catalogue import (
 from .config import (
     ConfigError,
     HarnessConfig,
+    MessagingSpec,
+    SpreadsheetSpec,
     VisionSpec,
+    check_device_key,
     ensure_outside,
     parse_expiry,
     read_config,
     resolve_dirs,
     resolve_token_hash,
 )
+from .contract import UNSUPPORTED, Refusal
+from .doors import MESSAGING, REMIND, SPREADSHEET
+from .egress import ACTIONS, Action, ActionStore, Egress, EgressDoor, EgressLimits
 from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
 from .history import CHATS, ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
+from .memory import ConversationMemory
+from .messaging import RECEIVED, Destination, Inbox, MessagingDoor, Receiver
 from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .people import People, User, hash_token, read_saved
 from .router import ModelProfile, ModelRouter
+from .scheduler import ReminderDoor, Scheduler, ScheduleRules
+from .sheets import Column, Sheet, SheetDoor
 from .state import read_state, state_lock, write_states
-from .types import NotAllowedError, PolicyError
+from .types import NotAllowedError, PolicyError, whole_text
 
 log = logging.getLogger("kharness")
 MAX_FILENAME_BYTES = 200  # leaves room under the usual 255-byte limit of a file system
@@ -94,6 +104,12 @@ class Limits:
     max_cells: int = ParseLimits.max_cells
     max_pdf_pages: int = ParseLimits.max_pages
     max_unzipped_bytes: int = ParseLimits.max_unzipped_bytes
+    memory_max_items: int = 100  # what the model keeps for one chat (kharness/memory.py)
+    memory_max_chars: int = 32 * 1024
+    max_open_actions: int = EgressLimits.max_open
+    approval_ttl_seconds: float = EgressLimits.approval_seconds
+    actions_kept_seconds: float = EgressLimits.keep_seconds
+    messages_kept: int = 500
 
 
 @dataclass
@@ -182,6 +198,9 @@ class Harness:
                 old,
             )
             self.audit.append("notebooks_under_other_project", {"project": old, "count": count})
+        self.memory = ConversationMemory(
+            self.state_dir / "memory", lim.memory_max_items, lim.memory_max_chars, lambda: self.now(), on_reset
+        )
         self.conversations = ConversationStore(
             self.state_dir / CHATS,
             lim.max_history_turns,
@@ -195,6 +214,9 @@ class Harness:
         cleared = self.notebook.end_other_chats(self.conversations.everyone())
         if cleared:
             self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
+        cleared = self.memory.end_other_chats(self.conversations.everyone())
+        if cleared:
+            self.audit.append("chat_memories_cleared", {"cause": "boot", "count": cleared})
         self._load_formulas()
         self._load_kernels()
         # seeds or formulas may have changed since kernels were approved: re-run every worked example on boot
@@ -206,6 +228,83 @@ class Harness:
         # the drawing reader's declared vision model (None: not configured) and the HTTP client it is called with
         self.vision: VisionSpec | None = None
         self.http_client: httpx.Client | None = None
+        # the outward doors (None: the config connects no such service) and the one way through them
+        self.messaging: MessagingDoor | None = None
+        self.sheets: SheetDoor | None = None
+        self.inbox = Inbox(self.state_dir / "messages", lim.messages_kept)
+        self.reminders = ReminderDoor()
+        self.egress = Egress(
+            ActionStore(self.state_dir / ACTIONS, lim.actions_kept_seconds),
+            EgressLimits(lim.max_open_actions, lim.approval_ttl_seconds, lim.actions_kept_seconds),
+            self.door_for,
+            lambda user_id: self.settings.users.get(user_id),
+            lambda user, files: files <= self.readable_sources(user),
+            self.current_classes,
+            self.audit.append,
+            lambda: self.now(),
+        )
+        self.scheduler = Scheduler(self.egress, ScheduleRules(), lambda: self.now())
+
+    # ---------- the outward doors ----------
+    def connect(self, messaging: MessagingDoor | None, sheets: SheetDoor | None, rules: ScheduleRules) -> None:
+        self.messaging, self.sheets = messaging, sheets
+        self.scheduler = Scheduler(self.egress, rules, lambda: self.now())
+
+    def messaging_door(self) -> MessagingDoor:
+        """The messaging service, ready to be used; else a Refusal that names what is missing."""
+        if self.messaging is None:
+            raise Refusal(UNSUPPORTED, f"no messaging service is connected: the config has no {MESSAGING!r} setting")
+        _check_secrets(self.messaging.provider)
+        return self.messaging
+
+    def sheet_door(self) -> SheetDoor:
+        if self.sheets is None:
+            raise Refusal(UNSUPPORTED, f"no spreadsheet is connected: the config has no {SPREADSHEET!r} setting")
+        _check_secrets(self.sheets.provider)
+        return self.sheets
+
+    def door_for(self, tool: str) -> EgressDoor:
+        doors: dict[str, Callable[[], EgressDoor]] = {
+            REMIND: lambda: self.reminders,
+            MessagingDoor.tool: self.messaging_door,
+            SheetDoor.tool: self.sheet_door,
+        }
+        if tool not in doors:
+            raise Refusal(UNSUPPORTED, f"{tool!r} is no outward action")
+        return doors[tool]()
+
+    def receive(self, headers: dict[str, str], body: bytes) -> dict[str, int]:
+        """Take in one delivery of the messaging service (see kharness/messaging.py)."""
+        return Receiver(
+            self.messaging_door(),
+            self.inbox,
+            lambda user_id: self.settings.users.get(user_id),
+            self._store_attachment,
+            self.limits.max_upload_bytes,
+            self.audit.append,
+            lambda: self.now().timestamp(),
+        ).take(headers, body)
+
+    def _store_attachment(self, user: User, name: str, data: bytes, data_class: str) -> dict[str, Any]:
+        """A message's attachment goes in like any upload of its user."""
+        try:
+            entry, failure = self.upload(user, name, data, [], data_class)
+        except ValueError as exc:
+            entry, failure = None, str(exc)
+        return {"refused": failure} if entry is None else {"file_id": entry.file_id, "path": entry.path}
+
+    def actions_view(self, user: User, newest: int = 50) -> list[dict[str, Any]]:
+        """The user's own outward actions, newest first: every open one, and the newest of those that ended. What one
+        would do is hidden once a file behind it is."""
+        permitted = self.readable_sources(user)
+
+        def shown(a: Action) -> dict[str, Any]:
+            hidden = not set(a.files) <= permitted
+            about = {"digest": a.digest, "consent": a.consent_level, "created": a.created, "hidden": hidden}
+            view = {k: v for k, v in a.view().items() if k != "result"} if hidden else a.view()
+            return view | about | ({"shown": {}} if hidden else {})
+
+        return [shown(a) for a in self.egress.store.of_user(user.id, newest)[::-1]]
 
     # ---------- loading and persistence ----------
     def _read_state(self, name: str, kind: str, parse: Callable[[Any], Any]) -> Any | None:
@@ -333,6 +432,8 @@ class Harness:
     def _conversation_dropped(self, user_id: str, conversation_id: str) -> None:
         if self.notebook.end_chat(user_id, conversation_id):
             self.audit.append("chat_notebook_cleared", {"user": user_id, "conversation": conversation_id})
+        if self.memory.end_chat(user_id, conversation_id):
+            self.audit.append("chat_memory_cleared", {"user": user_id, "conversation": conversation_id})
 
     def end_conversation(self, user: User, conversation_id: str) -> bool:
         """End a chat: its history and its chat notebook are dropped; the permanent notebook stays."""
@@ -346,11 +447,19 @@ class Harness:
         self.conversations.sweep()
         return self.notebook.notes(user_id, conversation_id, scopes)
 
-    def current_classes(self, file_ids: Iterable[str]) -> set[str]:
-        """The data class each of these files has now; a file that is gone has none."""
+    def readable_sources(self, user: User) -> set[str]:
+        """Everything that can stand behind an answer and that this user may read now: files, and sheets."""
+        sheets = self.sheets.allowed(user) if self.sheets is not None else []
+        return self.catalogue.permitted(user.id, user.groups, user.admin) | {s.source for s in sheets}
+
+    def current_classes(self, sources: Iterable[str]) -> set[str]:
+        """The data class each of these files and sheets, and what was received, has now; one that is gone has none."""
+        wanted = set(sources)
         with self.catalogue.lock:
-            entries = [self.catalogue.entries.get(i) for i in file_ids]
-        return {e.data_class for e in entries if e is not None}
+            entries = [self.catalogue.entries.get(i) for i in wanted]
+        sheets = self.sheets.sheets.values() if self.sheets is not None else []
+        now = {e.data_class for e in entries if e is not None} | {s.data_class for s in sheets if s.source in wanted}
+        return now | ({self.messaging.inbound_class} if self.messaging is not None and RECEIVED in wanted else set())
 
     def files_behind(self, note: Note) -> set[str]:
         """The files behind a note: what its writing turn had been shown, and the document it names."""
@@ -368,9 +477,10 @@ class Harness:
 
     def ask(self, user: User, question: str, conversation_id: str) -> TurnResult:
         """Answer the next question of a chat, and keep the turn unless its user ends the chat meanwhile."""
+        question = whole_text(question)
         self._check_question(question)
         with self.conversations.asking(user.id, conversation_id) as asking:
-            permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+            permitted = self.readable_sources(user)
             session = self.session(user, conversation_id)
             result = session.ask(question, self.conversations.context(user.id, conversation_id, permitted))
             shown = {k: v for k, v in asdict(result).items() if k != "answer"}
@@ -394,6 +504,7 @@ class Harness:
 
     def ask_once(self, user: User, question: str) -> TurnResult:
         """Answer one question on its own: no earlier turn is shown to the model, and no chat is kept."""
+        question = whole_text(question)
         self._check_question(question)
         conversation_id = f"once-{secrets.token_hex(8)}"
         try:
@@ -409,22 +520,22 @@ class Harness:
 
     def transcript(self, user: User, conversation_id: str) -> dict[str, Any] | None:
         """One of the user's conversations as they saw it, without the answers whose files they may no longer read."""
-        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+        permitted = self.readable_sources(user)
         return self.conversations.transcript(user.id, conversation_id, permitted)
 
     def audit_view(self, user: User, n: int = 30) -> list[dict]:
         """The newest audit entries: everyone's for an admin, a user's own otherwise.
 
-        A user who may no longer read a file behind an answer sees that they asked, not what the files said.
+        A user who may no longer read a file or sheet behind an entry sees that they asked, not what it said.
         """
         if user.admin:
             return self.audit.tail(n)
-        permitted = self.catalogue.permitted(user.id, user.groups)
+        permitted = self.readable_sources(user)
         out = []
         for e in self.audit.tail(n, user.id):
             r = e["record"]
-            if e["kind"] == "answer" and not set(r.get("files_behind", r["files_read"])) <= permitted:
-                e = e | {"record": {"user": r["user"], "question": r["question"], "hidden": True}}
+            if not set(r.get("files_behind", r.get("files_read", []))) <= permitted:
+                e = e | {"record": {k: r[k] for k in ("user", "question", "tool") if k in r} | {"hidden": True}}
             out.append(e)
         return out
 
@@ -824,6 +935,55 @@ def _overlay(items: object) -> dict:
     return PermissionsManifest({}, items).overlay
 
 
+def _check_secrets(provider: providers.Provider) -> None:
+    missing = provider.missing()
+    if missing:
+        raise Refusal(UNSUPPORTED, f"environment variable(s) not set: {', '.join(missing)}")
+
+
+def build_messaging(
+    spec: MessagingSpec | None, users: Iterable[str], client: httpx.Client | None = None
+) -> MessagingDoor | None:
+    """The messaging door a config describes; ConfigError names whatever is missing or wrong."""
+    if spec is None:
+        return None
+    provider = providers.build_provider(providers.MESSAGING, MESSAGING, spec.provider, spec.settings, client)
+    known, destinations, senders = set(users), [], {}
+    try:
+        for d in spec.destinations:
+            destinations.append(Destination(d.name, provider.address(d.address), frozenset(d.groups)))
+        for s in spec.senders:
+            address = provider.address(s.address)
+            if s.user not in known:
+                raise ValueError(f"sender {s.address} belongs to unknown user {s.user!r}")
+            if address in senders:
+                raise ValueError(f"sender {s.address} is listed twice")
+            senders[address] = s.user
+    except ValueError as exc:
+        raise ConfigError(f"{MESSAGING}: {exc}") from None
+    if len({d.name for d in destinations}) != len(destinations):
+        raise ConfigError(f"{MESSAGING}: a destination name appears twice")
+    return MessagingDoor(
+        provider, destinations, senders, spec.consent, frozenset(spec.data_classes), spec.inbound_data_class
+    )
+
+
+def build_sheets(spec: SpreadsheetSpec | None, client: httpx.Client | None = None) -> SheetDoor | None:
+    """The spreadsheet door a config describes; ConfigError names whatever is missing or wrong."""
+    if spec is None:
+        return None
+    provider = providers.build_provider(providers.SPREADSHEET, SPREADSHEET, spec.provider, spec.settings, client)
+    sheets = []
+    for s in spec.sheets:
+        try:
+            provider.check_target(s.target)
+        except ValueError as exc:
+            raise ConfigError(f"{SPREADSHEET}: sheet {s.name}: {exc}") from None
+        columns = tuple(Column(c.name, c.type) for c in s.columns)
+        sheets.append(Sheet(s.name, s.target, columns, frozenset(s.groups), s.data_class))
+    return SheetDoor(provider, sheets, spec.consent, frozenset(spec.data_classes))
+
+
 def build_router(cfg: HarnessConfig, client: httpx.Client | None = None) -> ModelRouter:
     providers = [
         ProviderConfig(
@@ -889,11 +1049,16 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             token_sha256=resolve_token_hash(u),
             admin=u.admin,
             token_expires=parse_expiry(u.token_expires) if u.token_expires else None,
+            device_key_env=u.device_key_env,
             more_tokens=tuple((t.sha256, parse_expiry(t.expires) if t.expires else None) for t in u.tokens),
         )
         for u in cfg.users
     }
-    owners = unknown_owners(data_dir, {*users, *added_people(state_dir)})
+    for u in cfg.users:
+        check_device_key(u)
+    people = {*users, *added_people(state_dir)}
+    messaging, sheets = build_messaging(cfg.messaging, people, client), build_sheets(cfg.spreadsheet, client)
+    owners = unknown_owners(data_dir, people)
     if owners:
         raise ConfigError(f"{data_dir / 'permissions.json'} names owners that are not users: {owners}")
     settings = Settings(
@@ -923,8 +1088,16 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             max_cells=lim.max_cells,
             max_pdf_pages=lim.max_pdf_pages,
             max_unzipped_bytes=lim.max_unzipped_bytes,
+            memory_max_items=lim.memory_max_items,
+            memory_max_chars=lim.memory_max_chars,
+            max_open_actions=lim.max_open_actions,
+            approval_ttl_seconds=lim.approval_ttl_seconds,
+            actions_kept_seconds=lim.actions_kept_seconds,
+            messages_kept=lim.messages_kept,
         ),
     )
+    s = cfg.schedule
+    h.connect(messaging, sheets, ScheduleRules(s.poll_seconds, s.max_attempts, s.retry_seconds, s.max_late_seconds))
     h.vision, h.http_client = cfg.vision, client
     log.info(
         "harness booted",
