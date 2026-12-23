@@ -2,8 +2,8 @@
 
 Each turn keeps the data classes and the files of everything it read. A later turn in the same conversation replays
 that turn's text to a model, so it inherits both: restricted text read in turn 1 is only ever sent, in turn 2, to a
-model allowed restricted data, and an answer is neither replayed nor shown once its user may no longer read a file
-behind it.
+model allowed restricted data, also when the file became restricted after turn 1 (the session looks up the class each
+file has now), and an answer is neither replayed nor shown once its user may no longer read a file behind it.
 
 A conversation is one file of JSON lines: a header naming its user and conversation, then a line for each turn, added
 as the turn ends. A line cut short by a crash is skipped, never the conversation. The file's time is its last use.
@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterable, Iterator, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .state import atomic_write_text
 from .types import Message
@@ -43,6 +43,8 @@ class Turn:
     answer: str
     data_classes: frozenset[str]
     files: frozenset[str] = frozenset()  # the ids of every file whose content stands behind the answer
+    # the files behind the notes the turn was shown: they count for the data class only, and hide nothing
+    noted: frozenset[str] = frozenset()
     at: float = 0.0
     # what the provider that wrote the answer wants back when the turn is replayed to it (see types.Message.replay)
     provider: str | None = None
@@ -54,15 +56,26 @@ class Turn:
         return Message("assistant", self.answer, provider=self.provider, replay=self.replay)
 
     def to_line(self) -> str:
-        d = {**vars(self), "data_classes": sorted(self.data_classes), "files": sorted(self.files)}
-        return _json_line(d)
+        return _json_line(vars(self) | {k: sorted(getattr(self, k)) for k in _SETS})
 
     @staticmethod
     def from_line(line: str) -> Turn:
         d = json.loads(line)
         known: dict[str, Any] = {k: d[k] for k in Turn.__dataclass_fields__ if k in d}
-        known |= {"data_classes": frozenset(d["data_classes"]), "files": frozenset(d["files"])}
+        known.update((k, frozenset(d[k])) for k in _SETS)
         return Turn(**known)
+
+
+_SETS = ("data_classes", "files", "noted")
+
+
+class Context(NamedTuple):
+    """What a model is shown of a conversation, and what stands behind it."""
+
+    messages: list[Message]
+    data_classes: set[str]  # as they were when each turn read its files
+    files: set[str]
+    noted: set[str]
 
 
 @dataclass(eq=False)
@@ -194,24 +207,22 @@ class ConversationStore:
         convs.move_to_end(conversation_id)
         return convs[conversation_id]
 
-    def context(
-        self, user_id: str, conversation_id: str, permitted: Set[str] = frozenset()
-    ) -> tuple[list[Message], set[str], set[str]]:
+    def context(self, user_id: str, conversation_id: str, permitted: Set[str] = frozenset()) -> Context:
         """The messages a model is shown, oldest first, and the data classes and files of the turns they come from.
 
-        A turn that rests on a file outside `permitted`, the files its user may read now, is left out. All three are
+        A turn that rests on a file outside `permitted`, the files its user may read now, is left out. All of it is
         empty for a new or expired conversation. Whoever replays the messages to a model must route under those
-        classes too, and record the files with the turn that follows.
+        classes and the class each of those files has now, and record the files with the turn that follows.
         """
         with self._lock:
             chat = self._find(user_id, conversation_id)
             turns = [t for t in self._turns(chat)[-self.max_turns :] if t.files <= permitted] if chat else []
         messages = [m for t in turns for m in (Message("user", t.question), t.reply())]
-        return messages, set().union(*(t.data_classes for t in turns)), set().union(*(t.files for t in turns))
+        return Context(messages, *(set().union(*(getattr(t, k) for t in turns)) for k in _SETS))
 
     def history(self, user_id: str, conversation_id: str, permitted: Set[str] = frozenset()) -> list[Message]:
         """The messages of `context` alone."""
-        return self.context(user_id, conversation_id, permitted)[0]
+        return self.context(user_id, conversation_id, permitted).messages
 
     def transcript(self, user_id: str, conversation_id: str, permitted: Set[str]) -> dict[str, Any] | None:
         """The conversation as its user saw it, oldest turn first; None when there is none.
@@ -260,6 +271,7 @@ class ConversationStore:
         files: Iterable[str] = (),
         shown: dict[str, Any] | None = None,
         asking: Asking | None = None,
+        noted: Iterable[str] = (),
     ) -> None:
         """Keep one turn with the data classes and files of everything it read (and inherited).
 
@@ -275,6 +287,7 @@ class ConversationStore:
                 answer,
                 frozenset(data_classes),
                 frozenset(files),
+                frozenset(noted),
                 now,
                 reply.provider if reply else None,
                 reply.replay if reply else None,

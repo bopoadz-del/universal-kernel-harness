@@ -62,7 +62,7 @@ def test_store_returns_the_union_of_recorded_turn_classes(tmp_path, turns, expec
     s = ConversationStore(tmp_path, max_turns=10, max_conversations=5, ttl_seconds=100)
     for i, classes in enumerate(turns):
         s.record("u", "c", f"q{i}", f"a{i}", classes)
-    messages, classes, _ = s.context("u", "c")
+    messages, classes, _, _ = s.context("u", "c")
     assert classes == expected and len(messages) == 2 * len(turns)
 
 
@@ -70,4 +70,4 @@ def test_classes_leave_with_the_turns_that_fall_out_of_the_window(tmp_path):
     s = ConversationStore(tmp_path, max_turns=1, max_conversations=5, ttl_seconds=100)
     s.record("u", "c", "q0", "a0", {"restricted"})
     s.record("u", "c", "q1", "a1", {"public"})
-    assert s.context("u", "c") == ([s.history("u", "c")[0], s.history("u", "c")[1]], {"public"}, set())
+    assert s.context("u", "c") == ([s.history("u", "c")[0], s.history("u", "c")[1]], {"public"}, set(), set())

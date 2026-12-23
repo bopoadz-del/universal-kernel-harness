@@ -18,6 +18,8 @@
 
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.
+- A file that becomes more restricted takes what was written from it along: old answers and notes go only to models
+  allowed the class the file has now, checked before every model call, retry and fallback.
 - Provider keys and extra headers are refused over plain `http` to a non-loopback host.
 - Tokens can expire and can be rotated (`token_expires`, `tokens`); comparison is constant time.
 - Health and readiness give details only to a signed-in caller; every response carries security headers.

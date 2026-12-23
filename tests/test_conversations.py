@@ -172,7 +172,7 @@ def test_a_line_cut_short_by_a_crash_costs_that_turn_only(tmp_path, cut, caplog)
     s, _ = store(tmp_path)
     s.record("u", "c", "q1", "a1", {"internal"})
     for x in (s, store(tmp_path)[0]):
-        messages, classes, files = x.context("u", "c", {"f"})
+        messages, classes, files, _ = x.context("u", "c", {"f"})
         assert [m.content for m in messages] == ["q0", "a0", "q1", "a1"]
         assert (classes, files) == ({"public", "internal"}, {"f"})
     assert ("saved turn unreadable" in caplog.text) is (cut != b"\n")

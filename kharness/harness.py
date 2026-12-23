@@ -299,6 +299,17 @@ class Harness:
         self.conversations.sweep()
         return self.notebook.notes(user_id, conversation_id, scopes)
 
+    def current_classes(self, file_ids: Iterable[str]) -> set[str]:
+        """The data class each of these files has now; a file that is gone has none."""
+        with self.catalogue.lock:
+            entries = [self.catalogue.entries.get(i) for i in file_ids]
+        return {e.data_class for e in entries if e is not None}
+
+    def files_behind(self, note: Note) -> set[str]:
+        """The files behind a note: what its writing turn had been shown, and the document it names."""
+        document = note.content.get("document")
+        return {*note.files} | ({self.catalogue.file_id_for(document)} if isinstance(document, str) else set())
+
     def resolve_document(self, user_id: str, groups: set[str], admin: bool, ref: str) -> str | None:
         """The path of the file a note names (by file id or path), when this user may read it; else None."""
         with self.catalogue.lock:
@@ -313,9 +324,8 @@ class Harness:
         self._check_question(question)
         with self.conversations.asking(user.id, conversation_id) as asking:
             permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
-            history, classes, files = self.conversations.context(user.id, conversation_id, permitted)
             session = self.session(user, conversation_id)
-            result = session.ask(question, history, classes, files)
+            result = session.ask(question, self.conversations.context(user.id, conversation_id, permitted))
             shown = {k: v for k, v in asdict(result).items() if k != "answer"}
             # the tools' own replies are the files' content at length: the page does not show them, so they are not kept
             shown["trace"] = [{k: t[k] for k in ("tool", "arguments", "ok")} for t in result.trace]
@@ -329,6 +339,7 @@ class Harness:
                 session.files(),
                 shown,
                 asking,
+                session.noted_files,
             )
         return result
 

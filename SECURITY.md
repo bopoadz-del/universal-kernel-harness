@@ -7,9 +7,11 @@ suspected vulnerability privately to the repository owner, not in a public issue
 
 - **Company files and their data classes.** Every file has one data class (`public`, `internal`, `confidential`,
   `restricted`) from `permissions.json`. A model receives a file's content, or anything derived from it, only if its
-  profile lists that class. The class follows the conversation: each recorded turn stores the classes it read, and a
-  later turn in the same conversation goes only to models allowed all of them (`kharness/history.py`,
-  `kharness/harness.py`, `kharness/router.py`).
+  profile lists that class. The class follows the conversation: each recorded turn and each note stores the classes
+  and the files it read, and whatever replays it goes only to models allowed all of those classes and the class each
+  file has now, checked again before every model call, retry and fallback (`kharness/history.py`,
+  `kharness/notebook.py`, `kharness/orchestrator.py`, `kharness/router.py`). A kernel or a formula is not covered:
+  once its user has approved it, its text and worked examples go to any model, whatever was read when it was drafted.
 - **Answers.** Every figure in an answer is checked by code against the cell, page or formula call it came from;
   a figure that fails, and every vague quantity, is removed (`kharness/exitchecks.py`).
 - **The audit log.** Each entry is hash-chained to the one before and the tail is anchored, so a deleted or edited
