@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -11,9 +13,16 @@ import urllib.error
 import urllib.request
 
 ENTRYPOINT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entrypoint.sh")
-TOKEN = "release-gate"
-PORT = "18080"
-BASE = f"http://127.0.0.1:{PORT}"
+TOKEN = secrets.token_urlsafe(24)  # this run's own, so no other server can answer for this one
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+BASE = f"http://127.0.0.1:{free_port()}"
 
 
 def get(path: str, token: str | None = None) -> tuple[int, str]:
@@ -47,7 +56,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as home:
         env = os.environ | {
             "KHARNESS_HOME": home,
-            "PORT": PORT,
+            "PORT": BASE.rsplit(":", 1)[1],
             "COMPANY_NAME": "Release gate",
             "KHARNESS_ADMIN_TOKEN_SHA256": hashlib.sha256(TOKEN.encode()).hexdigest(),
         }

@@ -14,6 +14,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,10 +26,13 @@ def build(out: Path) -> Path:
     if pack.exists():
         raise SystemExit(f"{pack} already exists; give another --out or move it away")
     shutil.copytree(SOURCE, pack, ignore=shutil.ignore_patterns("__pycache__"))
-    subprocess.run(
-        [sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "--no-build-isolation", "-w", pack, ROOT],
-        check=True,
-    )
+    with tempfile.TemporaryDirectory() as tmp:  # in the checkout, setuptools would pack what an older build left there
+        source = Path(tmp) / "source"
+        shutil.copytree(ROOT / "kharness", source / "kharness", ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("pyproject.toml", "README.md", "LICENSE"):
+            shutil.copy2(ROOT / name, source)
+        wheel_command = [sys.executable, "-m", "pip", "wheel", "--quiet", "--no-deps", "--no-build-isolation"]
+        subprocess.run([*wheel_command, "-w", pack, source], check=True)
     [wheel] = pack.glob("*.whl")
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     (pack / "wheel.lock").write_text(f"kharness @ file:///build/{wheel.name} --hash=sha256:{digest}\n")

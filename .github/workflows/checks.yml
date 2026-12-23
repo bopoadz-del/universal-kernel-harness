@@ -77,6 +77,15 @@ jobs:
         run: |
           python scripts/build_store_pack.py --out "$RUNNER_TEMP/store"
           docker build --progress=plain -t kernel-harness "$RUNNER_TEMP/store/kernel_harness"
+          HASH="$(python -c "import hashlib;print(hashlib.sha256(b'ci-token').hexdigest())")"
+          for start in 1 2; do
+            docker run -d --name company --read-only --cap-drop ALL --tmpfs /tmp:mode=1777 -v company:/var/lib/kharness \
+              -p 8081:8080 -e COMPANY_NAME="-First & Co" -e KHARNESS_ADMIN_TOKEN_SHA256="$HASH" kernel-harness
+            for _ in $(seq 1 30); do curl -fs localhost:8081/api/health >/dev/null && break; sleep 1; done
+            echo "start $start"
+            curl -fsS -H "Authorization: Bearer ci-token" localhost:8081/api/me || { docker logs company; exit 1; }
+            docker rm -f company
+          done
 
   image:
     runs-on: ubuntu-24.04

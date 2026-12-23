@@ -82,6 +82,33 @@ def read_template():
     )
 
 
+def test_the_image_build_runs_the_gate_as_the_user_the_server_runs_as():
+    lines = [x for x in (PACK / "Dockerfile").read_text().splitlines() if not x.startswith("#")]
+    text = "\n".join(lines)
+    home = re.search(r"KHARNESS_HOME=(\S+)", text).group(1)
+    user = re.search(r"^USER (\S+)$", text, re.M).group(1)
+    assert f"RUN mkdir -p {home} && chown {user} {home}" in lines and f"VOLUME {home}" in lines
+    gate = lines.index("RUN python scripts/release_gate.py")
+    assert lines.index(f"USER {user}") < gate < lines.index('ENTRYPOINT ["sh", "/app/scripts/entrypoint.sh"]')
+
+
+def test_code_taken_out_of_the_source_is_not_in_the_next_pack(tmp_path):
+    left_over = ROOT / "build" / "lib" / "kharness" / "taken_out.py"
+    there = left_over.parent.exists()
+    left_over.parent.mkdir(parents=True, exist_ok=True)
+    left_over.write_text("")
+    try:
+        script = [sys.executable, str(ROOT / "scripts" / "build_store_pack.py"), "--out", str(tmp_path)]
+        subprocess.run(script, check=True)
+    finally:
+        left_over.unlink()
+        if not there:
+            left_over.parent.rmdir()
+            left_over.parent.parent.rmdir()
+    [wheel] = (tmp_path / "kernel_harness").glob("*.whl")
+    assert "kharness/api.py" in (names := zipfile.ZipFile(wheel).namelist()) and "kharness/taken_out.py" not in names
+
+
 # ---------- the first start ----------
 def run_script(name, home, **env):
     """One of the pack's scripts, with this environment's own `kharness` on the path."""
@@ -91,25 +118,70 @@ def run_script(name, home, **env):
     return subprocess.run(command, env=keep | env, capture_output=True, text=True, check=False, timeout=60)
 
 
+def stand_in(tmp_path, script):
+    """A folder for the path whose `kharness` is `script`."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "kharness").write_text(f"#!/bin/sh\n{script}\n")
+    (tmp_path / "bin" / "kharness").chmod(0o755)
+    return f"{tmp_path / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin"
+
+
 def test_the_release_gate_passes(tmp_path):
     done = run_script("release_gate.py", tmp_path)
     assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout.count("ok: first start") == done.stdout.count("ok: second start") == 6
 
 
-def test_the_release_gate_stops_the_build_when_the_server_cannot_start(tmp_path):
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin" / "kharness").write_text("#!/bin/sh\nexit 3\n")
-    (tmp_path / "bin" / "kharness").chmod(0o755)
-    done = run_script("release_gate.py", tmp_path, PATH=f"{tmp_path / 'bin'}:/usr/bin:/bin")
-    assert done.returncode == 1 and "stopped with code" in done.stderr
+SHIPS_A_FILE = """[ "$1" = init ] || exec "$REAL" "$@"
+"$REAL" "$@" || exit
+for folder; do :; done
+echo "a,b" > "$folder/data/files/left.csv\""""
 
 
-@pytest.mark.parametrize("missing", ["COMPANY_NAME", "KHARNESS_ADMIN_TOKEN_SHA256"])
+@pytest.mark.parametrize(
+    ("script", "message"),
+    [("exit 3", "stopped with code"), (SHIPS_A_FILE, "FAILED: first start: no files are shipped")],
+)
+def test_the_release_gate_stops_the_build(tmp_path, script, message):
+    real = str(Path(sys.executable).parent / "kharness")
+    done = run_script("release_gate.py", tmp_path, PATH=stand_in(tmp_path, script), REAL=real)
+    assert done.returncode == 1 and message in done.stdout + done.stderr
+
+
+FIRST = {"COMPANY_NAME": "-First & 'Co' $HOME", "KHARNESS_ADMIN_TOKEN_SHA256": hash_token("t"), "PORT": "81"}
+LOCAL = {"LOCAL_MODEL": "m:7b", "LOCAL_MODEL_URL": "http://10.0.0.5:1/v1"}
+# writes down how it was called, a line for each argument, and makes the folder `init` is given last
+WRITES_DOWN = """printf '%s\n' "$@" -- >> "$CALLS"
+[ "$1" != init ] || for folder; do :; done
+[ "$1" != init ] || { mkdir "$folder"; echo "{}" > "$folder/harness.json"; }"""
+
+
+@pytest.mark.parametrize("local", [{}, LOCAL])
+def test_the_first_start_makes_the_company_and_every_start_serves_it(tmp_path, local):
+    home, calls = tmp_path / "home", tmp_path / "calls"
+    home.mkdir()
+    (home / ".new-company").mkdir()  # left by a first start that was cut short
+    (home / ".new-company" / "half").touch()
+    env = {"KHARNESS_HOME": str(home), "CALLS": str(calls), "PATH": stand_in(tmp_path, WRITES_DOWN)}
+    assert run_script("entrypoint.sh", tmp_path, **env, **FIRST, **local).returncode == 0
+    assert run_script("entrypoint.sh", tmp_path, **env, PORT="82").returncode == 0
+    made, served, again = [c.strip().split("\n") for c in calls.read_text().split("--\n") if c.strip()]
+    name = "--name=" + FIRST["COMPANY_NAME"]
+    model = [f"--local-model={LOCAL['LOCAL_MODEL']}", f"--local-url={LOCAL['LOCAL_MODEL_URL']}"] if local else []
+    assert made == ["init", name, "--admin-token-env=KHARNESS_ADMIN_TOKEN_SHA256", *model, f"{home}/.new-company"]
+    serve = ["serve", "--config", f"{home}/company/harness.json", "--host", "0.0.0.0", "--port"]
+    assert (served, again) == ([*serve, "81"], [*serve, "82"]) and [p.name for p in home.iterdir()] == ["company"]
+    assert [p.name for p in (home / "company").iterdir()] == ["harness.json"]
+
+
+@pytest.mark.parametrize("missing", [*sorted(FIRST), *sorted(LOCAL)])
 def test_a_first_start_says_what_is_missing_and_makes_nothing(tmp_path, missing):
-    env = {"COMPANY_NAME": "Fresh", "KHARNESS_ADMIN_TOKEN_SHA256": hash_token("t"), "KHARNESS_HOME": str(tmp_path)}
-    done = run_script("entrypoint.sh", tmp_path, PORT="1", **{k: v for k, v in env.items() if k != missing})
-    assert done.returncode != 0 and missing in done.stderr and not list(tmp_path.iterdir())
+    env = {k: v for k, v in (FIRST | LOCAL).items() if k != missing}
+    home = tmp_path / "home"
+    home.mkdir()
+    done = run_script("entrypoint.sh", tmp_path, KHARNESS_HOME=str(home), **env)
+    assert done.returncode != 0 and missing in done.stderr
+    assert not list(home.iterdir()) or missing == "PORT"
 
 
 @pytest.mark.parametrize("token", ["one", "another"])

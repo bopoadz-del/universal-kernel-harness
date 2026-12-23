@@ -29,7 +29,7 @@ Nothing is baked in, and the pack holds no credentials.
 | `COMPANY_NAME` | none | the company's name; needed for the first start only |
 | `KHARNESS_ADMIN_TOKEN_SHA256` | none | the sha256 of the first admin's token; needed at every start |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` | none | one is enough; a provider without its key is skipped |
-| `LOCAL_MODEL`, `LOCAL_MODEL_URL` | none | a model on the company's own machines, for every data class, read at the first start only |
+| `LOCAL_MODEL`, `LOCAL_MODEL_URL` | none | a model on the company's own machines, for every data class, and its OpenAI-compatible address as the container reaches it; set both or neither. Read at the first start only: later, change `company/harness.json` on the volume |
 | `KHARNESS_HOME` | `/var/lib/kharness` | the mounted volume: config, data and everything the server writes |
 | `PORT` | `8080` | the port it serves |
 
