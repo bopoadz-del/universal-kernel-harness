@@ -251,11 +251,16 @@ def test_config_budgets_reach_the_harness(tmp_path, deployment):
         write_cfg(
             tmp_path,
             deployment,
-            limits={"max_history_turns": 2, "max_conversations_per_user": 3, "conversation_ttl_seconds": 60},
+            limits={
+                "max_history_turns": 2,
+                "max_conversations_per_user": 3,
+                "conversation_ttl_seconds": 60,
+                "max_saved_turns": 7,
+            },
         )
     )
     store = h.conversations
-    assert (store.max_turns, store.max_conversations, store.ttl_seconds) == (2, 3, 60)
+    assert (store.max_turns, store.max_conversations, store.ttl_seconds, store.max_saved_turns) == (2, 3, 60, 7)
 
 
 # ---------------------------------------------------------------- provider failures
@@ -326,27 +331,27 @@ def test_502_body_says_which_providers_failed_and_why(deployment):
 
 
 # ---------------------------------------------------------------- conversation history
-def test_turns_per_conversation_are_capped():
-    s = ConversationStore(max_turns=2, max_conversations=5, ttl_seconds=100)
+def test_turns_per_conversation_are_capped(tmp_path):
+    s = ConversationStore(tmp_path, max_turns=2, max_conversations=5, ttl_seconds=100)
     for i in range(5):
         s.record("u", "c", f"q{i}", f"a{i}", set())
     assert [m.content for m in s.history("u", "c")] == ["q3", "a3", "q4", "a4"]
 
 
-def test_conversations_per_user_are_lru_evicted():
-    s = ConversationStore(max_turns=5, max_conversations=2, ttl_seconds=100)
+def test_conversations_per_user_are_lru_evicted(tmp_path):
+    s = ConversationStore(tmp_path, max_turns=5, max_conversations=2, ttl_seconds=100)
     s.record("u", "c1", "q", "a", set())
     s.record("u", "c2", "q", "a", set())
     s.history("u", "c1")  # touching c1 makes c2 the least recently used
     s.record("u", "c3", "q", "a", set())
-    assert s.conversations("u") == ["c1", "c3"]
+    assert [c["id"] for c in s.listing("u")] == ["c3", "c1"]
     s.record("v", "c1", "q", "a", set())  # other users have their own allowance
     assert len(s) == 3
 
 
-def test_idle_conversations_expire():
+def test_idle_conversations_expire(tmp_path):
     now = [0.0]
-    s = ConversationStore(max_turns=5, max_conversations=5, ttl_seconds=10, clock=lambda: now[0])
+    s = ConversationStore(tmp_path, max_turns=5, max_conversations=5, ttl_seconds=10, clock=lambda: now[0])
     s.record("u", "c", "q", "a", set())
     now[0] = 5
     assert s.history("u", "c")

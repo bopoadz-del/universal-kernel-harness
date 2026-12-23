@@ -833,10 +833,10 @@ def check_answer(
             if ref not in evidence.values:
                 return False, None, None, False, None
             fid = ref.split("@", 1)[0]
-            # re-check readability at exit: a file the user can no longer read is not a source
-            if not catalogue.can_read(fid, user_id, groups, admin):
+            # re-check readability at exit: a file the user can no longer read, or since deleted, is not a source
+            e = catalogue.readable(fid, user_id, groups, admin)
+            if e is None:
                 return False, None, None, False, None
-            e = catalogue.entry(fid)
             return (
                 True,
                 evidence.values[ref],

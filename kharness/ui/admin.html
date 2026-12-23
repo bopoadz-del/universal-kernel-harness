@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kernel Harness admin</title>
+<style>
+:root{--bg:#f6f7f9;--panel:#fff;--ink:#1d2330;--muted:#667085;--line:#e3e6eb;--accent:#2f6fed;--accent-soft:#e8efff;--bad:#c4321f;--bad-soft:#fdecea;--ok:#1a7f4b}
+@media (prefers-color-scheme:dark){:root{--bg:#121418;--panel:#1b1e24;--ink:#e7e9ee;--muted:#9aa3b2;--line:#2c313a;--accent:#6c9bff;--accent-soft:#1f2a44;--bad:#ff7b6b;--bad-soft:#3a1f1c;--ok:#5bd49a}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:15px;margin:0}header .who{margin-left:auto;color:var(--muted)}a{color:var(--accent)}
+main{max-width:1000px;margin:0 auto;padding:16px}
+.block{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.block h2{font-size:15px;margin:0 0 4px}.block p{color:var(--muted);margin:0 0 10px}
+.item{padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;font-size:13px}.item small{color:var(--muted);display:block;overflow-wrap:anywhere}
+.row{display:flex;gap:10px;align-items:flex-start}.row>div{flex:1;min-width:0}
+.tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:10px;background:var(--accent-soft);color:var(--accent);margin-left:4px}.tag.bad{background:var(--bad-soft);color:var(--bad)}
+.bad{color:var(--bad)}.ok{color:var(--ok)}.empty{color:var(--muted);font-size:13px}
+.drop{border:1.5px dashed var(--line);border-radius:8px;padding:14px;text-align:center;color:var(--muted);cursor:pointer}.drop.over{border-color:var(--accent);color:var(--accent)}
+button{padding:7px 12px;border:0;border-radius:6px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}button.ghost{background:transparent;color:var(--accent);border:1px solid var(--line)}button:disabled{opacity:.5}
+code{font-size:12px;overflow-wrap:anywhere}table{border-collapse:collapse;font-size:12.5px;margin-top:6px}td,th{border:1px solid var(--line);padding:3px 8px;text-align:left}
+.mt8{margin-top:8px}
+</style>
+</head>
+<body>
+<header><h1 id="ent">Kernel Harness</h1><span class="who" id="who"></span><a href="/">Back to the chat</a></header>
+<main>
+  <div id="notice" class="block" hidden></div>
+  <div id="page" hidden>
+    <div class="block"><h2>Load formulas and kernels</h2>
+      <p>JSON files, checked first. Nothing changes until you publish, and nothing is published while there is an error.</p>
+      <div class="drop" id="drop">Drop files here or click to choose</div>
+      <input type="file" id="fileInput" accept=".json,application/json" multiple hidden>
+      <div id="plan" class="mt8"></div>
+    </div>
+    <div class="block"><h2>Waiting for your review</h2>
+      <p>A user's formula that takes the same inputs as a company one. Approve it only if it really is a different figure.</p>
+      <div id="reviews"></div></div>
+    <div class="block"><h2>Needs attention</h2><div id="problems"></div></div>
+    <div class="block"><h2>Published formulas</h2><div id="formulas"></div></div>
+    <div class="block"><h2>Published kernels</h2><div id="kernels"></div>
+      <button class="ghost mt8" id="download">Download all as one file</button></div>
+  </div>
+</main>
+<script>
+const $=id=>document.getElementById(id);const token=sessionStorage.getItem('kh_token')||'';let turn=0;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(path,opts={}){opts.headers=Object.assign({},opts.headers||{},{Authorization:'Bearer '+token});const r=await fetch(path,opts);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:d.detail?JSON.stringify(d.detail):r.statusText);return d}
+function notice(text,bad){$('notice').hidden=false;$('notice').className='block '+(bad?'bad':'ok');$('notice').textContent=text}
+const row=(body,button)=>`<div class="item row"><div>${body}</div>${button||''}</div>`;
+const empty=text=>`<div class="empty">${esc(text)}</div>`;
+const btn=(act,arg,text)=>`<button class="ghost" data-act="${act}" data-arg="${esc(arg)}">${text}</button>`;
+function effects(r){const out=[];if(r.kernels_flagged.length)out.push('Kernels that stop working until corrected: '+r.kernels_flagged.map(k=>k.name).join(', '));if(r.user_formulas_stopped.length)out.push('User formulas that stop, or wait for your review: '+r.user_formulas_stopped.join(', '));return out}
+function showPlan(r,files){const lines=r.items.map(i=>row(`${esc(i.name)}<span class="tag${i.error?' bad':''}">${i.error?'error':esc(i.change)}</span><small>${esc(i.kind)}${i.file&&i.file!==i.name?' in '+esc(i.file):''}${i.version?' · version '+i.version:''}</small>${i.error?`<div class="bad">${esc(i.error)}</div>`:''}`)).join('');
+const todo=r.items.filter(i=>i.change&&i.change!=='unchanged').length;
+$('plan').innerHTML=lines+effects(r).map(t=>`<div class="bad mt8">${esc(t)}</div>`).join('')+(r.errors?`<div class="bad mt8">${r.errors} error(s): nothing can be published until they are corrected.</div>`:todo?`<div class="mt8"><button id="publish">Publish ${todo}</button></div>`:empty('Everything in these files is already published.'));
+const p=$('publish');if(p)p.onclick=()=>{p.disabled=true;send(files,true)}}
+async function send(files,publish){const mine=++turn;const fd=new FormData();for(const f of files)fd.append('files',f);fd.append('publish',publish);
+try{const r=await api('/api/admin/knowledge',{method:'POST',body:fd});if(mine!==turn&&!r.published)return;if(r.published){$('plan').innerHTML='';notice(['Published.',...effects(r)].join(' '),false);await load()}else showPlan(r,files)}catch(e){if(mine===turn)$('plan').innerHTML=`<div class="bad">${esc(e.message)}</div>`}}
+function choose(list){const files=[...list];if(files.length){$('notice').hidden=true;$('plan').innerHTML=empty('Checking…');send(files,false)}}
+const drop=$('drop');drop.onclick=()=>$('fileInput').click();$('fileInput').onchange=e=>{choose(e.target.files);e.target.value=''};
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');choose(e.dataTransfer.files)};
+function review(f){let n={};try{n=JSON.parse(f.review_note.split('\n')[0])}catch(e){n={near_duplicate_of:f.review_note}}
+const near=n.near_duplicates||[n];const tables=near.map(d=>{const rows=(d.comparison||[]).map(c=>`<tr><td>${esc(JSON.stringify(c.inputs))}</td><td>${esc(c.enterprise)}</td><td>${esc(typeof c.user==='number'?Number(c.user.toPrecision(12)):c.user_error)}</td></tr>`).join('');
+return `<small>close to ${esc(d.near_duplicate_of)}</small>${rows?`<table><tr><th>inputs</th><th>company</th><th>theirs</th></tr>${rows}</table>`:''}`}).join('');
+return row(`${esc(f.namespace+'.'+f.name)}<small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(f.expression)}</code></small>${tables}`,btn('approve',f.namespace+'.'+f.name,'Approve')+btn('reject',f.namespace+'.'+f.name,'Reject'))}
+async function load(){const [k,s]=await Promise.all([api('/api/admin/knowledge'),api('/api/admin/status')]);
+$('reviews').innerHTML=s.pending_formula_reviews.map(review).join('')||empty('Nothing to review.');
+const active=k.formulas.filter(f=>f.status==='active'),live=k.kernels.filter(x=>x.status==='approved');
+$('formulas').innerHTML=active.map(f=>row(`${esc(f.name)}<span class="tag">v${f.version}</span><small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(f.expression)}</code>${f.source?' · '+esc(f.source):''}</small>`,btn('withdrawFormula',f.name,'Withdraw'))).join('')||empty('No formulas yet. Load a file above.');
+$('kernels').innerHTML=live.map(x=>row(`${esc(x.name)}<span class="tag">${esc(x.layer)}</span><span class="tag">v${x.version}</span><small>${esc(x.purpose)} · used ${x.uses}</small>`,btn('withdrawKernel',x.layer+'/'+x.name,'Withdraw'))).join('')||empty('No kernels yet. Load a file above.');
+const bad=(title,why)=>row(`${esc(title)}<div class="bad">${esc(why)}</div>`);const p=[];
+if(!s.audit.intact)p.push(bad('Audit log',s.audit.message));
+for(const [name,ready] of Object.entries(s.versions.providers_ready))if(!ready)p.push(bad('Model provider '+name,'no key is set for it'));
+for(const [path,why] of Object.entries(s.parse_failures))p.push(bad(path,why));
+for(const path of s.files_without_permission_rule)p.push(bad(path,'no permission rule covers it, so only admins can read it'));
+for(const x of s.flagged_kernels)p.push(bad('Kernel '+x.name+(x.owner?' of '+x.owner:''),x.note));
+for(const f of s.suspended_formulas)p.push(bad('Formula '+f.name,'not in use: '+f.note.split('\n').pop()));
+$('problems').innerHTML=p.join('')||empty('Nothing.')}
+const post=path=>api(path,{method:'POST'});
+const decide=(formula,approved)=>api('/api/formulas/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({formula,approved})});
+const acts={approve:f=>decide(f,true),reject:f=>decide(f,false),
+withdrawFormula:n=>confirm('Withdraw the formula '+n+'?')&&post('/api/admin/formulas/'+encodeURIComponent(n)+'/withdraw'),
+withdrawKernel:n=>confirm('Withdraw the kernel '+n+'?')&&post('/api/admin/kernels/'+n.split('/').map(encodeURIComponent).join('/')+'/withdraw')};
+document.addEventListener('click',async e=>{const b=e.target.closest('button[data-act]');if(!b||!Object.hasOwn(acts,b.dataset.act))return;
+try{const r=await acts[b.dataset.act](b.dataset.arg);if(r){notice([r.status==='pending_review'?'Approved for the company formula shown. It takes the same inputs as another one, so it still waits: compare them below.':'Done.',...(r.withdrawn?effects(r):[])].join(' '),false);await load()}}catch(err){notice(err.message,true)}});
+$('download').onclick=async()=>{try{const d=await api('/api/admin/knowledge/export');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));a.download='formulas-and-kernels.json';a.click();URL.revokeObjectURL(a.href)}catch(err){notice(err.message,true)}};
+(async()=>{if(!token){notice('Sign in on the chat page first, then open this page again.',true);return}
+try{const me=await api('/api/me');$('who').textContent=me.name;$('ent').textContent=me.enterprise+' · admin';if(!me.admin){notice('This page is for admins only.',true);return}$('page').hidden=false;await load()}catch(e){notice(e.message,true)}})();
+</script>
+</body>
+</html>

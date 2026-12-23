@@ -5,8 +5,8 @@ file), so an archive cut short has none. The config and the data folder are the 
 
 A backup may be taken while the server runs. A change of several files, such as an upload and its access rule, holds
 the state directory's lock; the backup waits for it, links every file as that moment has them, lets go, and packs the
-links. The audit log only grows, so its anchor is taken before it and the copy ends at a full line: the copied log
-always reaches the copied anchor.
+links. The audit log and the chats only grow, so their copies end at a full line; the log's anchor is taken before it,
+so the copied log always reaches the copied anchor. Every file keeps its time, which is a chat's last use.
 
 A restore writes only into an empty state directory and only once every file has been checked.
 """
@@ -28,6 +28,8 @@ from typing import IO, Any, BinaryIO
 
 from . import __version__
 from .audit import AuditLog
+from .catalogue import INCOMING
+from .history import CHATS
 from .state import LOCK, StateError, state_lock
 
 FORMAT = 1
@@ -53,7 +55,8 @@ def _paths(state_dir: Path) -> Iterator[str]:
             continue
         if path.is_symlink():
             raise BackupError(f"{path} is a link to somewhere else, which a backup would not hold")
-        if path.is_file() and not (path.name.startswith(".") and path.name.endswith(".tmp")):  # .tmp: on its way in
+        on_its_way = path.name.startswith(INCOMING) or (path.name.startswith(".") and path.name.endswith(".tmp"))
+        if path.is_file() and not on_its_way:
             names.append(name.as_posix())
     order = {ANCHOR: 0, LOG: 2}
     yield from sorted(names, key=lambda n: (order.get(n, 1), n))
@@ -62,8 +65,8 @@ def _paths(state_dir: Path) -> Iterator[str]:
 def _hold(state_dir: Path, snapshot: Path) -> dict[str, int]:
     """Link every state file below `snapshot`, as one moment had them. Returns how much of each file counts.
 
-    A state file is replaced, never written over, so its link keeps that moment's content. Only the audit log grows
-    in place: what is added later is beyond its counted size.
+    A state file is replaced, never written over, so its link keeps that moment's content. Only the audit log and the
+    chats grow in place: what is added later is beyond their counted size.
     """
     sizes: dict[str, int] = {}
     for name in _paths(state_dir):
@@ -73,7 +76,7 @@ def _hold(state_dir: Path, snapshot: Path) -> dict[str, int]:
             try:
                 os.link(state_dir / name, held)
             except OSError:  # a file system without hard links; a file that is gone fails here again
-                shutil.copyfile(state_dir / name, held)
+                shutil.copy2(state_dir / name, held)
         except FileNotFoundError:
             continue  # deleted meanwhile, as an ended chat's notes are
         sizes[name] = held.stat().st_size
@@ -108,9 +111,13 @@ class _Hashed:
         return data
 
 
-def _add(tar: tarfile.TarFile, name: str, size: int, source: Any) -> None:
+def _grows(name: str) -> bool:
+    return name == LOG or name.startswith(f"{CHATS}/")
+
+
+def _add(tar: tarfile.TarFile, name: str, size: int, source: Any, at: float) -> None:
     info = tarfile.TarInfo(name)
-    info.size, info.mode, info.mtime = size, 0o600, int(time.time())
+    info.size, info.mode, info.mtime = size, 0o600, at
     tar.addfile(info, source)
 
 
@@ -119,7 +126,8 @@ def _pack(snapshot: Path, sizes: dict[str, int], tar: tarfile.TarFile) -> dict[s
     for name, size in sizes.items():
         with (snapshot / name).open("rb") as fh:
             source = _Hashed(fh)
-            _add(tar, PREFIX + name, _full_lines(fh, size) if name == LOG else size, source)
+            held = os.fstat(fh.fileno())
+            _add(tar, PREFIX + name, _full_lines(fh, size) if _grows(name) else size, source, held.st_mtime)
         files[name] = {"sha256": source.digest.hexdigest()}
     return files
 
@@ -153,7 +161,7 @@ def write_backup(state_dir: Path, archive: Path, enterprise_name: str, server_st
             with tarfile.open(fileobj=out, mode="w:gz") as tar:
                 manifest = about | {"files": _pack(snapshot, sizes, tar)}
                 data = json.dumps(manifest, indent=1).encode()
-                _add(tar, MANIFEST, len(data), io.BytesIO(data))
+                _add(tar, MANIFEST, len(data), io.BytesIO(data), time.time())
             out.flush()
             os.fsync(out.fileno())
         try:
@@ -191,6 +199,7 @@ def _unpack(tar: tarfile.TarFile, stage: Path) -> tuple[dict[str, str], dict[str
                 out.write(chunk)
             out.flush()
             os.fsync(out.fileno())
+        os.utime(dest, (member.mtime, member.mtime))
         found[name] = source.digest.hexdigest()
     raise BackupError("it has no manifest, so it is no kharness backup or it was cut short")
 

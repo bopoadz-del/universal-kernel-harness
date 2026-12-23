@@ -72,6 +72,8 @@ class Note:
     deleted: bool = False
     # the data classes the session held when the note was written: a model that sees the note must be allowed them
     data_classes: list[str] = field(default_factory=list)
+    # the files that session had been shown: the class each has now counts too
+    files: list[str] = field(default_factory=list)
 
     def view(self) -> dict[str, Any]:
         """The record as a model or the user sees it."""
@@ -97,10 +99,11 @@ class Note:
             updated_turn=d["updated_turn"],
             deleted=d["deleted"],
             data_classes=d["data_classes"],
+            files=d.get("files", []),  # absent from a note saved by an earlier release
         )
         if note.scope not in SCOPES or note.type not in NOTE_TYPES or not isinstance(note.content, dict):
             raise ValueError(f"bad note record {note.id!r}")
-        if not isinstance(note.deleted, bool) or not isinstance(note.data_classes, list):
+        if not isinstance(note.deleted, bool) or not all(isinstance(v, list) for v in (note.data_classes, note.files)):
             raise ValueError(f"bad note record {note.id!r}")
         return note
 
@@ -281,6 +284,7 @@ class Notebook:
         classes: Iterable[str],
         resolve_document: Callable[[str], str | None],
         shown: Sequence[str] = (),
+        files: Iterable[str] = (),
     ) -> Note:
         scope = self._check_scope(scope)
         checked = check_content(str(note_type), content, resolve_document, shown)
@@ -292,6 +296,7 @@ class Notebook:
             created_turn=turn,
             updated_turn=turn,
             data_classes=sorted(set(classes)),
+            files=sorted(set(files)),
         )
         with self._lock:
             notes = [*self._load(scope, user, conversation), note]
@@ -311,6 +316,7 @@ class Notebook:
         classes: Iterable[str],
         resolve_document: Callable[[str], str | None],
         shown: Sequence[str] = (),
+        files: Iterable[str] = (),
     ) -> Note:
         """Replace a live note's type and content in full; it keeps its id and created turn."""
         scope = self._check_scope(scope)
@@ -326,6 +332,7 @@ class Notebook:
                 created_turn=old.created_turn,
                 updated_turn=turn,
                 data_classes=sorted(set(classes) | set(old.data_classes)),
+                files=sorted(set(files) | set(old.files)),
             )
             notes = [new if n.id == note_id else n for n in notes]
             self._check_limits(notes, scope)
@@ -402,21 +409,23 @@ class Notebook:
             path.unlink(missing_ok=True)
             return existed
 
-    def end_all_chats(self) -> int:
-        """Clear every chat notebook (on boot: conversations live in memory, so none survives a restart)."""
+    def end_other_chats(self, kept: Iterable[tuple[str, str]]) -> int:
+        """Clear every chat notebook but those of the `kept` conversations, given as (user, conversation)."""
         with self._lock:
-            files = sorted((self.root / CHAT).glob("*.json"))
+            keep = {self._path(CHAT, user, conversation) for user, conversation in kept}
+            files = sorted(set((self.root / CHAT).glob("*.json")) - keep)
             for path in files:
                 path.unlink()
             return len(files)
 
 
-def render(notes: list[Note]) -> str:
+def render(notes: list[Note], withheld: int = 0) -> str:
     """The compact list a model sees at the start of a turn, labelled "Your notebook"."""
+    left_out = f"\n{withheld} more note(s) are left out: no model here may receive them." if withheld else ""
     if not notes:
-        return "Your notebook: no notes yet."
+        return "Your notebook: no notes yet." if not withheld else "Your notebook:" + left_out
     lines = [json.dumps(n.view(), ensure_ascii=False, separators=(",", ":")) for n in notes]
-    return "Your notebook (one record per line; context, not evidence):\n" + "\n".join(lines)
+    return "Your notebook (one record per line; context, not evidence):\n" + "\n".join(lines) + left_out
 
 
 def _parse_document(items: Any) -> dict[str, Any]:

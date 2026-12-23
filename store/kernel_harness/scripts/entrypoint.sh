@@ -15,6 +15,6 @@ if [ ! -f "$company/harness.json" ]; then
   # made beside its place and then moved there, so that a start cut short leaves no half company
   rm -rf "$KHARNESS_HOME/.new-company"
   kharness init "$@" "$KHARNESS_HOME/.new-company" >/dev/null
-  mv "$KHARNESS_HOME/.new-company" "$company"
+  mv -T "$KHARNESS_HOME/.new-company" "$company"  # never into a folder that is already there
 fi
 exec kharness serve --config "$company/harness.json" --host 0.0.0.0 --port "$PORT"

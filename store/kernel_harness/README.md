@@ -1,13 +1,15 @@
 # Kernel Harness pack
 
-A chat assistant for a company's own files. It answers work questions with any model provider, hosted or local. Every
-figure in an answer links to the cell, page or formula behind it, and a figure that cannot be verified is removed.
+A chat assistant for a company's own files. It answers work questions with any model provider, hosted or local. The
+figures in an answer are checked by code against the cell, page or formula they came from and link to it, and a figure
+that fails is removed. A few kinds of number are not checked, such as one the question itself gave; the product's
+README lists them.
 
 ## It starts empty
 
 The image holds no files, formulas, kernels, people or keys. The first start makes an empty company on the mounted
 volume. Its admin then signs in on the page, uploads files and adds people; formulas and kernels are proposed in the
-chat and approved there. Later starts serve the same company.
+chat or loaded on the admin page, `/admin`. Later starts serve the same company.
 
 ## Run it
 
@@ -30,7 +32,7 @@ Nothing is baked in, and the pack holds no credentials.
 | `KHARNESS_ADMIN_TOKEN_SHA256` | none | the sha256 of the first admin's token; needed at every start |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` | none | one is enough; a provider without its key is skipped |
 | `LOCAL_MODEL`, `LOCAL_MODEL_URL` | none | a model on the company's own machines, for every data class, and its OpenAI-compatible address as the container reaches it; set both or neither. Read at the first start only: later, change `company/harness.json` on the volume |
-| `KHARNESS_HOME` | `/var/lib/kharness` | the mounted volume: config, data and everything the server writes |
+| `KHARNESS_HOME` | `/var/lib/kharness` | the mounted volume: config, data and everything the server writes. A folder mounted in its place must belong to user 10001 |
 | `PORT` | `8080` | the port it serves |
 
 `/api/health` says the server is up. `/api/ready` says a model can be called; without any key or local model it is 503.

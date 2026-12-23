@@ -208,7 +208,7 @@ def test_a_backup_waits_for_a_change_of_several_files(tmp_path, deployment, monk
         return original(*args)
 
     running = []
-    where, name = {"upload": (h.catalogue, "ingest"), "save": (h.kernels, "dump")}[change]
+    where, name = {"upload": (h.catalogue, "place"), "save": (h.kernels, "dump")}[change]
     original = getattr(where, name)
     monkeypatch.setattr(where, name, halfway)
     with ThreadPoolExecutor(1) as pool:
@@ -224,17 +224,68 @@ def test_a_backup_waits_for_a_change_of_several_files(tmp_path, deployment, monk
     assert got == (target.read_bytes(), "confidential" if change == "upload" else "restricted")
 
 
+@pytest.mark.parametrize("change", ["a deleted file", "a disabled person"])
+def test_a_backup_holds_all_of_a_change_or_none_of_it(tmp_path, deployment, monkeypatch, change):
+    h, _ = used(deployment)
+    lea, omar = h.settings.users["lea"], h.settings.users["omar"]
+    fid = h.catalogue.file_id_for("uploads/lea/n.csv")
+    file, chats = h.state_dir / "uploads" / "lea" / "n.csv", h.state_dir / "conversations"
+    assert file.exists() and len(list(chats.iterdir())) == 1
+    waited, running = [], []
+
+    def halfway(*args):  # the rule is gone, or the person is out, and the file or the chats are still there
+        running.append(pool.submit(write_backup, h.state_dir, tmp_path / "b.tar.gz", "Enterprise"))
+        waited.append(wait(running, 0.3).not_done)
+        return original(*args)
+
+    where, name = (h.catalogue, "remove") if change == "a deleted file" else (h.conversations, "end_all")
+    original = getattr(where, name)
+    monkeypatch.setattr(where, name, halfway)
+    with ThreadPoolExecutor(1) as pool:
+        if change == "a deleted file":
+            h.delete_file(lea, fid)
+        else:
+            h.people.change(omar, "lea", disabled=True)
+        running[0].result()
+    assert waited[0]
+    restore_backup(tmp_path / "b.tar.gz", tmp_path / "s", "Enterprise")
+    restored = contents(tmp_path / "s")
+    assert ("uploads/lea/n.csv" in restored) is (change != "a deleted file")
+    assert any(name.startswith("conversations/") for name in restored) is (change == "a deleted file")
+
+
+def test_a_chat_keeps_its_last_use_and_ends_at_a_full_line(tmp_path, deployment):
+    h, _ = used(deployment)
+    h.conversations.record("lea", "c0", "Older?", "Yes.", ["internal"])
+    [older, newer] = sorted((h.state_dir / "conversations").iterdir(), key=lambda p: b'"c1"' in p.read_bytes())
+    os.utime(older, (1_800_000_000, 1_800_000_000.25))
+    os.utime(newer, (1_800_000_100, 1_800_000_100.5))
+    whole = newer.read_bytes()
+    with newer.open("ab") as fh:
+        fh.write(b'{"question": "half a li')  # a turn on its way to the disk
+    os.utime(newer, (1_800_000_100, 1_800_000_100.5))
+    (h.state_dir / "uploads" / "lea" / ".incoming-1.csv").write_bytes(b"a,b\n")  # an upload still being read
+    (h.state_dir / "uploads" / "lea" / "last.csv").write_bytes(b"a,b\n1,2")  # no line end: that is how it is
+    write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise")
+    restore_backup(tmp_path / "b.tar.gz", tmp_path / "s", "Enterprise")
+    chats = tmp_path / "s" / "conversations"
+    assert (chats / newer.name).read_bytes() == whole
+    assert [(chats / p.name).stat().st_mtime for p in (older, newer)] == [1_800_000_000.25, 1_800_000_100.5]
+    assert sorted(p.name for p in (tmp_path / "s" / "uploads" / "lea").iterdir()) == ["last.csv", "n.csv"]
+    assert (tmp_path / "s" / "uploads" / "lea" / "last.csv").read_bytes() == b"a,b\n1,2"
+
+
 def test_a_backup_never_holds_half_an_upload(tmp_path, deployment):
     h, _ = used(deployment)
     lea, stop = h.settings.users["lea"], threading.Event()
-    texts = [bytes([65 + n]) * 3_000_000 for n in range(2)]
+    texts = [(bytes([65 + n]) * 99 + b"\n") * 30_000 for n in range(2)]
 
     def work():
         while not stop.is_set():
             for text in texts:
-                h.upload(lea, "big.bin", text, [], "internal")
+                h.upload(lea, "big.txt", text, [], "internal")
 
-    h.upload(lea, "big.bin", texts[0], [], "internal")
+    h.upload(lea, "big.txt", texts[0], [], "internal")
     with ThreadPoolExecutor(1) as pool:
         busy = pool.submit(work)
         try:
@@ -245,7 +296,7 @@ def test_a_backup_never_holds_half_an_upload(tmp_path, deployment):
         busy.result()
     for n in range(6):
         restore_backup(tmp_path / f"{n}.tar.gz", tmp_path / f"s{n}", "Enterprise")
-        assert (tmp_path / f"s{n}" / "uploads" / "lea" / "big.bin").read_bytes() in texts
+        assert (tmp_path / f"s{n}" / "uploads" / "lea" / "big.txt").read_bytes() in texts
 
 
 @pytest.mark.parametrize("failure", [OSError(errno.ENOLCK, "no locks"), OSError(errno.EIO, "disk")])
@@ -453,7 +504,7 @@ def test_a_damaged_or_foreign_archive_restores_nothing(tmp_path, deployment, dam
 @pytest.mark.parametrize("at", [0.2, 0.5, 0.8])
 def test_damaged_bytes_anywhere_restore_nothing_and_a_good_archive_still_can(tmp_path, deployment, at):
     h, _ = used(deployment)
-    h.upload(h.settings.users["lea"], "r.bin", os.urandom(200_000) + b"abc" * 100_000, [], "internal")
+    (h.state_dir / "uploads" / "lea" / "r.pdf").write_bytes(os.urandom(200_000) + b"abc" * 100_000)
     archive, bad = tmp_path / "b.tar.gz", tmp_path / "bad.tar.gz"
     write_backup(h.state_dir, archive, "Enterprise")
     data = archive.read_bytes()

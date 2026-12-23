@@ -174,6 +174,16 @@ def test_the_first_start_makes_the_company_and_every_start_serves_it(tmp_path, l
     assert [p.name for p in (home / "company").iterdir()] == ["harness.json"]
 
 
+def test_a_company_folder_with_no_config_is_never_built_into(tmp_path):
+    home = tmp_path / "home"
+    (home / "company").mkdir(parents=True)
+    (home / "company" / "kept.txt").touch()
+    env = {"KHARNESS_HOME": str(home), "CALLS": str(tmp_path / "calls"), "PATH": stand_in(tmp_path, WRITES_DOWN)}
+    done = run_script("entrypoint.sh", tmp_path, **env, **FIRST)
+    assert done.returncode != 0 and "company" in done.stderr
+    assert [p.name for p in (home / "company").iterdir()] == ["kept.txt"]
+
+
 @pytest.mark.parametrize("missing", [*sorted(FIRST), *sorted(LOCAL)])
 def test_a_first_start_says_what_is_missing_and_makes_nothing(tmp_path, missing):
     env = {k: v for k, v in (FIRST | LOCAL).items() if k != missing}

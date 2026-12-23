@@ -22,15 +22,18 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .catalogue import CatalogueEntry
 from .config import Name
 from .drawings import DrawingError, VisionNotConfigured, read_catalogue_drawing
 from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
+from .knowledge import KERNEL_LAYERS, export
 from .people import PeopleError
-from .types import PolicyError, ProviderError
+from .types import NotAllowedError, PolicyError, ProviderError
 
 UI = Path(__file__).parent / "ui" / "index.html"
+ADMIN_UI = UI.with_name("admin.html")
 log = logging.getLogger("kharness.api")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _INLINE = re.compile(r"<(script|style)>(.*?)</\1>", re.S)
@@ -82,6 +85,26 @@ class DrawingBody(BaseModel):
     page: Annotated[int, Field(ge=1)]
     zone: Annotated[list[float], Field(min_length=4, max_length=4)]
     name: Annotated[str, Field(min_length=1, max_length=200)]
+
+
+class FileAccessBody(BaseModel):
+    """The whole new access of an uploaded file: `share_groups` replaces the groups it was shared with."""
+
+    data_class: str
+    share_groups: list[Annotated[str, Field(min_length=1, max_length=64)]]
+
+
+@contextmanager
+def file_errors() -> Iterator[None]:
+    """Map what a change to a file may raise to an HTTP status."""
+    try:
+        yield
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except NotAllowedError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 class NewUserBody(BaseModel):
@@ -137,6 +160,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     app = FastAPI(title="Universal Kernel Harness")
     limiter = limiter or RateLimiter(harness.limits.rate_limit_per_minute)
     csp = content_security_policy(UI.read_text(encoding="utf-8"))
+    admin_csp = content_security_policy(ADMIN_UI.read_text(encoding="utf-8"))
 
     @app.middleware("http")
     async def access_log(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -168,7 +192,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             level = logging.WARNING  # 502/503: a provider or readiness problem, not a crash
         log.log(level, "request", extra=fields)
         response.headers["X-Request-ID"] = rid
-        response.headers.update(security_headers(request, csp))
+        response.headers.update(security_headers(request, admin_csp if request.url.path == "/admin" else csp))
         return response
 
     def user(request: Request, authorization: str = Header(default="")) -> User:
@@ -197,6 +221,11 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(UI)
+
+    @app.get("/admin")
+    def admin_page() -> FileResponse:
+        """The admin's page. It holds no data: every call it makes needs an admin's token."""
+        return FileResponse(ADMIN_UI)
 
     def signed_in(authorization: str = Header(default="")) -> User | None:
         """The caller when a valid token came with the request, else None (no error: the route is public)."""
@@ -245,31 +274,67 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.get("/api/files")
     def files(u: User = Depends(user)) -> list[dict]:
         ids = harness.catalogue.permitted(u.id, u.groups, u.admin)
-        out = [asdict(harness.catalogue.entry(i)) for i in ids]
-        for e in out:
-            e.pop("readers", None)
-            e["version"] = e["version"][:12]
-        return sorted(out, key=lambda e: e["path"])
+        out = []
+        for entry in harness.catalogue.entries_for(ids):
+            mine = harness.may_change(u, entry)
+            e = asdict(entry) | {"version": entry.version[:12], "can_change": mine}
+            e.pop("readers")
+            if mine:  # who a file is shared with is shown only to those who may change it
+                e["share_groups"] = [r.removeprefix("group:") for r in entry.readers if r.startswith("group:")]
+            out.append(e)
+        return out
 
+    def read_capped(file: UploadFile) -> bytes:
+        cap = harness.limits.max_upload_bytes
+        data = file.file.read(cap + 1)
+        if len(data) > cap:
+            raise HTTPException(413, f"file is larger than {cap} bytes")
+        return data
+
+    def stored(result: tuple[CatalogueEntry | None, str | None]) -> dict:
+        entry, failure = result
+        if entry is None:
+            raise HTTPException(422, failure or "file could not be ingested")
+        return {
+            "file_id": entry.file_id,
+            "path": entry.path,
+            "sheets": entry.sheets,
+            "summary": entry.summary[:300],
+            "warnings": entry.warnings,
+        }
+
+    # plain functions, so reading a large file runs on a worker thread and the server keeps answering others
     @app.post("/api/files")
-    async def upload(
+    def upload(
         file: Annotated[UploadFile, File()],
         data_class: Annotated[str, Form()] = "internal",
         share_groups: Annotated[str, Form()] = "",
         u: User = Depends(rate_limited),
     ) -> dict:
-        cap = harness.limits.max_upload_bytes
-        data = await file.read(cap + 1)
-        if len(data) > cap:
-            raise HTTPException(413, f"file is larger than {cap} bytes")
+        data = read_capped(file)
         groups = [g.strip() for g in share_groups.split(",") if g.strip()]
         try:
-            entry, failure = harness.upload(u, file.filename or "", data, groups, data_class)
+            return stored(harness.upload(u, file.filename or "", data, groups, data_class))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
-        if entry is None:
-            raise HTTPException(422, failure or "file could not be ingested")
-        return {"file_id": entry.file_id, "path": entry.path, "sheets": entry.sheets, "summary": entry.summary[:300]}
+
+    @app.put("/api/files/{file_id}")
+    def replace_file(file_id: str, file: Annotated[UploadFile, File()], u: User = Depends(rate_limited)) -> dict:
+        """New content for an uploaded file; its name, sharing and data class stay."""
+        with file_errors():
+            return stored(harness.replace_file(u, file_id, read_capped(file)))
+
+    @app.patch("/api/files/{file_id}")
+    def change_file_access(file_id: str, body: FileAccessBody, u: User = Depends(user)) -> dict:
+        with file_errors():
+            e = harness.set_file_access(u, file_id, body.share_groups, body.data_class)
+        return {"file_id": e.file_id, "path": e.path, "data_class": e.data_class, "share_groups": body.share_groups}
+
+    @app.delete("/api/files/{file_id}")
+    def delete_file(file_id: str, u: User = Depends(user)) -> dict:
+        with file_errors():
+            e = harness.delete_file(u, file_id)
+        return {"deleted": e.path}
 
     @app.get("/api/kernels")
     def kernels(u: User = Depends(user)) -> dict:
@@ -308,23 +373,17 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.post("/api/kernels/{name}/approve")
     def approve_kernel(name: str, u: User = Depends(user)) -> dict:
         try:
-            k = harness.kernels.approve("user", name, u.id, u.id)
+            k = harness.approve_kernel(u, name)
         except KernelError as exc:
             raise HTTPException(400, str(exc)) from None
-        harness.save_state()
-        harness.audit.append(
-            "kernel_approved", {"user": u.id, "kernel": name, "version": k.version, "hash": k.approval_hash}
-        )
         return {"name": k.name, "version": k.version, "approval_hash": k.approval_hash}
 
     @app.post("/api/kernels/{name}/retire")
     def retire_kernel(name: str, u: User = Depends(user)) -> dict:
         try:
-            k = harness.kernels.retire(name, u.id)
+            k = harness.retire_kernel(u, name)
         except KernelError as exc:
             raise HTTPException(400, str(exc)) from None
-        harness.save_state()
-        harness.audit.append("kernel_retired", {"user": u.id, "kernel": name})
         return {"name": k.name, "status": k.status}
 
     @app.get("/api/formulas")
@@ -365,6 +424,51 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from None
         return {"name": f.qualified, "version": f.version, "status": f.status, "kernels_flagged": flagged}
 
+    @app.get("/api/admin/knowledge")
+    def knowledge_list(u: User = Depends(admin)) -> dict:
+        """Every enterprise formula, and every domain and enterprise kernel, in full and in any status."""
+        return {
+            "formulas": [f.to_dict() for f in harness.registry.enterprise()],
+            "kernels": [k.to_dict() for k in harness.kernels.all() if k.layer in KERNEL_LAYERS],
+        }
+
+    @app.get("/api/admin/knowledge/export")
+    def knowledge_export(u: User = Depends(admin)) -> JSONResponse:
+        """What is published now, as one file that `POST /api/admin/knowledge` takes."""
+        name = 'attachment; filename="formulas-and-kernels.json"'
+        return JSONResponse(export(harness.registry, harness.kernels), headers={"Content-Disposition": name})
+
+    @app.post("/api/admin/knowledge")
+    def load_knowledge(
+        files: Annotated[list[UploadFile], File()],
+        publish: Annotated[bool, Form()] = False,
+        u: User = Depends(admin),
+    ) -> dict:
+        """Check files of formulas and kernels; with `publish`, put them in use when nothing in them is wrong."""
+        left = harness.limits.max_upload_bytes
+        given = []
+        for f in files:
+            data = f.file.read(left + 1)
+            left -= len(data)
+            if left < 0:
+                raise HTTPException(413, f"the files are larger than {harness.limits.max_upload_bytes} bytes together")
+            given.append((f.filename or "file", data))
+        return harness.load_knowledge(u, given, publish)
+
+    @app.post("/api/admin/formulas/{name}/withdraw")
+    def withdraw_formula(name: str, u: User = Depends(admin)) -> dict:
+        try:
+            return harness.withdraw_formula(u, name)
+        except FormulaError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post("/api/admin/kernels/{layer}/{name}/withdraw")
+    def withdraw_kernel(layer: str, name: str, u: User = Depends(admin)) -> dict:
+        try:
+            return harness.withdraw_kernel(u, layer, name)
+        except KernelError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.post("/api/ask")
     def ask(body: AskBody, u: User = Depends(rate_limited)) -> dict:
         if len(body.question) > harness.limits.max_question_chars:
@@ -389,6 +493,20 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
         return {
             scope: [n.view() for n in harness.notes(u.id, conversation_id, (scope,))] for scope in ("permanent", "chat")
         }
+
+    @app.get("/api/conversations")
+    def conversations(u: User = Depends(user)) -> list[dict]:
+        """The signed-in user's own chats, last used first."""
+        return harness.conversations.listing(u.id)
+
+    @app.get("/api/conversations/{conversation_id}")
+    def conversation(conversation_id: Annotated[str, PathParam(**CONVERSATION_ID)], u: User = Depends(user)) -> dict:
+        """One of the user's own chats, every turn as they saw it. An answer that rests on a file they may no longer
+        read comes back as `"hidden": true` with its question only."""
+        chat = harness.transcript(u, conversation_id)
+        if chat is None:
+            raise HTTPException(404, "no such chat")
+        return chat
 
     @app.delete("/api/conversations/{conversation_id}")
     def end_conversation(
@@ -418,7 +536,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
 
     @app.get("/api/audit")
     def audit(u: User = Depends(user)) -> list[dict]:
-        return harness.audit.tail(30, None if u.admin else u.id)
+        return harness.audit_view(u)
 
     @contextmanager
     def people_errors() -> Iterator[None]:
@@ -483,6 +601,9 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             "parse_failures": harness.catalogue.failure_list(),
             "files_without_permission_rule": sorted(harness.catalogue.unmatched),
             "pending_formula_reviews": pending,
+            "suspended_formulas": [
+                {"name": f.qualified, "note": f.review_note} for f in harness.registry.all() if f.status == "suspended"
+            ],
             "flagged_kernels": flagged,
             "versions": harness.versions(),
         }
