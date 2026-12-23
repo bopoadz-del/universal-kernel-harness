@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Set-up
+- `kharness init` starts a new, empty company: config, data folder and first admin.
+- `kharness backup` and `kharness restore` archive the state directory and bring it back, every file checked.
+
 ### Added
 - An admin page at `/admin`: load formulas and kernels from files, review near-duplicates, see what needs attention,
   withdraw a formula or kernel, and download everything published. Until now kernels could only ship with a deployment.

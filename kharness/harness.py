@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from . import knowledge
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
+from .backup import STAGE
 from .catalogue import (
     UPLOADS,
     Catalogue,
@@ -46,13 +47,13 @@ from .config import (
     resolve_token_hash,
 )
 from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
-from .history import ConversationStore
+from .history import CHATS, ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
 from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .people import People, User, hash_token, read_saved
 from .router import ModelProfile, ModelRouter
-from .state import read_state, write_states
+from .state import read_state, state_lock, write_states
 from .types import NotAllowedError, PolicyError
 
 log = logging.getLogger("kharness")
@@ -126,6 +127,11 @@ class Harness:
         self.state_dir = Path(settings.state_dir).resolve()
         self.uploads_dir = self.state_dir / "uploads"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        if (self.state_dir / STAGE).exists():
+            raise ConfigError(
+                f"a restore into {self.state_dir} was cut short, so its state is not whole; move the directory aside "
+                "and restore the backup again"
+            )
         self._lock = threading.RLock()  # re-entrant: save_state writes the drafts too
         self.audit = AuditLog(self.state_dir / "audit.jsonl")
         # the config's users with what an admin changed at run time: from here on `settings.users` is who may sign in
@@ -177,7 +183,7 @@ class Harness:
             )
             self.audit.append("notebooks_under_other_project", {"project": old, "count": count})
         self.conversations = ConversationStore(
-            self.state_dir / "conversations",
+            self.state_dir / CHATS,
             lim.max_history_turns,
             lim.max_conversations_per_user,
             lim.conversation_ttl_seconds,
@@ -196,6 +202,7 @@ class Harness:
         self.save_state()
         self.catalogue.clear_incoming()
         self.catalogue.ingest_all()
+        self.people.save()
         # the drawing reader's declared vision model (None: not configured) and the HTTP client it is called with
         self.vision: VisionSpec | None = None
         self.http_client: httpx.Client | None = None
@@ -237,7 +244,7 @@ class Harness:
 
     def save_state(self) -> None:
         """Save the formulas, kernels, permission rules and drafts together: all of them, or on an error none."""
-        with self._lock:
+        with self._lock, state_lock(self.state_dir):
             write_states(
                 [
                     (self.state_dir / "formulas.json", "formulas", self.registry.dump()),
@@ -445,7 +452,7 @@ class Harness:
 
     def delete_file(self, user: User, file_id: str) -> CatalogueEntry:
         """Delete an uploaded file for everyone. Only its owner or an admin may; shipped files are never deleted."""
-        with self._lock:
+        with self._lock, state_lock(self.state_dir):
             path = self._own_upload(user, file_id).path
             rule = self.manifest.access_for(path)
             self._save_rule(path, None)
@@ -508,7 +515,8 @@ class Harness:
         """Read an upload, then put it in place of whatever is there; `access` None keeps the current access."""
         record: dict[str, Any] = {"user": user.id, "path": rel}
         try:
-            with self.catalogue.receive(rel, data) as (pf, incoming), self._lock:
+            # a backup gets the file and its rule together, or neither
+            with self.catalogue.receive(rel, data) as (pf, incoming), self._lock, state_lock(self.state_dir):
                 previous = next(iter(self.catalogue.entries_for([pf.file_id])), None)
                 if access is None and previous is None:
                     raise LookupError("no such file")  # deleted while its replacement was read

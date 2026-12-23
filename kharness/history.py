@@ -30,6 +30,7 @@ from .types import Message
 log = logging.getLogger("kharness.history")
 SCHEMA_VERSION = 1
 TITLE_CHARS = 80
+CHATS = "conversations"  # their folder in the state directory
 
 
 def _json_line(d: dict) -> str:

@@ -18,6 +18,7 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 | `kharness/kernels.py` | Domain, enterprise and user kernels: plain data, worked examples re-run by code, approval hash, layer precedence, merge and retirement candidates. A kernel whose examples stop passing after a formula changes is flagged (un-approved). |
 | `kharness/catalogue.py` | Ingest CSV, TSV, XLSX, PDF, TXT, MD and JSON once, with a pointer on every cell and paragraph; permissions from the company's manifest; unknown data classes rejected; parse failures listed. |
 | `kharness/sandbox.py` | Per-session read-only tools over the user's permitted files only; records every value shown to the model. `grep` patterns are capped at 300 characters and each search at 2 seconds, so a pathological regex returns a tool error instead of stalling the server. |
+| `kharness/company.py`, `kharness/backup.py` | Start an empty company; back up and restore the state directory. |
 | `kharness/people.py` | Who may sign in: the config's users, and the people, groups and tokens an admin changes at run time (`users.json` in the state directory; token hashes only). |
 | `kharness/orchestrator.py` | The model loop, tools (arguments validated against their schemas), workers in parallel, round/token/time budgets, a scope check that fails closed (one retry, then the question is declined). |
 | `kharness/exitchecks.py` | Verifies the figures in the answer (digits, thousands separators, scale words and letters at full magnitude, number words, negatives, currency and unit adjacency, ratios stated as percents, tables) against the values the session actually read, and that the user may still read the cited file; an unknown word next to a figure makes it unverifiable. Details in [What the exit check verifies](#what-the-exit-check-verifies). |
@@ -26,6 +27,17 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 | `kharness/config.py` | The config schema (pydantic, strict). |
 | `kharness/state.py` | Versioned, atomically written state files with migrations. |
 | `kharness/api.py`, `kharness/ui/` | HTTP API and the web UI. |
+
+## Start a new company
+
+```
+pip install .                                    # or use the image; see below for the pinned install
+kharness init my-company --name "<the company's name>"
+export ANTHROPIC_API_KEY=...                     # or OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY
+kharness serve --config my-company/harness.json
+```
+
+`init` writes a config, an empty data folder and the first admin, and prints the admin's token once. Nothing else is in it: no files, no formulas, no kernels, no people. Sign in with the token, upload files, add people. `--scope` says what may be asked, `--admin` names the first admin, and `--local-model <model>` with `--local-url` adds a model on your own machines, which may read every data class. A hosted model without its key is skipped. The BOQ example below is a filled deployment to try things on; it is no part of a new company.
 
 ## Run it locally
 
@@ -61,6 +73,8 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 | Command | Does |
 | --- | --- |
 | `kharness serve` | API and web UI (JSON logs on stderr) |
+| `kharness init FOLDER --name N` | starts a new, empty company in a new folder (above) |
+| `kharness backup --out F.tar.gz`, `kharness restore --from F.tar.gz` | archives the state directory, also while the server runs; fills an empty state directory from an archive after checking every file ([runbook](docs/RUNBOOK.md#back-up-and-restore)) |
 | `kharness token` | a new user token and its sha256 for the config |
 | `kharness check-config [--require-provider]` | validates a config; exit 2 on an invalid config, 3 when `--require-provider` and no orchestrator model has a key |
 | `kharness smoke --question ...` | one real question through the configured models; fails if the exit check removed any figure or the answer cites no source |
