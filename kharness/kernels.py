@@ -7,13 +7,13 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .formulas import Formula, FormulaError, FormulaRegistry, Number, known_fields, locked
+from .formulas import Changes, FormulaError, FormulaRegistry, Number, known_fields, locked
 
 LAYERS = ("domain", "enterprise", "user")
 LAYER_RANK = {"user": 0, "enterprise": 1, "domain": 2}  # higher wins
@@ -142,11 +142,12 @@ class KernelStore:
         self._kernels: dict[tuple[str, str | None, str], Kernel] = {}
         # called with the kernels a re-verify flagged, and the formula change that caused it
         self.on_flagged: list[Callable[[list[Kernel], str], None]] = []
-        registry.listeners.append(self._formula_changed)
+        registry.listeners.append(self._formulas_changed)
 
-    def _formula_changed(self, f: Formula, event: str) -> None:
+    def _formulas_changed(self, changes: Changes) -> None:
         """Any saved, reviewed or suspended formula re-verifies every approved kernel whose examples depend on it."""
-        self.reverify(self.registry.dependents(f.qualified), cause=f"{f.qualified} v{f.version} {event}")
+        events = {f.qualified: f"{f.qualified} v{f.version} {event}" for f, event in changes}
+        self.reverify(self.registry.dependents(events), "; ".join(events.values()), events)
 
     def key(self, k: Kernel) -> tuple[str, str | None, str]:
         return (k.layer, k.owner if k.layer == "user" else None, k.name)
@@ -225,8 +226,12 @@ class KernelStore:
         return k
 
     @locked
-    def reverify(self, formulas: set[str] | None = None, cause: str = "re-verify") -> list[Kernel]:
+    def reverify(
+        self, formulas: set[str] | None = None, cause: str = "re-verify", events: Mapping[str, str] | None = None
+    ) -> list[Kernel]:
         """Re-run the worked examples of approved kernels (only those using `formulas`, when given).
+
+        `events` says what happened to each changed formula; a kernel's note names only the ones it needs.
 
         A kernel whose example no longer reproduces loses its approval (status "flagged", hidden from the model)
         until its owner fixes and re-approves it.
@@ -240,7 +245,9 @@ class KernelStore:
             failures = self.verify_examples(k)
             if failures:
                 k.status = "flagged"
-                k.flag_note = f"{cause}: " + "; ".join(failures)
+                needed = self.registry.needs(e.formula for e in k.examples)
+                why = ", ".join(event for name, event in (events or {}).items() if name in needed)
+                k.flag_note = f"{why or cause}: " + "; ".join(failures)
                 flagged.append(k)
         if flagged:
             for fn in list(self.on_flagged):

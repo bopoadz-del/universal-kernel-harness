@@ -352,18 +352,27 @@ class Harness:
         did = new_draft_id()
         with self._lock:
             self.drafts[did] = (user_id, f)
-            self._save_drafts()
+            try:
+                self._save_drafts()
+            except BaseException:
+                del self.drafts[did]
+                raise
         return did
 
     def approve_formula_draft(self, user: User, draft_id: str) -> Formula:
-        if draft_id not in self.drafts:
-            raise KeyError(draft_id)
-        owner, f = self.drafts[draft_id]
-        if owner != user.id:
-            raise PermissionError("only the owner can approve this draft")
-        saved = self.registry.save(f)
-        del self.drafts[draft_id]
-        self.save_state()
+        with self._lock:
+            if draft_id not in self.drafts:
+                raise KeyError(draft_id)
+            owner, draft = self.drafts[draft_id]
+            if owner != user.id:
+                raise PermissionError("only the owner can approve this draft")
+            before = self.drafts
+            self.drafts = {d: kept for d, kept in before.items() if d != draft_id}
+            try:
+                saved = self._change(lambda f, _: f.save(Formula.from_dict(draft.to_dict())))
+            except BaseException:
+                self.drafts = before
+                raise
         self.audit.append(
             "formula_saved",
             {"user": user.id, "formula": saved.qualified, "version": saved.version, "status": saved.status},
@@ -424,6 +433,19 @@ class Harness:
             self._kernels_flagged(flagged, f"published by {admin.id}")
         return out
 
+    def _change[T](self, change: Callable[[FormulaRegistry, KernelStore], T]) -> T:
+        """Make a change on copies of the formulas and kernels and put them in place saved, or not at all."""
+        flagged: list[tuple[list[Kernel], str]] = []
+        with self._lock, self.registry.lock:
+            trial = self.registry.copy()
+            store = self.kernels.copy(trial)
+            store.on_flagged.append(lambda kernels, cause: flagged.append((kernels, cause)))
+            result = change(trial, store)
+            self._replace(trial, store)
+        for kernels, cause in flagged:
+            self._kernels_flagged(kernels, cause)
+        return result
+
     def _replace(self, registry: FormulaRegistry, kernels: KernelStore) -> None:
         """Put changed copies of the formulas and kernels in place and save them; not saved, nothing changes."""
         old_formulas, old_kernels = self.registry.adopt(registry), self.kernels.adopt(kernels)
@@ -457,10 +479,21 @@ class Harness:
         return result
 
     def review_formula(self, admin: User, qualified: str, approved: bool) -> Formula:
-        f = self.registry.clear_review(qualified, approved, admin.id)
-        self.save_state()
+        f = self._change(lambda formulas, _: formulas.clear_review(qualified, approved, admin.id))
         self.audit.append("formula_reviewed", {"user": admin.id, "formula": f.qualified, "status": f.status})
         return f
+
+    # ---------- a user's own kernels ----------
+    def approve_kernel(self, user: User, name: str) -> Kernel:
+        k = self._change(lambda _, kernels: kernels.approve("user", name, user.id, user.id))
+        record = {"user": user.id, "kernel": name, "version": k.version, "hash": k.approval_hash}
+        self.audit.append("kernel_approved", record)
+        return k
+
+    def retire_kernel(self, user: User, name: str) -> Kernel:
+        k = self._change(lambda _, kernels: kernels.retire(name, user.id))
+        self.audit.append("kernel_retired", {"user": user.id, "kernel": name})
+        return k
 
 
 class SeedError(ConfigError):

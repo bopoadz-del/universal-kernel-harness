@@ -84,7 +84,7 @@ const acts={approve:f=>decide(f,true),reject:f=>decide(f,false),
 withdrawFormula:n=>confirm('Withdraw the formula '+n+'?')&&post('/api/admin/formulas/'+encodeURIComponent(n)+'/withdraw'),
 withdrawKernel:n=>confirm('Withdraw the kernel '+n+'?')&&post('/api/admin/kernels/'+n.split('/').map(encodeURIComponent).join('/')+'/withdraw')};
 document.addEventListener('click',async e=>{const b=e.target.closest('button[data-act]');if(!b||!Object.hasOwn(acts,b.dataset.act))return;
-try{const r=await acts[b.dataset.act](b.dataset.arg);if(r){notice(['Done.',...(r.withdrawn?effects(r):[])].join(' '),false);await load()}}catch(err){notice(err.message,true)}});
+try{const r=await acts[b.dataset.act](b.dataset.arg);if(r){notice([r.status==='pending_review'?'Approved for the company formula shown. It takes the same inputs as another one, so it still waits: compare them below.':'Done.',...(r.withdrawn?effects(r):[])].join(' '),false);await load()}}catch(err){notice(err.message,true)}});
 $('download').onclick=async()=>{try{const d=await api('/api/admin/knowledge/export');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));a.download='formulas-and-kernels.json';a.click();URL.revokeObjectURL(a.href)}catch(err){notice(err.message,true)}};
 (async()=>{if(!token){notice('Sign in on the chat page first, then open this page again.',true);return}
 try{const me=await api('/api/me');$('who').textContent=me.name;$('ent').textContent=me.enterprise+' · admin';if(!me.admin){notice('This page is for admins only.',true);return}$('page').hidden=false;await load()}catch(e){notice(e.message,true)}})();

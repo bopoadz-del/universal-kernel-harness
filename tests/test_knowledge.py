@@ -261,6 +261,49 @@ def test_a_saved_formula_that_no_longer_passes_is_suspended_and_shown_not_fatal(
         h.registry.call("enterprise.inner", {"x": {"value": 1, "unit": "n"}}, "sara")
 
 
+def propose_own_kernel(h, name, calls, at_one):
+    own = kernel(name, "inner", at_one)
+    own["examples"][0]["formula"] = calls
+    return h.kernels.propose(knowledge.kernel_from_draft(own, "user", "sara", "sara"))
+
+
+def approve_own_kernel(h, *args):
+    return h.approve_kernel(h.settings.users["sara"], propose_own_kernel(h, *args).name)
+
+
+def test_formulas_corrected_together_stop_only_what_no_longer_works_with_all_of_them(deployment):
+    c, h, _ = client(deployment)
+    load(c, [INNER, OUTER, JOB])
+    approve_own_kernel(h, "own", "enterprise.outer", 3)
+    approve_mine(h, formula("mine", "enterprise.outer(x=x)", 3, inputs=EACH))
+    before = state(h)
+    # in between, outer gives 201: nobody ever sees that
+    together = [formula("inner", "x * 200", 200), formula("outer", "enterprise.inner(x=x) / 100 + 1", 3)]
+    r = load(c, [*together, JOB]).json()
+    assert r["published"] and r["kernels_flagged"] == [] and r["user_formulas_stopped"] == []
+    assert [i["change"] for i in r["items"]] == ["changed", "changed", "unchanged"]
+    assert state(h)[1] == before[1] and h.registry.get("user.sara.mine").status == "active"
+    worse = [formula("inner", "x * 3", 3), formula("outer", "enterprise.inner(x=x) + 1", 4), formula("free", "x", 1)]
+    r = load(c, worse).json()
+    assert r["user_formulas_stopped"] == ["user.sara.mine"]
+    assert [(k["name"], k["note"]) for k in r["kernels_flagged"]] == [
+        (
+            name,
+            "enterprise.inner v3 saved, enterprise.outer v3 saved: enterprise.outer {'x': 1}: expected 3, got 4.0",
+        )
+        for name in ("job", "own")
+    ]
+
+
+def test_a_load_compares_each_waiting_formula_with_each_company_one_once(deployment, monkeypatch):
+    c, h, _ = client(deployment)
+    approve_mine(h, *[formula(f"mine{n}", f"x * {n}.5", n + 0.5) for n in range(3)])
+    compared, real = [], FormulaRegistry._compare
+    monkeypatch.setattr(FormulaRegistry, "_compare", lambda r, f, e: compared.append((f.name, e.name)) or real(r, f, e))
+    assert load(c, [formula(f"f{n}", f"x * {n}", n) for n in range(4)]).json()["published"]
+    assert sorted(compared) == [(f"mine{n}", f"f{m}") for n in range(3) for m in range(4)]
+
+
 def test_a_users_formula_stops_when_the_company_one_it_needs_changes(deployment):
     c, h, _ = client(deployment)
     load(c, INNER)
@@ -296,10 +339,7 @@ def test_the_check_lists_every_user_formula_that_stops_down_the_chain(deployment
 def test_a_users_formula_close_to_a_newly_published_one_waits_for_review_once(deployment):
     c, h, _ = client(deployment)
     approve_mine(h, formula("mine", "x * 2.1", 2.1), formula("calls", "user.sara.mine(x=x)", 2.1, inputs=EACH))
-    own = kernel("own", "inner", 2.1)
-    own["examples"][0]["formula"] = "user.sara.mine"
-    h.kernels.propose(knowledge.kernel_from_draft(own, "user", "sara", "sara"))
-    h.kernels.approve("user", "own", "sara", "sara")
+    approve_own_kernel(h, "own", "user.sara.mine", 2.1)
     r = load(c, INNER).json()
     assert r["user_formulas_stopped"] == ["user.sara.mine", "user.sara.calls"]
     assert [(k["name"], k["owner"]) for k in r["kernels_flagged"]] == [("own", "sara")]
@@ -373,15 +413,38 @@ def test_a_new_version_of_a_users_formula_stops_the_ones_it_breaks_at_once(deplo
     load(c, INNER)
     chain = [("mine", "x * 2", 2), ("calls", "user.sara.mine(x=x)", 2), ("calls_calls", "user.sara.calls(x=x) + 1", 3)]
     approve_mine(h, *[formula(*f, inputs=EACH) for f in chain], formula("free", "x", 1, inputs=EACH))
-    seen = []
-    h.registry.listeners.append(lambda f, event: seen.append((f.qualified, event)))
+    approve_own_kernel(h, "own", "user.sara.calls_calls", 3)
     approve_mine(h, again or formula("mine", "x * 3", 3, inputs=EACH))
     stopped = ["user.sara.calls", "user.sara.calls_calls"]
-    assert [q for q, event in seen if event == "suspended"] == stopped
+    assert h.kernels.find(("user", "sara", "own")).status == "flagged"
+    [entry] = [e["record"] for e in h.audit.tail(20) if e["kind"] == "kernels_flagged"]
+    assert entry["kernels"][0]["note"].startswith("user.sara.mine v2 saved: user.sara.calls_calls")
     now = {q: v[1] for q, v in state(h)[0].items() if q.startswith("user.")}
     assert now == {"user.sara.mine": status, "user.sara.free": "active"} | dict.fromkeys(stopped, "suspended")
     unrelated = formula("z", "y", 1, inputs=[{"name": "y", "unit": "q"}], tests=[{"inputs": {"y": 1}, "expected": 1}])
     assert load(c, unrelated, publish=False).json()["user_formulas_stopped"] == []
+    assert state(make_harness(deployment, [])[0]) == state(h)
+
+
+def test_a_users_formula_is_not_held_for_a_withdrawn_company_one(deployment):
+    c, h, _ = client(deployment)
+    load(c, [INNER, formula("twin", "x * 4", 4)])
+    c.post("/api/admin/formulas/inner/withdraw", headers=OMAR)
+    approve_mine(h, formula("mine", "x * 9", 9))
+    assert _compared(h) == {"enterprise.twin": 9}
+    c.post("/api/admin/formulas/twin/withdraw", headers=OMAR)
+    approve_mine(h, formula("other", "x * 8", 8))
+    assert h.registry.get("user.sara.other").status == "active"
+
+
+def test_a_users_formulas_that_call_in_a_circle_are_refused(deployment):
+    _, h, _ = client(deployment)
+    approve_mine(h, formula("a", "x", 1, inputs=EACH), formula("b", "user.sara.a(x=x)", 1, inputs=EACH))
+    before = state(h)
+    with pytest.raises(FormulaError, match="calls it back"):
+        approve_mine(h, formula("a", "x if x < 2 else user.sara.b(x=x - 1)", 1, inputs=EACH))
+    assert state(h) == before
+    approve_mine(h, formula("a", "x if x < 2 else user.sara.a(x=x - 1)", 1, inputs=EACH))  # itself: that still loads
     assert state(make_harness(deployment, [])[0]) == state(h)
 
 
@@ -403,6 +466,18 @@ def test_a_formula_whose_own_tests_miss_the_change_stops_with_the_one_it_calls(d
     changed = formula("inner", "x * 2 if x < 3 else 0", 2)
     assert load(c, changed).json()["user_formulas_stopped"] == ["user.sara.first", "user.sara.second"]
     assert "user.sara.second is suspended" in h.registry.get("user.sara.first").review_note
+
+
+def test_a_kernel_stops_with_the_formula_it_uses_even_when_its_own_example_still_holds(deployment):
+    _, h, _ = client(deployment)
+    two_tests = [{"inputs": {"x": 1}, "expected": 2}, {"inputs": {"x": 5}, "expected": 10}]
+    approve_mine(h, formula("first", "x * 2", 2, inputs=EACH))
+    approve_mine(h, formula("second", "user.sara.first(x=x)", 2, inputs=EACH, tests=two_tests))
+    approve_own_kernel(h, "own", "user.sara.second", 2)
+    approve_mine(h, formula("first", "x * 2 if x < 3 else 0", 2, inputs=EACH))  # the example is at 1
+    note = h.kernels.find(("user", "sara", "own")).flag_note
+    assert note == "user.sara.second v1 suspended: user.sara.second: user.sara.second is suspended"
+    assert state(make_harness(deployment, [])[0]) == state(h)
 
 
 def test_rejecting_a_formula_stops_the_ones_that_call_it(deployment):
@@ -436,6 +511,43 @@ def test_when_a_publish_cannot_be_saved_nothing_changes(deployment, monkeypatch)
     assert c.post("/api/admin/formulas/inner/withdraw", headers=OMAR).status_code == 500
     assert c.post("/api/admin/kernels/enterprise/regional_margin/withdraw", headers=OMAR).status_code == 500
     assert state(h) == before
+
+
+@pytest.mark.parametrize("act", ["review", "reject", "approve draft", "stage draft", "approve kernel", "retire kernel"])
+def test_what_a_user_or_admin_decides_is_undone_when_it_cannot_be_saved(deployment, monkeypatch, act):
+    c, h, _ = client(deployment)
+    sara, omar = h.settings.users["sara"], h.settings.users["omar"]
+    load(c, INNER)
+    approve_own_kernel(h, "used", "enterprise.inner", 2)
+    approve_mine(h, formula("mine", "x * 9", 9))
+    propose_own_kernel(h, "own", "enterprise.inner", 2)
+    draft = knowledge.FormulaSpec.model_validate(formula("late", "x * 8", 8)).build("user.sara", "sara")
+    did = h.stage_formula("sara", draft)
+    h.save_state()
+    acts = {
+        "review": lambda: h.review_formula(omar, "user.sara.mine", True),
+        "reject": lambda: h.review_formula(omar, "user.sara.mine", False),
+        "approve draft": lambda: h.approve_formula_draft(sara, did),
+        "stage draft": lambda: h.stage_formula("sara", draft),
+        "approve kernel": lambda: h.approve_kernel(sara, "own"),
+        "retire kernel": lambda: h.retire_kernel(sara, "used"),
+    }
+
+    def everything(x):
+        return x.registry.dump(), x.kernels.dump(), {d: f.to_dict() for d, (_, f) in x.drafts.items()}
+
+    before = everything(h)
+
+    def fails(a, b):
+        raise OSError("no space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", fails)
+        with pytest.raises(OSError, match="no space left"):
+            acts[act]()
+    assert everything(h) == before == everything(make_harness(deployment, [])[0])
+    acts[act]()  # and once there is room it goes through
+    assert everything(h) != before and everything(h) == everything(make_harness(deployment, [])[0])
 
 
 @pytest.mark.parametrize("failing", ["formulas.json", "kernels.json", "permissions.json", "drafts.json"])

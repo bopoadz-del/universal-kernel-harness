@@ -291,23 +291,17 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.post("/api/kernels/{name}/approve")
     def approve_kernel(name: str, u: User = Depends(user)) -> dict:
         try:
-            k = harness.kernels.approve("user", name, u.id, u.id)
+            k = harness.approve_kernel(u, name)
         except KernelError as exc:
             raise HTTPException(400, str(exc)) from None
-        harness.save_state()
-        harness.audit.append(
-            "kernel_approved", {"user": u.id, "kernel": name, "version": k.version, "hash": k.approval_hash}
-        )
         return {"name": k.name, "version": k.version, "approval_hash": k.approval_hash}
 
     @app.post("/api/kernels/{name}/retire")
     def retire_kernel(name: str, u: User = Depends(user)) -> dict:
         try:
-            k = harness.kernels.retire(name, u.id)
+            k = harness.retire_kernel(u, name)
         except KernelError as exc:
             raise HTTPException(400, str(exc)) from None
-        harness.save_state()
-        harness.audit.append("kernel_retired", {"user": u.id, "kernel": name})
         return {"name": k.name, "status": k.status}
 
     @app.get("/api/formulas")

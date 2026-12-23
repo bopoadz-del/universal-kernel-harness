@@ -13,7 +13,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from typing import Annotated, Any, cast
 
@@ -321,6 +322,7 @@ def validate_expression(expr: str) -> ast.Expression:
 
 
 MAX_CALL_RECORDS = 10_000
+Changes = list[tuple[Formula, str]]  # formulas that changed, each with what happened to it
 
 
 def locked[F: Callable[..., Any]](fn: F) -> F:
@@ -404,17 +406,43 @@ class FormulaRegistry:
         self.calls = RecentCalls(max_calls)
         # saving, reviewing and loading formulas change several entries at once; answers read them concurrently
         self.lock = threading.RLock()
-        # called with (formula, event) after a formula is saved, reviewed or suspended
-        self.listeners: list[Callable[[Formula, str], None]] = []
+        # called with the (formula, event) pairs of a change: formulas saved, reviewed, held for review or suspended
+        self.listeners: list[Callable[[Changes], None]] = []
+        self._together: Changes | None = None  # what changed so far, inside `together`
 
     def _notify(self, f: Formula, event: str) -> None:
+        if self._together is None:
+            self._tell([(f, event)])
+        else:
+            self._together.append((f, event))
+
+    def _tell(self, changes: Changes) -> None:
         for fn in list(self.listeners):
-            fn(f, event)
+            fn(changes)
+
+    @contextmanager
+    def together(self) -> Iterator[None]:
+        """Formulas saved inside count as one change: what depends on them is checked once, against the end result.
+
+        Checked after each one, a kernel would lose its approval to a state that never was in use, and a large load
+        would compare every user's formula as many times as it has formulas.
+        """
+        with self.lock:
+            changes: Changes = []
+            self._together = changes
+            try:
+                yield
+                self._recheck_users_against([f for f, _ in changes if f.namespace == ENTERPRISE])
+                self.suspend_broken_callers()
+            finally:
+                self._together = None
+            if changes:
+                self._tell(changes)
 
     @locked
-    def dependents(self, qualified: str) -> set[str]:
-        """The formula itself and every formula that calls it, directly or through other formulas."""
-        out = {qualified}
+    def dependents(self, qualified: Iterable[str]) -> set[str]:
+        """These formulas and every formula that calls one of them, directly or through other formulas."""
+        out = set(qualified)
         changed = True
         while changed:
             changed = False
@@ -424,6 +452,18 @@ class FormulaRegistry:
                 if _called(f.expression) & out:
                     out.add(f.qualified)
                     changed = True
+        return out
+
+    @locked
+    def needs(self, qualified: Iterable[str]) -> set[str]:
+        """These formulas and every formula they call, directly or through other formulas."""
+        out: set[str] = set()
+        left = set(qualified)
+        while left:
+            name = left.pop()
+            out.add(name)
+            f = self._formulas.get(name)
+            left |= (_called(f.expression) if f else frozenset()) - out
         return out
 
     # ---- lookup ----
@@ -649,6 +689,8 @@ class FormulaRegistry:
         if existing:
             f.version = existing.version + 1
         if f.namespace != ENTERPRISE:
+            if f.qualified in self.needs(_called(f.expression) - {f.qualified}):
+                raise FormulaError(f"{f.qualified} calls a formula that calls it back")  # could not load at a restart
             self._collision_check(f)
         # register first so self-referencing tests resolve, then roll back on failure
         self._formulas[f.qualified] = f
@@ -660,8 +702,8 @@ class FormulaRegistry:
             else:
                 del self._formulas[f.qualified]
             raise
-        if f.namespace == ENTERPRISE:
-            self._recheck_users_against(f)
+        if f.namespace == ENTERPRISE and self._together is None:
+            self._recheck_users_against([f])
         self._notify(f, "saved")
 
     @locked
@@ -775,15 +817,20 @@ class FormulaRegistry:
         self.suspend_broken_callers()
         return f
 
-    def _recheck_users_against(self, e: Formula) -> None:
+    def _recheck_users_against(self, saved: list[Formula]) -> None:
+        """Stop each user's formula that now has the name or quantity of an enterprise one just saved, and hold each
+        that takes the same inputs."""
+        if not saved:
+            return
+        names, quantities = {e.name: e for e in saved}, {e.quantity: e for e in saved}
         for f in list(self._formulas.values()):
             if f.namespace == ENTERPRISE or f.status == "suspended":
                 continue
             reason = None
-            if f.name == e.name:
-                reason = f"tier 1 collision with {e.qualified}"
-            elif f.quantity == e.quantity:
-                reason = f"tier 2 collision with {e.qualified}"
+            if f.name in names:
+                reason = f"tier 1 collision with {names[f.name].qualified}"
+            elif f.quantity in quantities:
+                reason = f"tier 2 collision with {quantities[f.quantity].qualified}"
             if reason:
                 f.status = "suspended"
                 f.review_note = reason

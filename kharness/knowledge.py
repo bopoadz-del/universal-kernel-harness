@@ -162,20 +162,20 @@ def plan(load: Load, registry: FormulaRegistry, kernels: KernelStore, approver: 
             items.append(Item("formula", f.name, file, error=twice))
         else:
             given[f.qualified] = (file, f)
-    for f in by_dependency([f for _, f in given.values()]):
-        item = Item("formula", f.name, given[f.qualified][0], ENTERPRISE)
-        items.append(item)
-        old = trial.find(f.qualified)
-        if old is not None and old.status == "active" and same_formula(old, f):
-            item.change, item.version = "unchanged", old.version
-            continue
-        try:
-            item.version = trial.save(f).version
-        except FormulaError as exc:
-            item.error = str(exc)
-            continue
-        item.change = "changed" if old is not None else "new"
-    trial.suspend_broken_callers()
+    with trial.together():
+        for f in by_dependency([f for _, f in given.values()]):
+            item = Item("formula", f.name, given[f.qualified][0], ENTERPRISE)
+            items.append(item)
+            old = trial.find(f.qualified)
+            if old is not None and old.status == "active" and same_formula(old, f):
+                item.change, item.version = "unchanged", old.version
+                continue
+            try:
+                item.version = trial.save(f).version
+            except FormulaError as exc:
+                item.error = str(exc)
+                continue
+            item.change = "changed" if old is not None else "new"
     # what is saved must load again at the next start: not a formula whose test cases another one's change breaks, and
     # not formulas that call one another in a circle
     restarted = FormulaRegistry()
