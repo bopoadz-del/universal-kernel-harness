@@ -88,8 +88,16 @@ ASCII_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\ntrai
         ("plan.csv", V1, b'<?xml version="1.0"?>\n<Workbook></Workbook>', [["North", 1200]]),
         ("plan.csv", V1, b"<!-- error page -->\n<table><tr><td>Sign in</td></tr></table>", [["North", 1200]]),
         ("plan.csv", V1, b"<table>\n<tr><td>9</td></tr></table>", [["North", 1200]]),
-        ("plan.csv", V1, b"<div>Please sign in</div>", [["North", 1200]]),
-        ("plan.csv", V1, b"<Workbook xmlns='u'>\n<Row/></Workbook>", [["North", 1200]]),
+        ("plan.csv", V1, b"<div>" + b"Please sign in. " * 100 + b"</div>", [["North", 1200]]),
+        ("plan.csv", V1, b"<Workbook xmlns='u'>\n\t<Row/>\n</Workbook>", [["North", 1200]]),
+        ("plan.csv", V1, b"<style>\r\n\tb {}\r\n</style>", [["North", 1200]]),
+        # cut short, so nothing in them is closed
+        ("plan.csv", V1, b"\n<html>\n\t<head>\n", [["North", 1200]]),
+        ("plan.csv", V1, b"<head>\n\t<title>", [["North", 1200]]),
+        ("plan.csv", V1, b"<body>\n\tPlease sign in", [["North", 1200]]),
+        ("plan.csv", V1, b"<table>\n\t<tr>", [["North", 1200]]),
+        ("plan.tsv", b"a\tb\n1\t2\n", b"<table>\n\t<tr>\n\t\t<td>9</td></tr>", [[1, 2]]),
+        ("plan.csv", V1, b"<!-- " + b"licence " * 200 + b"-->\n<table>", [["North", 1200]]),
         # a quoted cell that never closes swallows every row after it
         ("plan.csv", V1, b'region,revenue\n"North,1500\nSouth,300\nEast,7\n', [["North", 1200]]),
         # nothing in it, at any depth
@@ -440,12 +448,12 @@ def test_a_pdf_with_a_damaged_page_never_replaces_the_good_one(deployment, at, w
     assert "TOTAL 300" in text and "TOTAL 400" in text and "TOTAL 100" not in text
 
 
-def _pdf_in_its_own_font(names_most=True):
+def _pdf_in_its_own_font(names_most=True, rest=""):
     """A PDF as office programs write them: glyph numbers for text, and a table in the font that names each glyph."""
     letters = dict(enumerate("Item costs 0123456789", start=1))
     text = "Item costs 1234"
     glyphs = "".join(f"{next(n for n, c in letters.items() if c == t):04X}" for t in text)
-    named = letters if names_most else {n: c for n, c in letters.items() if c in "Ie "}
+    named = letters if names_most else {n: c if c in "Ie " else rest for n, c in letters.items() if rest or c in "Ie "}
     rows = "\n".join(f"<{n:04X}> <{ord(c):04X}>" for n, c in named.items())
     table = (
         "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
@@ -487,13 +495,17 @@ def test_a_pdf_that_lost_a_font_never_replaces_the_good_one(deployment, lost):
     assert fid in make_harness(deployment, [])[0].catalogue.entries
 
 
-def test_a_pdf_whose_font_names_few_of_its_characters_is_refused_when_new_and_warned_about_when_stored(deployment):
+@pytest.mark.parametrize("rest", ["", "\ufffd"], ids=["not named", "named unknown"])
+def test_a_pdf_whose_font_names_few_of_its_characters_is_refused_when_new_and_warned_about_when_stored(
+    deployment, rest
+):
     h, _, _ = make_harness(deployment, [])
+    few = _pdf_in_its_own_font(names_most=False, rest=rest)
     sara, good = h.settings.users["sara"], _pdf_in_its_own_font()
     fid = h.upload(sara, "d.pdf", good, [], "internal")[0].file_id
-    entry, why = h.upload(sara, "d.pdf", _pdf_in_its_own_font(names_most=False), [], "internal")
+    entry, why = h.upload(sara, "d.pdf", few, [], "internal")
     assert entry is None and "most of the text of page 1 cannot be read" in why
-    (h.uploads_dir / "sara" / "d.pdf").write_bytes(_pdf_in_its_own_font(names_most=False))
+    (h.uploads_dir / "sara" / "d.pdf").write_bytes(few)
     warnings = make_harness(deployment, [])[0].catalogue.entry(fid).warnings
     assert warnings == ["some characters on page(s) 1 could not be read"]
 
@@ -644,7 +656,12 @@ def test_every_kind_of_line_end_is_read_the_same(deployment, end):
         ("note.txt", b"A PDF opens with %PDF-1.7 and an RTF file with {\\rtf1."),
         ("page.md", b"<html> is the first tag of a web page."),
         ("log.txt", b"\x1b[32mpassed\x1b[0m"),
-        ("fields.csv", b"<name>,<amount>\nsteel,5\n"),
+        ("fields.csv", b"<name>,<amount>\nsteel,</b>\n"),
+        ("fields.tsv", b"<name>\t<amount>\nsteel\t</b>\n"),
+        ("semi.csv", b"<name>;<amount>\nsteel;</b>\n"),
+        ("spaced.csv", b"<name> ,<amount>\nsteel,</b>\n"),
+        ("one.csv", b"<name>\nsteel\nsand\n"),
+        ("limits.csv", b"<LOQ,12\n>ULOQ,900\n<5,3\n"),
         ("pipes.csv", b'size,count\n5" pipe,2\n"6"" pipe",3\n'),
         ("note.txt", b'She said "yes'),
         ("tags.csv", b"tag,use\n<html>,page\nthe %PDF-1.7 mark,header\n"),
