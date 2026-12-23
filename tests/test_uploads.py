@@ -74,6 +74,7 @@ ASCII_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\ntrai
         ("note.txt", b"Pay 1,200 by May", b" \n\n ", None),
         ("note.md", b"Pay 1,200 by May", b"\x89PNG\0\0", None),
         ("note.md", b"Pay 1,200 by May", b"%PDF-1.7\n\xe2\xe3\xcf\xd3\n\x02\x13stream", None),  # no zero byte in it
+        ("note.md", b"Pay 1,200 by May", b"\xe2\xe3\x02\x13 compressed \x04", None),
         # other kinds of file whose bytes are all ordinary characters
         ("note.txt", b"Pay 1,200 by May", ASCII_PDF, None),
         ("note.md", b"Pay 1,200 by May", b"junk before it\r" + ASCII_PDF.replace(b"\n", b"\r"), None),
@@ -374,6 +375,23 @@ def test_uploading_again_gives_a_file_that_lost_its_rule_its_owner_back(deployme
     assert h.catalogue.unmatched == set() and entry.owner == "sara"
 
 
+def test_a_file_that_lost_its_rule_is_not_opened_before_its_new_content_is_in_place(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    (h.uploads_dir / "sara").mkdir(parents=True)
+    (h.uploads_dir / "sara" / "plan.csv").write_bytes(V1)  # admins only
+    h, _, _ = make_harness(deployment, [])
+    real, saved = h.catalogue.place, []
+
+    def place(*a):
+        saved.append(json.loads((h.state_dir / "permissions.json").read_text())["items"])
+        return real(*a)
+
+    monkeypatch.setattr(h.catalogue, "place", place)
+    entry, _ = h.upload(h.settings.users["sara"], "plan.csv", V2, ["finance"], "internal")
+    assert saved == [{}] and entry.readers == ["sara", "group:finance"]
+    assert make_harness(deployment, [])[0].catalogue.entry(entry.file_id).readers == entry.readers
+
+
 @pytest.mark.parametrize(
     ("data", "warns"),
     [
@@ -423,6 +441,7 @@ def test_text_about_other_kinds_of_file_is_still_text(deployment, name, data):
         ("mac.csv", b"item,amount\rsteel,4500\r", [["steel", 4500]], ""),
         ("dos.csv", "Stück,Preis\nGröße,900\n".encode("cp850"), None, "could not be read"),
         ("one-bad-byte.txt", "Café “900” ".encode() + b"caf\xe9", ["Café “900” caf\ufffd"], "could not be read"),
+        ("mostly-utf8.txt", "Café à é ".encode() + b"\xe9", ["Café à é \ufffd"], "could not be read"),
         ("west.txt", "Café à 900".encode("cp1252"), ["Café à 900"], "Windows-1252"),
         ("no-mark.csv", "a,b\n1,2\n".encode("utf-16-le"), None, ""),
         ("cut.txt", "Rent 900".encode("utf-16") + b"x", ["Rent 900\ufffd"], "could not be read"),
