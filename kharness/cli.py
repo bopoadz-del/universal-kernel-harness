@@ -15,11 +15,29 @@ import httpx
 from .audit import AuditLog
 from .backup import restore_backup, write_backup
 from .company import LOCAL_URL, SCOPE, start_company
-from .config import ConfigError, HarnessConfig, orchestrator_ready, read_config, resolve_dirs, resolve_token_hash
+from .config import (
+    ConfigError,
+    HarnessConfig,
+    check_device_key,
+    orchestrator_ready,
+    read_config,
+    resolve_dirs,
+    resolve_token_hash,
+)
 from .drawings import parse_zone, verify_zone
+from .egress import device_proof
 from .exitchecks import find_figures, same_quantity
 from .formulas import FormulaError
-from .harness import Harness, User, added_people, hash_token, load_config, unknown_owners
+from .harness import (
+    Harness,
+    User,
+    added_people,
+    build_messaging,
+    build_sheets,
+    hash_token,
+    load_config,
+    unknown_owners,
+)
 from .kernels import KernelError
 from .logs import configure_logging
 from .notebook import Notebook, NotebookError
@@ -56,6 +74,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     o = sub.add_parser("restore", help="fill an empty state directory from a backup (stop the server first)")
     o.add_argument("--config", default="harness.json")
     o.add_argument("--from", dest="archive", required=True, help="the archive `kharness backup` wrote")
+    d = sub.add_parser("device-proof", help="on your own device: approve an action whose policy asks for your device")
+    d.add_argument("--key-env", required=True, help="the variable on this device that holds your device key")
+    d.add_argument("--action", required=True, help="the action's id, as the page shows it")
+    d.add_argument("--digest", required=True, help="the action's digest, as the page shows it")
     c = sub.add_parser("check-config", help="validate a config (schema, references, token hashes, data dir)")
     c.add_argument("--config", default="harness.json")
     c.add_argument(
@@ -107,6 +129,11 @@ def run(args: argparse.Namespace) -> None:
         t = new_token()
         print(f"token (give to the user):        {t}")
         print(f"token_sha256 (put in config):    {hash_token(t)}")
+    elif args.cmd == "device-proof":
+        key = os.environ.get(args.key_env, "")
+        if not key:
+            raise ConfigError(f"environment variable {args.key_env} is not set")
+        print(device_proof(key, args.action, args.digest))
     elif args.cmd == "init":
         path, token = start_company(
             Path(args.folder),
@@ -132,6 +159,8 @@ def run(args: argparse.Namespace) -> None:
         _, state_dir = resolve_dirs(cfg, Path(args.config))
         made = restore_backup(Path(args.archive), state_dir, cfg.enterprise_name)
         print(f"OK: {len(made['files'])} files are back in {state_dir}")
+        if made["actions_ended"]:
+            print(f"{made['actions_ended']} outward actions were still open; they will not be carried out from here")
         if not made["audit_intact"]:
             print(f"WARNING: the audit log was already damaged when it was backed up: {made['audit_message']}")
     elif args.cmd == "check-config":
@@ -211,7 +240,11 @@ def check_config(path: Path, require_provider: bool) -> int:
         data_dir, state_dir = resolve_dirs(cfg, path)
         for u in cfg.users:
             resolve_token_hash(u)
-        owners = unknown_owners(data_dir, {u.id for u in cfg.users} | added_people(state_dir))
+            check_device_key(u)
+        people = {u.id for u in cfg.users} | added_people(state_dir)
+        build_messaging(cfg.messaging, people)
+        build_sheets(cfg.spreadsheet)
+        owners = unknown_owners(data_dir, people)
         if owners:
             raise ConfigError(f"permissions.json names owners that are not users: {owners}")
     except ConfigError as exc:

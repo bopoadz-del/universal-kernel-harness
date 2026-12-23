@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import regex
 
 from .catalogue import Catalogue, ParsedFile
+from .contract import Span
 
 MAX_ROWS = 200
 MAX_HITS = 100
@@ -32,6 +33,8 @@ class Evidence:
     labels: dict[str, str] = field(default_factory=dict)
     # cells displayed as a percent (XLSX percent number format, or "%" in the column header): they store the fraction
     percent_format: set[str] = field(default_factory=set)
+    # what stands outside the files, by pointer: the source shown for a sheet's cell or a received message
+    spans: dict[str, dict] = field(default_factory=dict)
 
     def record(
         self, pointer: str, value: object, file_id: str, label: str | None = None, percent_format: bool = False
@@ -42,6 +45,12 @@ class Evidence:
             self.labels[pointer] = label
         if percent_format:
             self.percent_format.add(pointer)
+
+    def record_span(self, span: Span) -> None:
+        self.values[span.pointer] = span.value
+        self.spans[span.pointer] = {**span.source, "kind": span.kind, "pointer": span.pointer}
+        if span.label is not None:
+            self.labels[span.pointer] = span.label
 
 
 class Sandbox:
@@ -75,6 +84,22 @@ class Sandbox:
         if named:
             self.opened.add(file_id)
         return pf
+
+    def recall(self, pointer: str) -> None:
+        """Read one value of a file again, by a pointer kept from an earlier turn, as it is now."""
+        file_id = pointer.split("@", 1)[0]
+        pf = self._file(file_id)
+        for t in pf.tables:
+            for row in t.rows:
+                for col, c in zip(t.columns, row, strict=True):
+                    if c.pointer == pointer:
+                        self.evidence.record(pointer, c.value, file_id, col, c.percent_format)
+                        return
+        for p in pf.paragraphs:
+            if p.pointer == pointer:
+                self.evidence.record(pointer, p.text, file_id)
+                return
+        raise SandboxError(f"{pointer!r} is not in the file any more")
 
     def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
         with self.catalogue.lock:  # no file is deleted between a hit and the record of its data class

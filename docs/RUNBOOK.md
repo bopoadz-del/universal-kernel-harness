@@ -21,6 +21,9 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
 | Corrupt state file | the process refuses to start and names the file | restore the file from a backup (below), or set `allow_state_reset: true` to start from the seed (audited) |
 | Torn audit line | `audit_recovered` entry, shown in admin status | nothing; the partial line is kept beside the log |
 | Audit anchor mismatch | `audit.tail_error` in admin status, `verify-audit` fails | restore the state from backup (below); treat as possible tampering |
+| A message or sheet write ended `unknown` | the action on its user's page, `trace` in the audit log | look in the service whether it happened, then ask for it again if it did not; it is never repeated by itself |
+| `UNSUPPORTED` or a webhook 503 | the reason names the setting or variable | set it and restart; `kharness check-config` names it too |
+| Scheduled steps `missed` | the server was down longer than `schedule.max_late_seconds` | ask for them again |
 | Flagged kernel | listed in admin status | correct it and load it on the admin page (`/admin`), or withdraw it; a user's own kernel is theirs to re-approve |
 
 ## Deploy and roll back
@@ -38,14 +41,15 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
 ## Back up and restore
 
 - Back up: `kharness backup --config <config> --out <new file>.tar.gz`, also beside the running server. It holds the
-  whole state directory (uploads, audit log, people, notebooks, formulas, kernels), so store it like the files
+  whole state directory (uploads, audit log, people, notebooks, received messages, actions, formulas, kernels), so store it like the files
   themselves. Keep the config and the data folder with it; they are not in it. On AWS the file system also has AWS
   Backup.
   The server is held only while the files are linked. On Windows, or a file system without locks, stop the server and
   add `--server-stopped`. A backup that was killed leaves a `.backup-...` folder in the state directory; delete it.
 - Restore: stop the server, move what is in the state directory aside (for a mounted volume, mount an empty one), then
   `kharness restore --config <config> --from <file>.tar.gz`, then start. Every file is checked before any is put in
-  place, and the audit log records the restore. `kharness verify-audit` checks the log.
+  place, and the audit log records the restore. Messages, sheet writes and scheduled steps that were still open in the
+  backup end `unknown`, so none is carried out twice; ask again for those still wanted. `kharness verify-audit` checks the log.
 
 ## Tokens
 

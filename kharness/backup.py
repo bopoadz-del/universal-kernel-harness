@@ -8,7 +8,9 @@ the state directory's lock; the backup waits for it, links every file as that mo
 links. The audit log and the chats only grow, so their copies end at a full line; the log's anchor is taken before it,
 so the copied log always reaches the copied anchor. Every file keeps its time, which is a chat's last use.
 
-A restore writes only into an empty state directory and only once every file has been checked.
+A restore writes only into an empty state directory and only once every file has been checked. An outward action that
+was still open in the archive (kharness/egress.py) may have been carried out since, so a restore ends it as unknown: a
+restored server sends and writes nothing that was asked for before.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from typing import IO, Any, BinaryIO
 from . import __version__
 from .audit import AuditLog
 from .catalogue import INCOMING
+from .egress import ACTIONS, ActionStore
 from .history import CHATS
 from .state import LOCK, StateError, state_lock
 
@@ -240,7 +243,16 @@ def restore_backup(archive: Path, state_dir: Path, enterprise_name: str) -> dict
                 pass
         _check(found, manifest, enterprise_name)
         ok, _, message = AuditLog.open_readonly(stage / LOG).verify()
-        entry = {"archive_sha256": digest, "created": manifest["created"], "audit_intact": ok, "audit_message": message}
+        actions = ActionStore(stage / ACTIONS, 0.0).end_open(
+            "the state was restored from a backup, and it may have been carried out since", time.time()
+        )
+        entry = {
+            "actions_ended": actions,
+            "archive_sha256": digest,
+            "created": manifest["created"],
+            "audit_intact": ok,
+            "audit_message": message,
+        }
         AuditLog(stage / LOG).append("state_restored", entry)
     except BaseException as exc:  # whatever is wrong with an archive, the state directory is left as it was
         shutil.rmtree(stage)
@@ -252,4 +264,4 @@ def restore_backup(archive: Path, state_dir: Path, enterprise_name: str) -> dict
     for path in stage.iterdir():
         os.replace(path, state_dir / path.name)
     stage.rmdir()
-    return manifest | {"audit_intact": ok, "audit_message": message}
+    return manifest | {"audit_intact": ok, "audit_message": message, "actions_ended": actions}

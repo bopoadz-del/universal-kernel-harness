@@ -40,6 +40,7 @@ class User:
     token_expires: datetime | None = None  # the main token works until this time; None: no expiry
     # further (hash, expiry) pairs, so a token can be rotated: the new one is added, the old one expires
     more_tokens: tuple[tuple[str, datetime | None], ...] = ()
+    device_key_env: str | None = None  # names the variable with their own device's key (kharness/egress.py)
 
     def tokens(self) -> list[tuple[str, datetime | None]]:
         """Every (hash, expiry) pair, expired ones too."""
