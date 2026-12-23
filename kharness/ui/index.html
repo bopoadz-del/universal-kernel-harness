@@ -13,7 +13,7 @@ header h1{font-size:15px;margin:0}header .who{margin-left:auto;color:var(--muted
 main{flex:1;display:grid;grid-template-columns:300px 1fr 340px;min-height:0}
 aside,section{min-height:0;overflow:auto;background:var(--panel)}aside.left{border-right:1px solid var(--line)}aside.right{border-left:1px solid var(--line)}
 .block{padding:14px 16px;border-bottom:1px solid var(--line)}.block h2{font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
-.item{padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;font-size:13px}.item small{color:var(--muted);display:block}
+.item{padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;font-size:13px}.item small{color:var(--muted);display:block}.item.on{border-color:var(--accent)}.item a{color:inherit;text-decoration:none;font-weight:600;overflow-wrap:anywhere}
 .tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:10px;background:var(--accent-soft);color:var(--accent);margin-left:4px}
 .drop{border:1.5px dashed var(--line);border-radius:8px;padding:14px;text-align:center;color:var(--muted);cursor:pointer}.drop.over{border-color:var(--accent);color:var(--accent)}
 label{display:block;font-size:12px;color:var(--muted);margin:8px 0 2px}input,select,textarea{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
@@ -26,6 +26,7 @@ form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)
 .src{font-size:12.5px}.src b{color:var(--accent)}code{font-size:11.5px;word-break:break-all;color:var(--muted)}
 .trace{font-size:12px;font-family:ui-monospace,Menlo,monospace}.trace .bad{color:var(--bad)}.empty{color:var(--muted);font-size:13px}
 #login{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center}#login .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px;width:340px}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}button.small{padding:3px 8px;font-size:12px}button.danger{color:var(--bad)}.warn{color:var(--bad);font-size:12px;display:block}
 .mt0{margin-top:0}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt12{margin-top:12px}
 @media (max-width:1000px){main{grid-template-columns:1fr}aside{max-height:none}}
 </style>
@@ -34,7 +35,9 @@ form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)
 <header><h1 id="ent">Kernel Harness</h1><span class="who" id="who"></span><a id="adminLink" href="/admin" hidden>Admin</a><button class="ghost" id="logout">Sign out</button></header>
 <main>
   <aside class="left">
+    <div class="block"><h2>Chats</h2><button class="ghost" id="newChat">New chat</button><div id="chats" class="mt8"></div></div>
     <div class="block"><h2>Upload documents</h2>
+      <input type="file" id="replaceInput" hidden>
       <div class="drop" id="drop">Drop files here or click to choose<br><small>CSV, XLSX, PDF, TXT, MD, JSON</small></div>
       <input type="file" id="fileInput" multiple hidden>
       <label>Data class</label><select id="dataClass"><option>internal</option><option>public</option><option>confidential</option><option>restricted</option></select>
@@ -53,33 +56,73 @@ form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)
     <div class="block"><h2>Sources</h2><div id="sources" class="empty">Select an answer to see its sources.</div></div>
     <div class="block"><h2>Removed figures</h2><div id="removed" class="empty">None.</div></div>
     <div class="block"><h2>How it was answered</h2><div id="trace" class="trace empty">Nothing yet.</div></div>
+    <div class="block" id="peopleBlock" hidden><h2>People</h2>
+      <div id="newToken" class="item" hidden></div>
+      <form id="personForm"><label class="mt0" for="personId">User id (cannot be changed or reused)</label><input id="personId" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]*" title="Letters, digits, dot, dash and underscore">
+      <label for="personName">Name</label><input id="personName" maxlength="200">
+      <label for="personGroups">Groups (comma separated)</label><input id="personGroups">
+      <label for="personRole">Role</label><select id="personRole"><option value="">User</option><option value="admin">Admin</option></select>
+      <label for="tokenDays">New tokens work for (days, empty: until revoked)</label><input id="tokenDays" type="number" min="1" max="3650" value="90">
+      <button class="mt12">Add person</button></form>
+      <div id="people" class="mt12"></div></div>
     <div class="block"><h2>Audit trail</h2><div id="audit"></div></div>
   </aside>
 </main>
 <div id="login"><div class="card"><h2 class="mt0">Sign in</h2><label>Access token</label><input id="token" type="password"><div class="mt12"><button id="signin">Sign in</button></div><div id="loginErr" class="removed mt8" hidden></div></div></div>
 <script>
-const $=id=>document.getElementById(id);let token=sessionStorage.getItem('kh_token')||'';const answers=[];const conv='c'+Date.now();
+const $=id=>document.getElementById(id);let token=sessionStorage.getItem('kh_token')||'';let answers=[];let conv='',opening=0,pending=null;const WELCOME=$('log').innerHTML,EMPTY=Object.fromEntries(['sources','removed','trace'].map(id=>[id,$(id).innerHTML]));const freshChat=()=>'c'+Date.now()+Math.random().toString(36).slice(2,8);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path,opts={}){opts.headers=Object.assign({},opts.headers||{},{Authorization:'Bearer '+token});const r=await fetch(path,opts);if(r.status===401){showLogin();throw new Error('signed out')}const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(errText(d.detail)||r.statusText);return d}
 function errText(x){if(!x)return '';if(typeof x==='string')return x;if(x.message)return x.message+(x.failures||[]).map(f=>' | '+f.model+' ('+f.provider+'): '+f.kind+(f.status?' '+f.status:'')+(f.reason?' '+f.reason:'')).join('');return JSON.stringify(x)}
 function showLogin(){$('login').style.display='flex'}
 $('signin').onclick=async()=>{token=$('token').value.trim();try{await boot();sessionStorage.setItem('kh_token',token)}catch(e){$('loginErr').hidden=false;$('loginErr').textContent=e.message}};
-$('logout').onclick=()=>{sessionStorage.removeItem('kh_token');token='';showLogin()};
-async function boot(){const me=await api('/api/me');$('login').style.display='none';$('adminLink').hidden=!me.admin;$('who').textContent=me.name+(me.admin?' · admin':'');$('ent').textContent=me.enterprise+' · Kernel Harness';await Promise.all([loadFiles(),loadKernels(),loadFormulas(),loadAudit()])}
-async function loadFiles(){const f=await api('/api/files');$('files').innerHTML=f.length?f.map(e=>`<div class="item">${esc(e.path)}<span class="tag">${esc(e.data_class)}</span><small>${esc(e.sheets.map(s=>s.sheet+' ('+s.rows+' rows)').join(', ')||e.kind)}</small></div>`).join(''):'<div class="empty">No files yet.</div>'}
+$('logout').onclick=()=>{sessionStorage.removeItem('kh_token');sessionStorage.removeItem('kh_chat');conv='';pending=null;opening++;clearChat();$('chats').innerHTML='';token='';people=[];$('peopleBlock').hidden=true;$('newToken').hidden=true;$('newToken').textContent='';showLogin()};
+async function boot(){const me=await api('/api/me');$('login').style.display='none';$('who').textContent=me.name+(me.admin?' · admin':'');$('ent').textContent=me.enterprise+' · Kernel Harness';$('adminLink').hidden=!me.admin;$('peopleBlock').hidden=!me.admin;openChat(sessionStorage.getItem('kh_chat')||freshChat());await Promise.all([me.admin?loadPeople():null,loadChats(),loadFiles(),loadKernels(),loadFormulas(),loadAudit()])}
+let files={};const CLASSES=[...$('dataClass').options].map(o=>o.value);
+async function loadFiles(){const f=await api('/api/files');files=Object.fromEntries(f.map(e=>[e.file_id,e]));$('files').innerHTML=f.length?f.map(fileItem).join(''):'<div class="empty">No files yet.</div>'}
+function fileItem(e){const shared=(e.share_groups||[]).length?' · shared with '+e.share_groups.join(', '):'';
+return `<div class="item" id="file_${esc(e.file_id)}">${esc(e.path)}<span class="tag">${esc(e.data_class)}</span><small>${esc((e.sheets.map(s=>s.sheet+' ('+s.rows+' rows)').join(', ')||e.kind)+shared)}</small>`+e.warnings.map(w=>`<span class="warn">${esc(w)}</span>`).join('')+
+(e.can_change?`<div class="row"><button class="ghost small" data-act="replaceFile" data-arg="${esc(e.file_id)}">Replace</button><button class="ghost small" data-act="editAccess" data-arg="${esc(e.file_id)}">Sharing</button><button class="ghost small danger" data-act="deleteFile" data-arg="${esc(e.file_id)}">Delete</button></div>`:'')+'</div>'}
+async function loadChats(){const l=await api('/api/conversations');$('chats').innerHTML=l.map(c=>`<div class="item${c.id===conv?' on':''}"><a data-act="openChat" data-arg="${esc(c.id)}" href="#">${esc(c.title)}</a><small>${esc(new Date(c.last_used*1000).toLocaleString())} · ${c.turns} question(s)</small><button class="ghost" data-act="deleteChat" data-arg="${esc(c.id)}">Delete</button></div>`).join('')||'<div class="empty">No saved chats yet.</div>'}
+function clearChat(){answers=[];$('log').innerHTML=WELCOME;for(const id in EMPTY)$(id).innerHTML=EMPTY[id]}
+let opened=Promise.resolve();const openChat=id=>opened=loadChat(id);
+async function loadChat(id){const n=++opening;conv=id;sessionStorage.setItem('kh_chat',id);clearChat();const list=await api('/api/conversations');const chat=list.some(c=>c.id===id)?await api('/api/conversations/'+encodeURIComponent(id)):{turns:[]};if(n!==opening)return;
+for(const t of chat.turns){addMsg('user',esc(t.question));const m=addMsg('','');if(t.hidden)m.innerHTML='<span class="empty">This answer is hidden: a file it used is gone, or is no longer shared with you.</span>';else showAnswer(m,t)}
+if(pending&&pending.chat===id){addMsg('user',esc(pending.question));addMsg('','Working…')}}
+function showAnswer(m,a){const i=answers.push(a)-1;m.innerHTML=render(a)+(a.suggest_kernel?'<div class="meta">This looks like a job you may repeat. Ask me to save it as a kernel.</div>':'')+`<div class="meta">${a.sources.length} source(s) · ${a.removed.length} removed</div>`;m.onclick=()=>select(i,m);select(i,m)}
 async function loadKernels(){const k=await api('/api/kernels');let h=k.kernels.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.layer}</span><small>${esc(x.purpose)} · used ${x.uses}</small></div>`).join('');
 h+=k.drafts.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.status}</span><small>${esc(x.purpose)}${x.note?' · '+esc(x.note):''}</small><button class="ghost" data-act="approveKernel" data-arg="${esc(x.name)}">Approve</button></div>`).join('');
 h+=k.merge_candidates.map(m=>`<div class="item"><small>Overlapping: ${esc(m[0])} and ${esc(m[1])}</small></div>`).join('');
 h+=k.retire_candidates.map(n=>`<div class="item"><small>Unused for 90 days: ${esc(n)}</small><button class="ghost" data-act="retireKernel" data-arg="${esc(n)}">Retire</button></div>`).join('');$('kernels').innerHTML=h||'<div class="empty">No kernels yet.</div>'}
 async function loadFormulas(){const f=await api('/api/formulas');let h=f.formulas.map(x=>`<div class="item">${esc(x.name)}${x.status!=='active'?`<span class="tag">${x.status}</span>`:''}<small>${esc(x.quantity)} (${esc(x.unit)}) from ${esc(x.inputs.map(i=>i.name).join(', '))}</small></div>`).join('');
 h+=f.drafts.map(d=>`<div class="item">${esc(d.name)}<span class="tag">draft</span><small>${esc(d.expression)}</small><button class="ghost" data-act="approveFormula" data-arg="${esc(d.draft_id)}">Approve</button></div>`).join('');$('formulas').innerHTML=h||'<div class="empty">No formulas yet.</div>'}
-async function loadAudit(){const a=await api('/api/audit');$('audit').innerHTML=a.slice().reverse().slice(0,15).map(e=>`<div class="item"><b>${esc(e.kind)}</b><small>${new Date(e.ts*1000).toLocaleString()} · ${esc((e.record.question||e.record.kernel||e.record.formula||e.record.path||'').toString().slice(0,60))}</small><code>${e.hash.slice(0,16)}</code></div>`).join('')||'<div class="empty">No records yet.</div>'}
-const acts={};
+async function loadAudit(){const a=await api('/api/audit');$('audit').innerHTML=a.slice().reverse().slice(0,15).map(e=>`<div class="item"><b>${esc(e.kind)}</b><small>${new Date(e.ts*1000).toLocaleString()} · ${esc((e.record.question||e.record.kernel||e.record.formula||e.record.path||e.record.person||'').toString().slice(0,60))}</small><code>${e.hash.slice(0,16)}</code></div>`).join('')||'<div class="empty">No records yet.</div>'}
+const acts={};let people=[],replacing='';
+acts.openChat=async id=>{try{await openChat(id);await loadChats()}catch(e){alert(e.message)}};$('newChat').onclick=()=>acts.openChat(freshChat());
+acts.deleteChat=async id=>{if(!confirm('Delete this chat for good?'))return;try{await api('/api/conversations/'+encodeURIComponent(id),{method:'DELETE'});if(id===conv)await openChat(freshChat());await loadChats();loadAudit()}catch(e){alert(e.message)}};
+acts.replaceFile=id=>{replacing=id;$('replaceInput').value='';$('replaceInput').click()};
+$('replaceInput').onchange=async e=>{const f=e.target.files[0];if(!f)return;const fd=new FormData();fd.append('file',f);const path=files[replacing].path;status('Replacing '+path+'…');try{const r=await api('/api/files/'+replacing,{method:'PUT',body:fd});status('Replaced '+r.path)}catch(err){status(path+' was not changed: '+err.message,true)}loadFiles();loadAudit()};
+acts.editAccess=id=>{const e=files[id],box=$('file_'+id).querySelector('.row');box.innerHTML=`<select>${CLASSES.map(c=>`<option${c===e.data_class?' selected':''}>${c}</option>`).join('')}</select><input placeholder="Groups, comma separated" value="${esc(e.share_groups.join(', '))}"><button class="small" data-act="saveAccess" data-arg="${esc(id)}">Save</button><button class="ghost small" data-act="cancelAccess" data-arg="">Cancel</button>`};
+acts.cancelAccess=loadFiles;
+acts.saveAccess=async id=>{const box=$('file_'+id).querySelector('.row');try{await api('/api/files/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({data_class:box.querySelector('select').value,share_groups:box.querySelector('input').value.split(',').map(g=>g.trim()).filter(Boolean)})});status('Sharing saved for '+files[id].path);loadFiles();loadAudit()}catch(err){status(err.message,true)}};
+acts.deleteFile=async id=>{if(!confirm('Delete '+files[id].path+' for everyone it is shared with?'))return;try{const r=await api('/api/files/'+id,{method:'DELETE'});status('Deleted '+r.deleted)}catch(err){status(err.message,true)}loadFiles();loadAudit()};
+function status(text,bad){$('uploadStatus').innerHTML=`<span class="${bad?'removed':''}">${esc(text)}</span>`}
+const splitGroups=s=>s.split(',').map(x=>x.trim()).filter(Boolean),tokenExpiry=()=>{const d=Number($('tokenDays').value);return d?new Date(Date.now()+d*864e5).toISOString():null},json=(method,body)=>({method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}),personPath=p=>'/api/admin/users/'+encodeURIComponent(p.id);
+async function loadPeople(){people=await api('/api/admin/users');const b=(act,i,text)=>`<button class="ghost mt6" data-act="${act}" data-arg="${i}">${text}</button> `;
+$('people').innerHTML=people.map((p,i)=>`<div class="item"><b>${esc(p.name)}</b>${p.admin?'<span class="tag">admin</span>':''}${p.disabled?'<span class="tag">disabled</span>':''}<small>${esc(p.id)}${p.groups.length?' · '+esc(p.groups.join(', ')):''}${p.from_config?' · set up in the config file':''}</small>${p.tokens.map((t,j)=>`<small>Token ${esc(t.id)} · ${t.expired?'expired':t.expires?'until '+esc(new Date(t.expires).toLocaleDateString()):'no end date'}</small>${b('revokeToken',i+' '+j,'Revoke')}`).join('')||'<small>No token</small>'}<div>${b('issueToken',i,'New token')}${p.from_config?'':b('editGroups',i,'Groups')+b('switchAdmin',i,p.admin?'Make user':'Make admin')}${b('switchPerson',i,p.disabled?'Enable':'Disable')}</div></div>`).join('')}
+function showToken(r){const n=$('newToken');n.hidden=false;n.textContent='Token for '+r.id+', shown only now: ';const c=document.createElement('code');c.textContent=r.token;n.append(c)}
+async function peopleCall(path,opts){$('newToken').hidden=true;$('newToken').textContent='';try{const r=await api(path,opts);if(r.token)showToken(r);if((await api('/api/me')).admin)await loadPeople();else await boot();loadAudit();return true}catch(e){alert(e.message);return false}}
+$('personForm').onsubmit=async e=>{e.preventDefault();if(await peopleCall('/api/admin/users',json('POST',{id:$('personId').value.trim(),name:$('personName').value.trim(),groups:splitGroups($('personGroups').value),admin:$('personRole').value==='admin',expires:tokenExpiry()})))for(const id of ['personId','personName','personGroups','personRole'])$(id).value=''};
+acts.issueToken=i=>peopleCall(personPath(people[i])+'/tokens',json('POST',{expires:tokenExpiry()}));
+acts.revokeToken=a=>{const[i,j]=a.split(' '),p=people[i],t=p.tokens[j];if(confirm(`Revoke token ${t.id} of ${p.name}? It stops working at once.`))peopleCall(personPath(p)+'/tokens/'+encodeURIComponent(t.id),{method:'DELETE'})};
+acts.editGroups=i=>{const g=prompt('Groups of '+people[i].name+' (comma separated)',people[i].groups.join(', '));if(g!==null)peopleCall(personPath(people[i]),json('PATCH',{groups:splitGroups(g)}))};
+acts.switchAdmin=i=>{const p=people[i];if(p.admin||confirm(`Make ${p.name} an admin? Admins read every file and manage people.`))peopleCall(personPath(p),json('PATCH',{admin:!p.admin}))};
+acts.switchPerson=i=>{const p=people[i];if(p.disabled||confirm(`Disable ${p.name}? They are signed out at once.`))peopleCall(personPath(p),json('PATCH',{disabled:!p.disabled}))};
 acts.approveKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/approve`,{method:'POST'});loadKernels();loadAudit()}catch(e){alert(e.message)}};
 acts.retireKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/retire`,{method:'POST'});loadKernels()}catch(e){alert(e.message)}};
 acts.approveFormula=async d=>{try{const r=await api(`/api/formulas/drafts/${encodeURIComponent(d)}/approve`,{method:'POST'});if(r.status!=='active')alert('Saved, waiting for review: '+r.review_note);loadFormulas();loadAudit()}catch(e){alert(e.message)}};
-document.addEventListener('click',e=>{const b=e.target.closest('button[data-act]');if(b&&Object.hasOwn(acts,b.dataset.act))acts[b.dataset.act](b.dataset.arg)});
-async function upload(files){for(const f of files){$('uploadStatus').textContent='Uploading '+f.name+'…';const fd=new FormData();fd.append('file',f);fd.append('data_class',$('dataClass').value);fd.append('share_groups',$('shareGroups').value);try{const r=await api('/api/files',{method:'POST',body:fd});$('uploadStatus').textContent='Added '+r.path}catch(e){$('uploadStatus').innerHTML='<span class="removed">'+esc(f.name)+': '+esc(e.message)+'</span>'}}loadFiles();loadAudit()}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b&&b.tagName==='A')e.preventDefault();if(b&&Object.hasOwn(acts,b.dataset.act))acts[b.dataset.act](b.dataset.arg)});
+async function upload(files){for(const f of files){status('Uploading '+f.name+'…');const fd=new FormData();fd.append('file',f);fd.append('data_class',$('dataClass').value);fd.append('share_groups',$('shareGroups').value);try{const r=await api('/api/files',{method:'POST',body:fd});status('Added '+r.path)}catch(e){status(f.name+': '+e.message,true)}}loadFiles();loadAudit()}
 const drop=$('drop');drop.onclick=()=>$('fileInput').click();$('fileInput').onchange=e=>upload(e.target.files);
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');upload(e.dataTransfer.files)};
 function addMsg(cls,html){const d=document.createElement('div');d.className='msg '+cls;d.innerHTML=html;$('log').appendChild(d);$('log').scrollTop=1e9;return d}
@@ -88,10 +131,10 @@ function select(i,el){document.querySelectorAll('.msg.sel').forEach(x=>x.classLi
 $('sources').innerHTML=a.sources.length?a.sources.map(s=>s.kind==='file'?`<div class="item src"><b>[${s.n}]</b> ${esc(s.path)}<small>file version ${esc(s.version)}</small><code>${esc(s.pointer)}</code></div>`:`<div class="item src"><b>[${s.n}]</b> ${esc(s.formula)} v${s.version}<small>= ${esc(s.output)} ${esc(s.unit)}</small><code>${esc(JSON.stringify(s.inputs))}</code></div>`).join(''):'<div class="empty">No figures in this answer.</div>';
 $('removed').innerHTML=a.removed.length?a.removed.map(r=>`<div class="item"><span class="removed">${esc(r.figure)}</span><small>${esc(r.reason)}</small></div>`).join(''):'<div class="empty">None.</div>';
 $('trace').innerHTML=a.trace.map(t=>`<div class="${t.ok?'':'bad'}">${esc(t.tool)} ${esc(JSON.stringify(t.arguments)).slice(0,140)}</div>`).join('')+`<div class="empty mt6">${esc(a.models.join(', '))} · ${a.usage.tokens_in+a.usage.tokens_out} tokens · ${a.usage.seconds}s</div>`}
-$('askForm').onsubmit=async e=>{e.preventDefault();const q=$('q').value.trim();if(!q)return;$('q').value='';addMsg('user',esc(q));$('send').disabled=true;const wait=addMsg('','Working…');
-try{const a=await api('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,conversation_id:conv})});const i=answers.push(a)-1;
-wait.innerHTML=render(a)+(a.suggest_kernel?'<div class="meta">This looks like a job you may repeat. Ask me to save it as a kernel.</div>':'')+`<div class="meta">${a.sources.length} source(s) · ${a.removed.length} removed</div>`;wait.onclick=()=>select(i,wait);select(i,wait);loadAudit();loadKernels();loadFormulas()}
-catch(err){wait.innerHTML='<span class="removed">'+esc(err.message)+'</span>'}finally{$('send').disabled=false}};
+$('askForm').onsubmit=async e=>{e.preventDefault();const q=$('q').value.trim();if(!q||$('send').disabled)return;$('q').value='';$('send').disabled=true;const asked=conv,signedIn=token;
+for(let last;last!==opened;){last=opened;await last.catch(()=>{})}if(asked!==conv){$('send').disabled=false;if(token===signedIn)$('q').value=q;return}addMsg('user',esc(q));const wait=addMsg('','Working…');pending={chat:asked,question:q};
+try{const a=await api('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,conversation_id:asked})});if(token!==signedIn)return;pending=null;if(asked===conv){if(wait.isConnected)showAnswer(wait,a);else await openChat(asked)}loadChats();loadAudit();loadKernels();loadFormulas()}
+catch(err){if(token!==signedIn)return;pending=null;if(asked===conv){if(!wait.isConnected)await openChat(asked).then(()=>{addMsg('user',esc(q));$('log').append(wait)},()=>{});wait.innerHTML='<span class="removed">'+esc(err.message)+'</span>'}}finally{$('send').disabled=false}};
 $('q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('askForm').requestSubmit()}});
 if(token)boot().catch(showLogin);else showLogin();
 </script>

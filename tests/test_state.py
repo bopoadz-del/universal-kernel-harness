@@ -27,7 +27,7 @@ def state_files(h):
 def test_every_state_file_carries_its_schema_version(deployment):
     h, _, _ = make_harness(deployment, [])
     files = state_files(h)
-    assert set(files) == {"formulas.json", "kernels.json", "permissions.json", "drafts.json"}
+    assert set(files) == {"formulas.json", "kernels.json", "permissions.json", "drafts.json", "users.json"}
     for name, doc in files.items():
         assert doc["schema_version"] == SCHEMA_VERSION and doc["kind"] == name.removesuffix(".json")
 

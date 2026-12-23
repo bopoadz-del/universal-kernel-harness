@@ -194,7 +194,8 @@ class LimitsSpec(_Strict):
     max_upload_bytes: Annotated[int, Field(ge=1, le=1024 * 1024 * 1024)] = 50 * 1024 * 1024
     max_history_turns: Annotated[int, Field(ge=1, le=200)] = 5
     max_conversations_per_user: Annotated[int, Field(ge=1, le=10_000)] = 50
-    conversation_ttl_seconds: Annotated[float, Field(gt=0, le=30 * 86_400)] = 86_400.0
+    conversation_ttl_seconds: Annotated[float, Field(gt=0, le=365 * 86_400)] = 30 * 86_400.0
+    max_saved_turns: Annotated[int, Field(ge=1, le=2000)] = 200
     notebook_max_records: Annotated[int, Field(ge=1, le=10_000)] = 200
     notebook_max_bytes: Annotated[int, Field(ge=1, le=16 * 1024 * 1024)] = 32 * 1024
     max_cells: Annotated[int, Field(ge=1, le=100_000_000)] = 2_000_000

@@ -5,6 +5,24 @@
 ### Added
 - An admin page at `/admin`: load formulas and kernels from files, review near-duplicates, see what needs attention,
   withdraw a formula or kernel, and download everything published. Until now kernels could only ship with a deployment.
+- Chats are kept through a page refresh and a restart. The page lists them, opens one with its sources, starts a new
+  one and deletes one. An answer is hidden, and not replayed to a model, once its user may no longer read a file
+  behind it.
+- `kharness eval` and `kharness smoke` ask each question on its own and keep no chat.
+- An uploaded file can be replaced (`PUT`), shared or reclassified (`PATCH`) and deleted (`DELETE /api/files/{id}`) by
+  its owner, from the page or the API, or by an admin through the API.
+
+### People
+- An admin adds and disables people, sets their groups and admin flag, and issues and revokes tokens while the server
+  runs, in the page or through `/api/admin/users`. Saved in `users.json`; only token hashes are kept.
+
+### Changed
+- An idle chat is kept for 30 days by default (`conversation_ttl_seconds`), not one, with up to `max_saved_turns` turns.
+- A user's formula close to a newly published enterprise one waits for review at once, no longer only after the next
+  restart. One review compares it with every enterprise formula that takes the same inputs, and once approved it stays
+  approved after a restart. A user's formula stops at once when one it calls is no longer in use or gives another result.
+- Formulas loaded together count as one change: kernels and users' formulas are checked against all of them at once.
+- An input bound in a formula, shipped seeds included, must be within +/- 1e18; a seed beyond it is refused at start.
 
 ### Providers
 - DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
@@ -13,18 +31,13 @@
 
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.
+- A file that becomes more restricted takes what was written from it along: old answers and notes go only to models
+  allowed the class the file has now, checked before every model call, retry and fallback.
 - Provider keys and extra headers are refused over plain `http` to a non-loopback host.
 - Tokens can expire and can be rotated (`token_expires`, `tokens`); comparison is constant time.
 - Health and readiness give details only to a signed-in caller; every response carries security headers.
 - Uploads are capped after decompression (`max_cells`, `max_pdf_pages`, `max_unzipped_bytes`).
 - The AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; ingress CIDR and log retention are settable.
-
-### Changed
-- A user's formula close to a newly published enterprise one waits for review at once, no longer only after the next
-  restart. One review compares it with every enterprise formula that takes the same inputs, and once approved it stays
-  approved after a restart. A user's formula stops at once when one it calls is no longer in use or gives another result.
-- Formulas loaded together count as one change: kernels and users' formulas are checked against all of them at once.
-- An input bound in a formula, shipped seeds included, must be within +/- 1e18; a seed beyond it is refused at start.
 
 ### Fixed
 - The state files are saved together: an error part-way (a full disk) leaves all of them as they were, and a review,
@@ -33,6 +46,14 @@
 - Changing an enterprise formula could leave another one failing its own test cases, and the service then refused to
   start again. Such a change is refused, saved formulas load in the order they need each other, and a saved formula that
   fails its re-check is suspended and listed for the admin.
+- An upload that cannot be read no longer destroys the stored file of the same name: the new file is read in full first.
+- An upload that is another kind of file under a `.csv`, `.tsv`, `.txt` or `.md` name, or that holds no text or data, is
+  refused; it used to be stored and read as gibberish. So is a PDF or a workbook with a damaged page, font or sheet, which was
+  read without it. Files stored earlier stay listed as they were. A Windows-1252 or UTF-16 text file is read properly.
+- A change to an upload's access is saved before the content changes, so a failed save or a crash never leaves new
+  content readable by someone only the old content was shared with.
+- Sharing an upload with a group you are not in is refused; it used to be dropped without a word.
+- Reading a large upload no longer stops the server from answering other requests.
 - An OpenAI-compatible model that thinks (DeepSeek and others) gets its reasoning back with the turns it wrote; without
   it the provider refuses the second request of any question that uses a tool.
 - A reply the provider aborted part-way is a failed call, retried or passed to the next model, never an answer.

@@ -143,7 +143,7 @@ def test_upload_is_private_to_its_owner_even_under_a_broad_rule(deployment):
     assert h.catalogue.can_read(entry.file_id, "sara", {"finance"})
     assert not h.catalogue.can_read(entry.file_id, "omar", {"hr"})
     # an upload shared with a group the uploader belongs to; nested upload paths are not reachable by others
-    entry2, _ = h.upload(sara, "shared.csv", b"a,b\n1,2\n", ["finance", "hr"], "internal")
+    entry2, _ = h.upload(sara, "shared.csv", b"a,b\n1,2\n", ["finance"], "internal")
     assert entry2 is not None and entry2.readers == ["sara", "group:finance"]
 
 
