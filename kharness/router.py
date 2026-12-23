@@ -90,11 +90,12 @@ class ModelRouter:
                     raise ValueError(f"model {n!r} uses provider {self.profiles[n].provider!r} which has no adapter")
 
     def may_receive(self, role: str, data_classes: set[str]) -> bool:
-        """Whether some model of this role that can be called now is allowed all of these data classes."""
+        """Whether some model of this role that can use tools and be called now is allowed all of these data classes."""
         profiles = [self.profiles[name] for name in self.roles.get(role, [])]
         return any(
             p.provider in self.allowed_providers
             and data_classes <= p.data_classes
+            and p.supports_tools
             and self.adapters[p.provider].available()
             for p in profiles
         )

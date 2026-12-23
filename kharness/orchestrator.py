@@ -9,6 +9,7 @@ import hashlib
 import json
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -482,17 +483,17 @@ class Session:
             record["reason"] = reason
         self.h.audit.append("notebook", record)
 
-    def _note_write(self, action: str, scope: str, write: Any) -> dict:
+    def _note_write(self, action: str, scope: str, write: Callable[[], Note]) -> Note:
         try:
             note = write()
         except NotebookError as exc:
             self._note_audit(f"{action}_refused", scope, None, str(exc))
             raise
         self._note_audit(action, scope, note)
-        return {"status": f"note {action}", "note": note.view()}
+        return note
 
     def _t_save_note(self, scope: str, type: str, content: dict) -> dict:
-        return self._note_write(
+        note = self._note_write(
             "saved",
             scope,
             lambda: self.h.notebook.save(
@@ -508,9 +509,10 @@ class Session:
                 self.files() | self.noted_files,
             ),
         )
+        return {"status": "note saved", "note": note.view()}
 
     def _t_update_note(self, scope: str, id: str, type: str, content: dict) -> dict:
-        return self._note_write(
+        note = self._note_write(
             "updated",
             scope,
             lambda: self.h.notebook.update(
@@ -527,13 +529,16 @@ class Session:
                 self.files() | self.noted_files,
             ),
         )
+        return {"status": "note updated", "note": note.view()}
 
     def _t_delete_note(self, scope: str, id: str) -> dict:
-        return self._note_write(
+        note = self._note_write(
             "deleted",
             scope,
             lambda: self.h.notebook.delete(self.user_id, self.conversation_id, scope, id, self.turn_id),
         )
+        # never its text: the note can be one left out of this turn, or changed since, that this model may not receive
+        return {"status": "note deleted", "id": note.id}
 
     def _t_list_notes(self, scope: str) -> dict:
         scopes = SCOPES if scope == "both" else (scope,)

@@ -115,7 +115,7 @@ def test_a_note_keeps_the_class_it_was_written_under_when_the_file_is_opened_up_
         assert "margins as percent" in alone.notebook_message().content and "restricted" in alone.data_classes()
 
 
-@pytest.mark.parametrize("stopped", ["no key", "not allowed"])
+@pytest.mark.parametrize("stopped", ["no key", "not allowed", "no tools"])
 def test_a_note_is_left_out_while_the_only_model_allowed_it_cannot_be_called(deployment, stopped):
     h, _, _ = make_harness(deployment, [])
     fid = h.catalogue.file_id_for("finance/sales.csv")
@@ -126,13 +126,109 @@ def test_a_note_is_left_out_while_the_only_model_allowed_it_cannot_be_called(dep
     if stopped == "no key":
         h.router.adapters["local"] = ScriptedAdapter([])
         h.router.adapters["local"].ready = False
+    elif stopped == "no tools":
+        h.router.profiles["local-main"].supports_tools = False
     else:
         h.router.allowed_providers.discard("local")
     assert ask(h, "Hello", "c2").answer == "Hello." and got(main, "margins as percent") == set()
     h.router.adapters["local"] = main
     h.router.allowed_providers.add("local")
+    h.router.profiles["local-main"].supports_tools = True
     ask(h, "Hello", "c3")  # back again once it can be
     assert got(main, "margins as percent") == {LOCAL}
+
+
+def test_a_note_is_left_out_when_no_model_may_receive_it_together_with_what_was_read(deployment):
+    """A model for each class is not enough: one of them has to be allowed both, or the note would stop the turn."""
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    public = h.upload(sara, "prices.csv", PLAN, [], "public")[0].file_id
+    private = h.upload(sara, "plan.csv", PLAN, [], "restricted")[0].file_id
+    h.router.profiles["local-main"].data_classes = {"restricted"}
+    session = h.session(sara, "c1")
+    session.inherited_classes |= {"restricted"}
+    h.notebook.save(
+        "sara",
+        "c1",
+        "permanent",
+        "preference",
+        {"preference": "from a restricted file"},
+        "t1",
+        {"restricted"},
+        lambda ref: None,
+        files={private},
+    )
+    h.notebook.save(
+        "sara",
+        "c1",
+        "permanent",
+        "preference",
+        {"preference": "from a public file"},
+        "t1",
+        {"public"},
+        lambda ref: None,
+        files={public},
+    )
+    shown = session.notebook_message().content
+    assert "from a restricted file" in shown and "from a public file" not in shown and "1 more note(s)" in shown
+
+
+@pytest.mark.parametrize("why", ["no model may", "its model cannot be called"])
+@pytest.mark.parametrize("scope", ["permanent", "chat"])
+def test_a_note_this_model_may_not_receive_can_be_deleted_without_its_text(deployment, scope, why):
+    """The user reads the note's id on their own notebook and asks for it to be deleted."""
+    h, _, _ = make_harness(deployment, [SCOPE, "Hello."])
+    ask(h, "Hello")  # the chat is on disk, and its notebook with it
+    fid = h.catalogue.file_id_for("finance/sales.csv")
+    # what was read stays out of the chat's history, so that only the note can carry the class
+    h.notebook.save(
+        "sara",
+        "c1",
+        scope,
+        "preference",
+        {"preference": "margins as percent"},
+        "t1",
+        {"internal"},
+        lambda ref: None,
+        files={fid},
+    )
+    [kept] = h.notes("sara", "c1", (scope,))
+    reclassify(deployment, "confidential" if why == "no model may" else "restricted")
+    h, main, _ = make_harness(deployment, [SCOPE, [("delete_note", {"scope": scope, "id": kept.id})], "Deleted."])
+    h.router.adapters["local"] = ScriptedAdapter([])
+    h.router.adapters["local"].ready = why == "no model may"
+    assert [n.id for n in h.notes("sara", "c1", (scope,))] == [kept.id]
+    assert ask(h, f"Delete my note {kept.id}").answer == "Deleted."
+    assert got(main, "margins as percent") == set() and got(main, kept.id) == {CLOUD}
+    assert h.notes("sara", "c1", (scope,)) == []
+
+
+def test_a_note_changed_by_another_chat_meanwhile_is_deleted_without_its_new_text(deployment):
+    h, main, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "plan.csv", PLAN, [], "restricted")[0].file_id
+    kept = h.notebook.save(
+        "sara", "c1", "permanent", "preference", {"preference": "short"}, "t1", set(), lambda r: None
+    )
+
+    def changed_meanwhile(_messages):
+        h.notebook.update(
+            "sara",
+            "c2",
+            "permanent",
+            kept.id,
+            "preference",
+            {"preference": "from the plan"},
+            "t2",
+            {"restricted"},
+            lambda ref: None,
+            files={fid},
+        )
+        return [("delete_note", {"scope": "permanent", "id": kept.id})]
+
+    main.script += [SCOPE, changed_meanwhile, "Deleted."]
+    ask(h, "Delete my note")
+    assert got(main, "short") == {CLOUD} and got(main, "from the plan") == set() and h.notes("sara", None) == []
 
 
 def test_a_changed_note_keeps_the_files_it_was_first_written_from(tmp_path):
