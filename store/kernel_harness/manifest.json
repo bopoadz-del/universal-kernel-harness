@@ -1,0 +1,14 @@
+{
+  "schema": "store_pack.v1",
+  "id": "kernel_harness",
+  "type": "pack",
+  "name": "Kernel Harness",
+  "version": "0.0.0",
+  "description": "A chat assistant for a company's own files: it answers work questions with any model provider, hosted or local, checks the figures in its answers against the cell, page or formula behind them, links them, and removes the ones that fail. It starts empty: each company loads its own files, formulas and kernels.",
+  "author": "Cerebrum Team",
+  "tags": ["assistant", "documents", "formulas", "kernels", "audit", "self-hosted"],
+  "entrypoint": "scripts/entrypoint.sh",
+  "release_gate": "scripts/release_gate.py",
+  "dockerfile": "Dockerfile",
+  "publisher_id": "cerebrum_platform"
+}

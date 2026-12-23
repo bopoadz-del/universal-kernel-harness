@@ -37,7 +37,11 @@ export ANTHROPIC_API_KEY=...                     # or OPENAI_API_KEY, GEMINI_API
 kharness serve --config my-company/harness.json
 ```
 
-`init` writes a config, an empty data folder and the first admin, and prints the admin's token once. Nothing else is in it: no files, no formulas, no kernels, no people. Sign in with the token, upload files, add people. `--scope` says what may be asked, `--admin` names the first admin, and `--local-model <model>` with `--local-url` adds a model on your own machines, which may read every data class. A hosted model without its key is skipped. The BOQ example below is a filled deployment to try things on; it is no part of a new company.
+`init` writes a config, an empty data folder and the first admin, and prints the admin's token once. Nothing else is in it: no files, no formulas, no kernels, no people. Sign in with the token, upload files, add people. `--scope` says what may be asked, `--admin` names the first admin, `--admin-token-env VAR` makes no token and reads the hash of the admin's from that variable at every start, and `--local-model <model>` with `--local-url` adds a model on your own machines, which may read every data class. A hosted model without its key is skipped. The BOQ example below is a filled deployment to try things on; it is no part of a new company.
+
+### The Store pack
+
+`python scripts/build_store_pack.py` makes `dist/store/kernel_harness`: everything the product's image is built from, with the version, the wheel and the lock file filled in. That folder is what goes into the Store's `block_store/packs`. Its image starts an empty company on its volume at the first start, from `COMPANY_NAME` and the hash of the admin's token, and holds no company's data and no key ([its README](store/kernel_harness/README.md)). The build runs the pack's release gate, and CI builds it on every change.
 
 ## Run it locally
 
