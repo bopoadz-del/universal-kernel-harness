@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+- Chats are kept through a page refresh and a restart. The page lists them, opens one with its sources, starts a new
+  one and deletes one. An answer is hidden, and not replayed to a model, once its user may no longer read a file
+  behind it.
+
+### Changed
+- An idle chat is kept for 30 days by default (`conversation_ttl_seconds`), not one, with up to `max_saved_turns` turns.
+
 ### Providers
 - DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
 - `models[].request_fields` adds what one model needs to its requests.

@@ -252,15 +252,19 @@ def test_an_expired_or_evicted_chat_loses_its_chat_notes(deployment, how):
 
 
 @pytest.mark.parametrize("restarts", [1, 2])
-def test_a_restart_keeps_permanent_notes_and_ends_every_chat(deployment, restarts):
+def test_a_restart_keeps_the_notes_of_every_chat_that_is_kept(deployment, restarts):
     h, _, _ = make_harness(deployment, two_notes())
     ask(h, "sara", "Remember both", "c1")
+    for _ in range(restarts):
+        h, _, _ = make_harness(deployment, [])
+    assert {n.scope for n in h.notebook.notes("sara", "c1")} == {CHAT, PERMANENT}
+    next((h.state_dir / "conversations").glob("*.jsonl")).unlink()  # a crash before the first turn was saved
     for _ in range(restarts):
         h, _, _ = make_harness(deployment, [])
     notes = h.notebook.notes("sara", "c1")
     assert [(n.scope, n.content) for n in notes] == [(PERMANENT, {"preference": "money in USD"})]
     cleared = [e["record"] for e in h.audit.tail(100) if e["kind"] == "chat_notebooks_cleared"]
-    assert cleared == [{"cause": "boot", "count": 1}]  # the first restart cleared the chat; later ones find none
+    assert cleared == [{"cause": "boot", "count": 1}]
 
 
 def test_a_turn_with_no_chat_has_no_chat_notebook(deployment):

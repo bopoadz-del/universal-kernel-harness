@@ -314,6 +314,7 @@ class Session:
         self.models: list[str] = []
         # Classes of the earlier turns whose text this session replays to a model (see history.ConversationStore).
         self.inherited_classes: set[str] = set()
+        self.inherited_files: set[str] = set()  # and the files those turns rest on
         # what this chat has shown so far: the user's messages and the answers it showed after their exit check (the
         # replayed history and this turn's question). A user_choice may record only figures stated here.
         self.shown: list[str] = []
@@ -333,6 +334,10 @@ class Session:
 
     def data_classes(self) -> set[str]:
         return self._classes()
+
+    def files(self) -> set[str]:
+        """Every file behind this turn's answer: what it was shown, plus what stands behind replayed history."""
+        return self.inherited_files | self.sandbox.files()
 
     def _complete(self, role: str, messages: list[Message], tools: list[str]) -> ModelResponse:
         resp, profile = self.h.router.complete(
@@ -617,10 +622,15 @@ class Session:
         return None, "scope check unreadable"
 
     def ask(
-        self, question: str, history: list[Message] | None = None, history_classes: set[str] | None = None
+        self,
+        question: str,
+        history: list[Message] | None = None,
+        history_classes: set[str] | None = None,
+        history_files: set[str] | None = None,
     ) -> TurnResult:
         b = self.h.budgets
         self.inherited_classes = set(history_classes or ())
+        self.inherited_files = set(history_files or ())
         self.shown = [m.content for m in history or () if m.role in ("user", "assistant")] + [question]
         started = time.monotonic()
         self.started = self.clock()

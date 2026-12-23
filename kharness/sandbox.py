@@ -53,6 +53,11 @@ class Sandbox:
         self.permitted = catalogue.permitted(user_id, groups, admin)
         self.evidence = Evidence()
         self.data_classes: set[str] = set()
+        self.summarised: set[str] = set()  # files the model was shown a summary of
+
+    def files(self) -> set[str]:
+        """Every file some of whose content the model was shown."""
+        return self.evidence.files | self.summarised
 
     def _file(self, file_id: str) -> ParsedFile:
         # a file the user may not read does not exist from the model's point of view
@@ -66,6 +71,7 @@ class Sandbox:
     def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
         hits = self.catalogue.query(text, self.permitted, limit)
         for h in hits:
+            self.summarised.add(h["file_id"])
             self.data_classes.add(self.catalogue.entry(h["file_id"]).data_class)
         return hits
 

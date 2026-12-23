@@ -12,7 +12,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -69,7 +69,8 @@ class Limits:
     max_upload_bytes: int = 50 * 1024 * 1024
     max_history_turns: int = 5
     max_conversations_per_user: int = 50
-    conversation_ttl_seconds: float = 86_400.0
+    conversation_ttl_seconds: float = 30 * 86_400.0
+    max_saved_turns: int = 200
     notebook_max_records: int = 200  # live records per notebook scope (permanent, chat)
     notebook_max_bytes: int = 32 * 1024  # serialised size of one scope's live records
     max_cells: int = ParseLimits.max_cells
@@ -159,16 +160,19 @@ class Harness:
                 old,
             )
             self.audit.append("notebooks_under_other_project", {"project": old, "count": count})
-        # conversations live in memory, so none survives a restart: neither does any chat notebook
-        cleared = self.notebook.end_all_chats()
-        if cleared:
-            self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
         self.conversations = ConversationStore(
+            self.state_dir / "conversations",
             lim.max_history_turns,
             lim.max_conversations_per_user,
             lim.conversation_ttl_seconds,
+            max(lim.max_saved_turns, lim.max_history_turns),
             on_drop=self._conversation_dropped,
         )
+        self.conversations.sweep()
+        # a chat notebook lives as long as its conversation: one that has none (a crash in its first turn) goes
+        cleared = self.notebook.end_other_chats(self.conversations.everyone())
+        if cleared:
+            self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
         self._load_formulas()
         self._load_kernels()
         # seeds or formulas may have changed since kernels were approved: re-run every worked example on boot
@@ -308,13 +312,29 @@ class Harness:
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        history, classes = self.conversations.context(user.id, conversation_id)
+        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+        history, classes, files = self.conversations.context(user.id, conversation_id, permitted)
         session = self.session(user, conversation_id)
-        result = session.ask(question, history, classes)
+        result = session.ask(question, history, classes, files)
+        shown = {k: v for k, v in asdict(result).items() if k != "answer"}
+        # the tools' own replies are the files' content at length: the page does not show them, so they are not kept
+        shown["trace"] = [{k: t[k] for k in ("tool", "arguments", "ok")} for t in result.trace]
         self.conversations.record(
-            user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
+            user.id,
+            conversation_id,
+            question,
+            result.answer,
+            session.data_classes(),
+            session.reply,
+            session.files(),
+            shown,
         )
         return result
+
+    def transcript(self, user: User, conversation_id: str) -> dict[str, Any] | None:
+        """One of the user's conversations as they saw it, without the answers whose files they may no longer read."""
+        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+        return self.conversations.transcript(user.id, conversation_id, permitted)
 
     # ---------- uploads ----------
     def upload(
@@ -593,6 +613,7 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             max_history_turns=lim.max_history_turns,
             max_conversations_per_user=lim.max_conversations_per_user,
             conversation_ttl_seconds=lim.conversation_ttl_seconds,
+            max_saved_turns=lim.max_saved_turns,
             notebook_max_records=lim.notebook_max_records,
             notebook_max_bytes=lim.notebook_max_bytes,
             max_cells=lim.max_cells,

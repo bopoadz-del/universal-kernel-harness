@@ -402,10 +402,11 @@ class Notebook:
             path.unlink(missing_ok=True)
             return existed
 
-    def end_all_chats(self) -> int:
-        """Clear every chat notebook (on boot: conversations live in memory, so none survives a restart)."""
+    def end_other_chats(self, kept: Iterable[tuple[str, str]]) -> int:
+        """Clear every chat notebook but those of the `kept` conversations, given as (user, conversation)."""
         with self._lock:
-            files = sorted((self.root / CHAT).glob("*.json"))
+            keep = {self._path(CHAT, user, conversation) for user, conversation in kept}
+            files = sorted(set((self.root / CHAT).glob("*.json")) - keep)
             for path in files:
                 path.unlink()
             return len(files)
