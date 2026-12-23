@@ -67,6 +67,7 @@ ignore = [
   "S101",   # assert is how pytest checks
   "RET504", # naming a value before returning it reads better here
   "S603",   # subprocess with argument lists, no shell, in tests and tools
+  "UP046", "UP047",  # type parameters need 3.12, and products carry this source on 3.11 (tests/test_python_floor.py)
 ]
 
 [tool.ruff.lint.per-file-ignores]

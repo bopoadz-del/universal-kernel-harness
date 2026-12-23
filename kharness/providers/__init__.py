@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from pydantic import ValidationError
@@ -17,7 +17,10 @@ MESSAGING: dict[str, type[MessagingProvider]] = {"whatsapp_cloud": WhatsAppCloud
 SPREADSHEET: dict[str, type[SheetProvider]] = {"google_sheets": GoogleSheets}
 
 
-def build_provider[P: Provider](
+P = TypeVar("P", bound=Provider)
+
+
+def build_provider(
     kinds: Mapping[str, type[P]], where: str, name: str, settings: dict[str, Any], client: httpx.Client | None = None
 ) -> P:
     """The provider a config names, with its own settings checked and every secret it needs present.
