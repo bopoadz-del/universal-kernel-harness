@@ -53,6 +53,15 @@ form.ask{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line)
     <div class="block"><h2>Sources</h2><div id="sources" class="empty">Select an answer to see its sources.</div></div>
     <div class="block"><h2>Removed figures</h2><div id="removed" class="empty">None.</div></div>
     <div class="block"><h2>How it was answered</h2><div id="trace" class="trace empty">Nothing yet.</div></div>
+    <div class="block" id="peopleBlock" hidden><h2>People</h2>
+      <div id="newToken" class="item" hidden></div>
+      <form id="personForm"><label class="mt0" for="personId">User id (cannot be changed or reused)</label><input id="personId" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]*" title="Letters, digits, dot, dash and underscore">
+      <label for="personName">Name</label><input id="personName" maxlength="200">
+      <label for="personGroups">Groups (comma separated)</label><input id="personGroups">
+      <label for="personRole">Role</label><select id="personRole"><option value="">User</option><option value="admin">Admin</option></select>
+      <label for="tokenDays">New tokens work for (days, empty: until revoked)</label><input id="tokenDays" type="number" min="1" max="3650" value="90">
+      <button class="mt12">Add person</button></form>
+      <div id="people" class="mt12"></div></div>
     <div class="block"><h2>Audit trail</h2><div id="audit"></div></div>
   </aside>
 </main>
@@ -64,8 +73,8 @@ async function api(path,opts={}){opts.headers=Object.assign({},opts.headers||{},
 function errText(x){if(!x)return '';if(typeof x==='string')return x;if(x.message)return x.message+(x.failures||[]).map(f=>' | '+f.model+' ('+f.provider+'): '+f.kind+(f.status?' '+f.status:'')+(f.reason?' '+f.reason:'')).join('');return JSON.stringify(x)}
 function showLogin(){$('login').style.display='flex'}
 $('signin').onclick=async()=>{token=$('token').value.trim();try{await boot();sessionStorage.setItem('kh_token',token)}catch(e){$('loginErr').hidden=false;$('loginErr').textContent=e.message}};
-$('logout').onclick=()=>{sessionStorage.removeItem('kh_token');token='';showLogin()};
-async function boot(){const me=await api('/api/me');$('login').style.display='none';$('who').textContent=me.name+(me.admin?' · admin':'');$('ent').textContent=me.enterprise+' · Kernel Harness';await Promise.all([loadFiles(),loadKernels(),loadFormulas(),loadAudit()])}
+$('logout').onclick=()=>{sessionStorage.removeItem('kh_token');token='';people=[];$('peopleBlock').hidden=true;$('newToken').hidden=true;$('newToken').textContent='';showLogin()};
+async function boot(){const me=await api('/api/me');$('login').style.display='none';$('who').textContent=me.name+(me.admin?' · admin':'');$('ent').textContent=me.enterprise+' · Kernel Harness';$('peopleBlock').hidden=!me.admin;await Promise.all([me.admin?loadPeople():null,loadFiles(),loadKernels(),loadFormulas(),loadAudit()])}
 async function loadFiles(){const f=await api('/api/files');$('files').innerHTML=f.length?f.map(e=>`<div class="item">${esc(e.path)}<span class="tag">${esc(e.data_class)}</span><small>${esc(e.sheets.map(s=>s.sheet+' ('+s.rows+' rows)').join(', ')||e.kind)}</small></div>`).join(''):'<div class="empty">No files yet.</div>'}
 async function loadKernels(){const k=await api('/api/kernels');let h=k.kernels.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.layer}</span><small>${esc(x.purpose)} · used ${x.uses}</small></div>`).join('');
 h+=k.drafts.map(x=>`<div class="item">${esc(x.name)}<span class="tag">${x.status}</span><small>${esc(x.purpose)}${x.note?' · '+esc(x.note):''}</small><button class="ghost" data-act="approveKernel" data-arg="${esc(x.name)}">Approve</button></div>`).join('');
@@ -73,8 +82,19 @@ h+=k.merge_candidates.map(m=>`<div class="item"><small>Overlapping: ${esc(m[0])}
 h+=k.retire_candidates.map(n=>`<div class="item"><small>Unused for 90 days: ${esc(n)}</small><button class="ghost" data-act="retireKernel" data-arg="${esc(n)}">Retire</button></div>`).join('');$('kernels').innerHTML=h||'<div class="empty">No kernels yet.</div>'}
 async function loadFormulas(){const f=await api('/api/formulas');let h=f.formulas.map(x=>`<div class="item">${esc(x.name)}${x.status!=='active'?`<span class="tag">${x.status}</span>`:''}<small>${esc(x.quantity)} (${esc(x.unit)}) from ${esc(x.inputs.map(i=>i.name).join(', '))}</small></div>`).join('');
 h+=f.drafts.map(d=>`<div class="item">${esc(d.name)}<span class="tag">draft</span><small>${esc(d.expression)}</small><button class="ghost" data-act="approveFormula" data-arg="${esc(d.draft_id)}">Approve</button></div>`).join('');$('formulas').innerHTML=h||'<div class="empty">No formulas yet.</div>'}
-async function loadAudit(){const a=await api('/api/audit');$('audit').innerHTML=a.slice().reverse().slice(0,15).map(e=>`<div class="item"><b>${esc(e.kind)}</b><small>${new Date(e.ts*1000).toLocaleString()} · ${esc((e.record.question||e.record.kernel||e.record.formula||e.record.path||'').toString().slice(0,60))}</small><code>${e.hash.slice(0,16)}</code></div>`).join('')||'<div class="empty">No records yet.</div>'}
-const acts={};
+async function loadAudit(){const a=await api('/api/audit');$('audit').innerHTML=a.slice().reverse().slice(0,15).map(e=>`<div class="item"><b>${esc(e.kind)}</b><small>${new Date(e.ts*1000).toLocaleString()} · ${esc((e.record.question||e.record.kernel||e.record.formula||e.record.path||e.record.person||'').toString().slice(0,60))}</small><code>${e.hash.slice(0,16)}</code></div>`).join('')||'<div class="empty">No records yet.</div>'}
+const acts={};let people=[];
+const splitGroups=s=>s.split(',').map(x=>x.trim()).filter(Boolean),tokenExpiry=()=>{const d=Number($('tokenDays').value);return d?new Date(Date.now()+d*864e5).toISOString():null},json=(method,body)=>({method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}),personPath=p=>'/api/admin/users/'+encodeURIComponent(p.id);
+async function loadPeople(){people=await api('/api/admin/users');const b=(act,i,text)=>`<button class="ghost mt6" data-act="${act}" data-arg="${i}">${text}</button> `;
+$('people').innerHTML=people.map((p,i)=>`<div class="item"><b>${esc(p.name)}</b>${p.admin?'<span class="tag">admin</span>':''}${p.disabled?'<span class="tag">disabled</span>':''}<small>${esc(p.id)}${p.groups.length?' · '+esc(p.groups.join(', ')):''}${p.from_config?' · set up in the config file':''}</small>${p.tokens.map((t,j)=>`<small>Token ${esc(t.id)} · ${t.expired?'expired':t.expires?'until '+esc(new Date(t.expires).toLocaleDateString()):'no end date'}</small>${b('revokeToken',i+' '+j,'Revoke')}`).join('')||'<small>No token</small>'}<div>${b('issueToken',i,'New token')}${p.from_config?'':b('editGroups',i,'Groups')+b('switchAdmin',i,p.admin?'Make user':'Make admin')}${b('switchPerson',i,p.disabled?'Enable':'Disable')}</div></div>`).join('')}
+function showToken(r){const n=$('newToken');n.hidden=false;n.textContent='Token for '+r.id+', shown only now: ';const c=document.createElement('code');c.textContent=r.token;n.append(c)}
+async function peopleCall(path,opts){$('newToken').hidden=true;$('newToken').textContent='';try{const r=await api(path,opts);if(r.token)showToken(r);if((await api('/api/me')).admin)await loadPeople();else await boot();loadAudit();return true}catch(e){alert(e.message);return false}}
+$('personForm').onsubmit=async e=>{e.preventDefault();if(await peopleCall('/api/admin/users',json('POST',{id:$('personId').value.trim(),name:$('personName').value.trim(),groups:splitGroups($('personGroups').value),admin:$('personRole').value==='admin',expires:tokenExpiry()})))for(const id of ['personId','personName','personGroups','personRole'])$(id).value=''};
+acts.issueToken=i=>peopleCall(personPath(people[i])+'/tokens',json('POST',{expires:tokenExpiry()}));
+acts.revokeToken=a=>{const[i,j]=a.split(' '),p=people[i],t=p.tokens[j];if(confirm(`Revoke token ${t.id} of ${p.name}? It stops working at once.`))peopleCall(personPath(p)+'/tokens/'+encodeURIComponent(t.id),{method:'DELETE'})};
+acts.editGroups=i=>{const g=prompt('Groups of '+people[i].name+' (comma separated)',people[i].groups.join(', '));if(g!==null)peopleCall(personPath(people[i]),json('PATCH',{groups:splitGroups(g)}))};
+acts.switchAdmin=i=>{const p=people[i];if(p.admin||confirm(`Make ${p.name} an admin? Admins read every file and manage people.`))peopleCall(personPath(p),json('PATCH',{admin:!p.admin}))};
+acts.switchPerson=i=>{const p=people[i];if(p.disabled||confirm(`Disable ${p.name}? They are signed out at once.`))peopleCall(personPath(p),json('PATCH',{disabled:!p.disabled}))};
 acts.approveKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/approve`,{method:'POST'});loadKernels();loadAudit()}catch(e){alert(e.message)}};
 acts.retireKernel=async n=>{try{await api(`/api/kernels/${encodeURIComponent(n)}/retire`,{method:'POST'});loadKernels()}catch(e){alert(e.message)}};
 acts.approveFormula=async d=>{try{const r=await api(`/api/formulas/drafts/${encodeURIComponent(d)}/approve`,{method:'POST'});if(r.status!=='active')alert('Saved, waiting for review: '+r.review_note);loadFormulas();loadAudit()}catch(e){alert(e.message)}};

@@ -6,13 +6,12 @@ run time (uploads, upload permissions, approved formulas and kernels, the audit 
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import logging
 import threading
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +37,7 @@ from .history import ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
 from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
+from .people import People, User, hash_token, read_saved
 from .router import ModelProfile, ModelRouter
 from .state import read_state, write_state
 from .types import PolicyError, check_data_class
@@ -45,21 +45,9 @@ from .types import PolicyError, check_data_class
 log = logging.getLogger("kharness")
 
 
-@dataclass
-class User:
-    id: str
-    name: str
-    groups: set[str]
-    token_sha256: str
-    admin: bool = False
-    token_expires: datetime | None = None  # the main token works until this time; None: no expiry
-    # further (hash, expiry) pairs, so a token can be rotated: the new one is added, the old one expires
-    more_tokens: tuple[tuple[str, datetime | None], ...] = ()
-
-    def token_hashes(self, now: datetime) -> list[str]:
-        """The token hashes this user may sign in with at ``now``: expired ones are left out."""
-        pairs = [(self.token_sha256, self.token_expires), *self.more_tokens]
-        return [h for h, expires in pairs if expires is None or now < expires]
+def _lost_rights(before: User, now: User | None) -> bool:
+    """Whether someone may no longer do or read something they could (None: they may not sign in)."""
+    return now is None or not before.groups <= now.groups or (before.admin and not now.admin)
 
 
 @dataclass
@@ -89,10 +77,6 @@ class Settings:
     allow_state_reset: bool = False
 
 
-def hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
 class Harness:
     def __init__(
         self, settings: Settings, router: ModelRouter, budgets: Budgets | None = None, limits: Limits | None = None
@@ -114,6 +98,9 @@ class Harness:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()  # re-entrant: save_state writes the drafts too
         self.audit = AuditLog(self.state_dir / "audit.jsonl")
+        # the config's users with what an admin changed at run time: from here on `settings.users` is who may sign in
+        self.people = People(settings.users, self.state_dir, lambda: self.now(), self._set_users, self.audit.append)
+        self.settings = replace(settings, users=self.people.users)
         manifest_path = d / "permissions.json"
         if manifest_path.exists():
             rules = PermissionsManifest.from_file(manifest_path).rules
@@ -266,6 +253,16 @@ class Harness:
         return True, ", ".join(m.name for m in models)
 
     # ---------- users ----------
+    def _set_users(self, users: dict[str, User]) -> None:
+        """Let a change of people count, and end the chats of everyone it took a right from: their earlier turns may
+        hold what they could read before, and every next question would show those turns to the model again."""
+        before = self.settings.users
+        self.settings = replace(self.settings, users=users)
+        for u in before.values():
+            if _lost_rights(u, users.get(u.id)):
+                for conversation_id in self.conversations.conversations(u.id):
+                    self.conversations.end(u.id, conversation_id)
+
     def authenticate(self, token: str) -> User | None:
         """The user this token belongs to, or None. Hashes are compared in constant time; an expired token fails."""
         h = hash_token(token)
@@ -308,12 +305,19 @@ class Harness:
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        history, classes = self.conversations.context(user.id, conversation_id)
-        session = self.session(user, conversation_id)
-        result = session.ask(question, history, classes)
-        self.conversations.record(
-            user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
-        )
+        try:
+            history, classes = self.conversations.context(user.id, conversation_id)
+            session = self.session(user, conversation_id)
+            result = session.ask(question, history, classes)
+            self.conversations.record(
+                user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
+            )
+        finally:
+            if _lost_rights(user, self.settings.users.get(user.id)):  # while the answer was on its way
+                self.conversations.end(user.id, conversation_id)
+            elif conversation_id not in self.conversations.conversations(user.id):
+                # a chat whose first question failed is no chat yet: its notes would outlive every rule on chats
+                self._conversation_dropped(user.id, conversation_id)
         return result
 
     # ---------- uploads ----------
@@ -553,6 +557,11 @@ def unknown_owners(data_dir: Path, user_ids: set[str] | dict[str, Any]) -> list[
     return sorted({str(rule["owner"]) for rule in rules.values()} - set(user_ids))
 
 
+def added_people(state_dir: Path) -> set[str]:
+    """The ids of the people an admin added at run time, disabled ones too."""
+    return {p.id for p in read_saved(state_dir).values() if p.added}
+
+
 def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
     """Validate the config in full (schema, references, token hashes, directories), then boot the harness."""
     cfg = read_config(Path(path))
@@ -569,9 +578,9 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
         )
         for u in cfg.users
     }
-    owners = unknown_owners(data_dir, users)
+    owners = unknown_owners(data_dir, {*users, *added_people(state_dir)})
     if owners:
-        raise ConfigError(f"{data_dir / 'permissions.json'} names owners that are not users of this config: {owners}")
+        raise ConfigError(f"{data_dir / 'permissions.json'} names owners that are not users: {owners}")
     settings = Settings(
         enterprise_name=cfg.enterprise_name,
         scope=cfg.scope,
