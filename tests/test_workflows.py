@@ -501,6 +501,24 @@ def test_live_smoke_minimum_score_is_pinned_and_positive() -> None:
     assert "--questions example/questions.json" in run
 
 
+@pytest.mark.parametrize(("smoke", "scored"), [(0, 0), (1, 0), (0, 1), (1, 1)])
+def test_live_smoke_scores_the_set_even_when_the_first_question_fails(tmp_path, smoke: int, scored: int) -> None:
+    tool = tmp_path / "kharness"
+    tool.write_text(
+        f'#!/bin/bash\necho "$1" >> {tmp_path}/calls\ncase $1 in smoke) exit {smoke};; eval) exit {scored};; esac\n'
+    )
+    tool.chmod(0o755)
+    run = step_with("ci.yml", "live-smoke", "kharness eval")["run"]
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    code = subprocess.run(["bash", "-e", "-c", run], env=env, cwd=tmp_path, check=False).returncode
+    assert (tmp_path / "calls").read_text().split() == ["check-config", "smoke", "eval"]
+    assert code == (1 if smoke or scored else 0)
+
+
+def test_live_smoke_spends_nothing_on_a_pull_request() -> None:
+    assert "github.event_name != 'pull_request'" in jobs("ci.yml")["live-smoke"]["if"]
+
+
 def test_image_job_saves_the_image_the_deploy_jobs_consume() -> None:
     """Every caller that deploys asks checks.yml to save the image; the image job saves the image it checked; each
     deploy job downloads that artifact and hands exactly that archive to deploy_aws.sh."""

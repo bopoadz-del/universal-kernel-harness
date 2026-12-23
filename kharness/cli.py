@@ -355,9 +355,11 @@ def evaluate(
         print(f"FAIL: no user {user_id!r} in config")
         return 2
     results = []
+    spent = {"tokens_in": 0, "tokens_out": 0, "usd": 0.0}
     for q in items:
         try:
             r = h.ask_once(u, q["question"])
+            spent = {k: v + r.usage[k] for k, v in spent.items()}
             misses = score_answer(q, r.answer, r.declined, r.removed, r.sources)
             row = {"id": q["id"], "passed": not misses, "misses": misses, "answer": r.answer, "models": r.models}
         except (ProviderError, PolicyError, ValueError) as exc:
@@ -371,7 +373,7 @@ def evaluate(
         results.append(row)
         print(
             f"{'PASS' if row['passed'] else 'FAIL'} {row['id']}"
-            + ("" if row["passed"] else ": " + "; ".join(row["misses"]))
+            + ("" if row["passed"] else ": " + "; ".join(row["misses"]) + f"\n  answer: {row['answer']!r}")
         )
     passed = sum(r["passed"] for r in results)
     score = passed / len(results)
@@ -379,8 +381,9 @@ def evaluate(
         f"SCORE {passed}/{len(results)} = {score:.2f} (pass mark {min_score:.2f})"
         + (f" for model {model}" if model else "")
     )
+    print(f"spent: {spent['tokens_in']} tokens in, {spent['tokens_out']} out, {spent['usd']:.2f} USD")
     if report:
-        report.write_text(json.dumps({"model": model, "score": score, "results": results}, indent=1))
+        report.write_text(json.dumps({"model": model, "score": score, "spent": spent, "results": results}, indent=1))
     return 0 if score >= min_score else 1
 
 
