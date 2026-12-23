@@ -907,10 +907,15 @@ class Session:
             data = json.loads(text[start:end])
         except ValueError:
             return {"values": [], "missing": ["worker returned no structured result"], "rejected": []}
+        values = data.get("values", [])
         good, bad = [], []
-        for v in data.get("values", []):
-            ptr = v.get("pointer")
-            if ptr in self.sandbox.evidence.values and str(self.sandbox.evidence.values[ptr]) == str(v.get("value")):
+        for v in values if isinstance(values, list) else [values]:
+            ptr = v.get("pointer") if isinstance(v, dict) else None  # a model may write any shape
+            if (
+                isinstance(ptr, str)
+                and ptr in self.sandbox.evidence.values
+                and str(self.sandbox.evidence.values[ptr]) == str(v.get("value"))
+            ):
                 good.append(v)
             else:
                 bad.append(v)
@@ -987,10 +992,15 @@ class Session:
             asked = []
             try:
                 resp, results = self._step(messages)
-            except (ProviderError, PolicyError) as exc:  # of this model, or of a worker's
+            except Exception as exc:  # of this model, of a worker's, or one nobody expected
                 if best is None:
                     raise
-                log.warning("an answer could not be corrected; the first one stands", extra={"reason": str(exc)})
+                known = isinstance(exc, (ProviderError, PolicyError))
+                log.warning(
+                    "an answer could not be corrected; the first one stands",
+                    extra={"reason": f"{type(exc).__name__}: {exc}"},
+                    exc_info=not known,
+                )
                 break
             if resp.finish == FINISH_REFUSED:
                 if best is not None:

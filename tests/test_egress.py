@@ -629,3 +629,14 @@ def test_a_users_actions_are_found_without_reading_anybody_elses(deployment, mon
     assert [a["shown"].get("text") for a in shown[1:]] == ["sara xxx", "sara xx", "sara x", "sara "[:-1]]
     assert len(read) == 5
     assert [a["shown"].get("text") for a in h.actions_view(sara, newest=2)] == ["Call", "sara xxx", "sara xx"]
+
+
+def test_the_class_an_action_was_asked_under_counts_when_it_is_carried_out(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    services, clock = connect(h, monkeypatch)
+    step = {"at": clock.after(hours=1), "tool": "send_message", "arguments": HELLO}
+    action = run(session(h), "schedule_step", **step)["action"]["id"]
+    h.messaging.data_classes = frozenset({"public"})
+    clock.move(hours=1)
+    assert h.scheduler.run_due() == [action]
+    assert (h.egress.store.get(action).state, services.sent) == ("refused", [])

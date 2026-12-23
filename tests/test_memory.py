@@ -11,7 +11,7 @@ from kharness.harness import Limits
 from kharness.memory import PROVENANCE
 
 from .conftest import SALES_CSV, make_harness
-from .services import Clock, connect, incoming, text_message
+from .services import Clock, connect, incoming, messaging_config, text_message
 from .test_conformance import REVENUE, returned
 from .test_doors_contract import run, session, traces
 from .test_end_to_end import FID, HR, SCOPE_OK
@@ -362,3 +362,20 @@ def test_a_sheet_taken_away_or_made_stricter_takes_along_what_rests_on_it(deploy
         later = session(h)
         assert texts(read(later)) == ["Steel comes first"]
         assert "restricted" in later.data_classes()
+
+
+@pytest.mark.parametrize("read", ["read_messages", "read_memory", "list_actions"])
+def test_what_was_kept_under_a_stricter_class_still_counts_with_it(deployment, monkeypatch, read):
+    h, _, _ = make_harness(deployment, [])
+    services, clock = connect(h, monkeypatch, messaging_config(inbound_data_class="restricted"))
+    h.receive(*incoming(text_message("m1", "The gate word is tulip")))
+    first = session(h)
+    run(first, "read_messages")
+    run(first, "write_memory", text="Gate word: tulip", provenance="model_inference", retention="chat")
+    run(first, "schedule_step", at=clock.after(hours=1), tool="remind", arguments={"text": "Tulip"})
+    h.messaging.inbound_class = "internal"
+    later = session(h)
+    assert run(later, read)["status"] == "OK"
+    assert "restricted" in later.data_classes()
+    assert run(later, "send_message", to="crew", text="The gate word is tulip")["status"] == "DENIED"
+    assert services.sent == []
