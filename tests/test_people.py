@@ -242,7 +242,7 @@ def test_a_change_that_cannot_be_saved_does_not_count(deployment, monkeypatch):
 # ---------- with a config file ----------
 def write_config(tmp_path, deployment, users, **more):
     cfg = {
-        "enterprise_name": "Acme",
+        "enterprise_name": "Enterprise",
         "scope": "Work.",
         "data_dir": str(deployment),
         "state_dir": str(tmp_path / "state"),
@@ -448,3 +448,28 @@ def test_someone_the_config_took_over_and_then_dropped_is_gone(tmp_path, deploym
     assert load_config(write_config(tmp_path, deployment, OWNERS | {"lea": {}})).authenticate(token).id == "lea"
     h = load_config(write_config(tmp_path, deployment, OWNERS))
     assert h.authenticate(token) is None and "lea" not in {p["id"] for p in h.people.view()}
+
+
+def test_a_boot_that_failed_changed_nobody(tmp_path, deployment):
+    path = write_config(tmp_path, deployment, OWNERS)
+    h = load_config(path)
+    token, _ = h.people.add(h.settings.users["ops"], "lea", "Lea", ["finance"], True)
+    formulas = h.state_dir / "formulas.json"
+    good = formulas.read_text()
+    formulas.write_text("{")
+    with pytest.raises(CorruptStateError):
+        load_config(write_config(tmp_path, deployment, OWNERS | {"lea": {}}))
+    formulas.write_text(good)
+    u = load_config(write_config(tmp_path, deployment, OWNERS)).authenticate(token)
+    assert (u.name, u.groups, u.admin) == ("Lea", {"finance"}, True)
+
+
+@pytest.mark.parametrize("chats", [2, 3])
+def test_every_open_chat_ends_with_the_right(deployment, chats):
+    c, h, _ = client(deployment, [SCOPE, "An answer."] * chats)
+    lea = add(c, groups=["finance"])
+    for n in range(chats):
+        c.post("/api/ask", headers=lea, json={"question": "q", "conversation_id": f"c{n}"})
+    assert len(h.conversations.conversations("lea")) == chats
+    patch(c, "lea", groups=[])
+    assert h.conversations.conversations("lea") == []

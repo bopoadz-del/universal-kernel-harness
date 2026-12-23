@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Set-up
+- `kharness init` starts a new, empty company: config, data folder and first admin.
+- `kharness backup` and `kharness restore` archive the state directory and bring it back, every file checked.
+
 ### People
 - An admin adds and disables people, sets their groups and admin flag, and issues and revokes tokens while the server
   runs, in the page or through `/api/admin/users`. Saved in `users.json`; only token hashes are kept.

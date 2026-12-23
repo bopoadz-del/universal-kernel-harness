@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
+from .backup import STAGE
 from .catalogue import Catalogue, CatalogueEntry, FileAccess, ParseLimits, PermissionsManifest
 from .config import (
     ConfigError,
@@ -96,6 +97,11 @@ class Harness:
         self.state_dir = Path(settings.state_dir).resolve()
         self.uploads_dir = self.state_dir / "uploads"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        if (self.state_dir / STAGE).exists():
+            raise ConfigError(
+                f"a restore into {self.state_dir} was cut short, so its state is not whole; move the directory aside "
+                "and restore the backup again"
+            )
         self._lock = threading.RLock()  # re-entrant: save_state writes the drafts too
         self.audit = AuditLog(self.state_dir / "audit.jsonl")
         # the config's users with what an admin changed at run time: from here on `settings.users` is who may sign in
@@ -162,6 +168,7 @@ class Harness:
         self.kernels.reverify_all(cause="boot")
         self.save_state()
         self.catalogue.ingest_all()
+        self.people.save()
         # the drawing reader's declared vision model (None: not configured) and the HTTP client it is called with
         self.vision: VisionSpec | None = None
         self.http_client: httpx.Client | None = None

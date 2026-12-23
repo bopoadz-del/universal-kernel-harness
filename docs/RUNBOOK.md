@@ -18,9 +18,9 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
 | --- | --- | --- |
 | Not ready (503) | `/api/ready` 503 | check the provider key parameters in SSM and `allowed_providers`; run `kharness check-config --require-provider` |
 | Every provider failed | `/api/ask` 502 with `failures` | read the logged reasons; check provider status and quotas |
-| Corrupt state file | the process refuses to start and names the file | restore the file from EFS backup, or set `allow_state_reset: true` to start from the seed (audited) |
+| Corrupt state file | the process refuses to start and names the file | restore the file from a backup (below), or set `allow_state_reset: true` to start from the seed (audited) |
 | Torn audit line | `audit_recovered` entry, shown in admin status | nothing; the partial line is kept beside the log |
-| Audit anchor mismatch | `audit.tail_error` in admin status, `verify-audit` fails | restore `audit.jsonl` from backup; treat as possible tampering |
+| Audit anchor mismatch | `audit.tail_error` in admin status, `verify-audit` fails | restore the state from backup (below); treat as possible tampering |
 | Flagged kernel | listed in admin status | review the kernel against the current formulas; retire or re-approve it |
 
 ## Deploy and roll back
@@ -31,6 +31,19 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
   `scripts/deploy_aws.sh rollback [TAG]` does the same from a workstation. Only CI-verified digests deploy.
 - State migrations: `kharness migrate-state` upgrades the state files; `kharness migrate-state --down` returns them
   to release 0.1.0's schema before rolling back across a schema change (README, Rolling back a release).
+
+- Roll back past the release that brought `users.json`: older releases do not read it, so everyone in the config can
+  sign in again and added people cannot. Put those changes in the config first.
+
+## Back up and restore
+
+- Back up: `kharness backup --config <config> --out <new file>.tar.gz`, also beside the running server. It holds the
+  whole state directory (uploads, audit log, people, notebooks, formulas, kernels), so store it like the files
+  themselves. Keep the config and the data folder with it; they are not in it. On AWS the file system also has AWS
+  Backup.
+- Restore: stop the server, move the old state directory aside, then
+  `kharness restore --config <config> --from <file>.tar.gz`, then start. Every file is checked before any is put in
+  place, and the audit log records the restore. `kharness verify-audit` checks the log.
 
 ## Tokens
 

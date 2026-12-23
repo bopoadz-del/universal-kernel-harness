@@ -13,7 +13,9 @@ from typing import Any
 import httpx
 
 from .audit import AuditLog
-from .config import ConfigError, orchestrator_ready, read_config, resolve_dirs, resolve_token_hash
+from .backup import restore_backup, write_backup
+from .company import LOCAL_URL, SCOPE, start_company
+from .config import ConfigError, HarnessConfig, orchestrator_ready, read_config, resolve_dirs, resolve_token_hash
 from .drawings import parse_zone, verify_zone
 from .exitchecks import find_figures, same_quantity
 from .formulas import FormulaError
@@ -39,6 +41,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     s.add_argument("--port", type=int, default=8080)
     s.add_argument("--log-level", default=os.environ.get("KHARNESS_LOG_LEVEL", "INFO"))
     sub.add_parser("token", help="make a new user token and its hash for the config")
+    i = sub.add_parser("init", help="start a new, empty company: its config, data folder and first admin")
+    i.add_argument("folder", help="a new or empty folder")
+    i.add_argument("--name", required=True, help="the company's name")
+    i.add_argument("--scope", default=SCOPE, help="what may be asked; anything else is declined")
+    i.add_argument("--admin", default="admin", help="the first admin's user id (default admin)")
+    i.add_argument("--local-model", help="also use this model on your own machines, for every data class")
+    i.add_argument("--local-url", default=LOCAL_URL, help=f"its OpenAI-compatible address (default {LOCAL_URL})")
+    b = sub.add_parser("backup", help="archive the state directory (may run beside the server)")
+    b.add_argument("--config", default="harness.json")
+    b.add_argument("--out", required=True, help="the archive to write (.tar.gz); never replaces a file")
+    o = sub.add_parser("restore", help="fill an empty state directory from a backup (stop the server first)")
+    o.add_argument("--config", default="harness.json")
+    o.add_argument("--from", dest="archive", required=True, help="the archive `kharness backup` wrote")
     c = sub.add_parser("check-config", help="validate a config (schema, references, token hashes, data dir)")
     c.add_argument("--config", default="harness.json")
     c.add_argument(
@@ -90,6 +105,24 @@ def run(args: argparse.Namespace) -> None:
         t = new_token()
         print(f"token (give to the user):        {t}")
         print(f"token_sha256 (put in config):    {hash_token(t)}")
+    elif args.cmd == "init":
+        path, t = start_company(Path(args.folder), args.name, args.scope, args.admin, args.local_model, args.local_url)
+        print(f"config:                          {path}")
+        print(f"admin's token (shown only now):  {t}")
+        print(f"next: set an API key, for one of {', '.join(key_variables(read_config(path)))}")
+        print(f"then: kharness serve --config {path}")
+    elif args.cmd == "backup":
+        cfg = read_config(Path(args.config))
+        _, state_dir = resolve_dirs(cfg, Path(args.config))
+        made = write_backup(state_dir, Path(args.out), cfg.enterprise_name)
+        print(f"OK: {len(made['files'])} files of {state_dir} are in {args.out}")
+    elif args.cmd == "restore":
+        cfg = read_config(Path(args.config))
+        _, state_dir = resolve_dirs(cfg, Path(args.config))
+        made = restore_backup(Path(args.archive), state_dir, cfg.enterprise_name)
+        print(f"OK: {len(made['files'])} files are back in {state_dir}")
+        if not made["audit_intact"]:
+            print(f"WARNING: the audit log was already damaged when it was backed up: {made['audit_message']}")
     elif args.cmd == "check-config":
         raise SystemExit(check_config(Path(args.config), args.require_provider))
     elif args.cmd == "verify-audit":
@@ -133,6 +166,11 @@ def run(args: argparse.Namespace) -> None:
 
         configure_logging(args.log_level)
         uvicorn.run(create_app(load_config(Path(args.config))), host=args.host, port=args.port, log_config=None)
+
+
+def key_variables(cfg: HarnessConfig) -> list[str]:
+    """The environment variables that hold the API keys of a config's providers."""
+    return [p.api_key_env for p in cfg.providers if p.api_key_env]
 
 
 def vision_client(timeout: float) -> httpx.Client:

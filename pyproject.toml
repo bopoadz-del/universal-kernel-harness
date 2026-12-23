@@ -42,7 +42,7 @@ version = { attr = "kharness.__version__" }
 include = ["kharness*"]
 
 [tool.setuptools.package-data]
-kharness = ["ui/*.html", "py.typed"]
+kharness = ["ui/*.html", "templates/*.json", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

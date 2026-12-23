@@ -117,8 +117,12 @@ class People:
             else s
             for p, s in read_saved(state_dir).items()
         }
-        self._save(self._saved)
         self._users = self._active(self._saved)
+
+    def save(self) -> None:
+        """Keep the changes as they stand: at the end of a boot, so one that failed changed nobody."""
+        with self._lock:
+            self._save(self._saved)
 
     @property
     def users(self) -> dict[str, User]:
