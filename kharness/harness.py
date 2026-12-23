@@ -40,7 +40,7 @@ from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .people import People, User, hash_token, read_saved
 from .router import ModelProfile, ModelRouter
-from .state import read_state, write_state
+from .state import atomic_write_bytes, read_state, state_lock, write_state
 from .types import PolicyError, check_data_class
 
 log = logging.getLogger("kharness")
@@ -209,7 +209,7 @@ class Harness:
                     raise SeedError(f"seed kernel {p}: {exc}") from None
 
     def save_state(self) -> None:
-        with self._lock:
+        with self._lock, state_lock(self.state_dir):
             write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
             write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
             write_state(self.state_dir / "permissions.json", "permissions", self.manifest.overlay)
@@ -339,12 +339,13 @@ class Harness:
             raise ValueError("bad file name")
         dest = self.uploads_dir / user.id / safe
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        rel = self.catalogue.rel_path(dest)
-        readers = [user.id] + [f"group:{g}" for g in share_groups if g in user.groups]
-        self.manifest.set(rel, FileAccess(owner=user.id, readers=readers, data_class=data_class))
-        entry = self.catalogue.ingest(dest)
-        self.save_state()
+        with state_lock(self.state_dir):  # a backup gets the file and its rule together, or neither
+            atomic_write_bytes(dest, data)
+            rel = self.catalogue.rel_path(dest)
+            readers = [user.id] + [f"group:{g}" for g in share_groups if g in user.groups]
+            self.manifest.set(rel, FileAccess(owner=user.id, readers=readers, data_class=data_class))
+            entry = self.catalogue.ingest(dest)
+            self.save_state()
         failure = self.catalogue.failures.get(rel)
         self.audit.append("file_ingested", {"user": user.id, "path": rel, "ok": entry is not None, "failure": failure})
         return entry, failure

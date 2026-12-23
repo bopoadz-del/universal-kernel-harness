@@ -1,12 +1,15 @@
 """Starting an empty company, and bringing a deployment's state back from a backup."""
 
+import errno
 import gzip
 import io
 import json
+import os
 import shutil
 import tarfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +30,7 @@ from kharness.backup import (
 from kharness.company import TEMPLATE, start_company
 from kharness.config import ConfigError, read_config
 from kharness.harness import load_config
+from kharness.state import LOCK, StateError, state_lock
 
 from .test_api import OMAR, SARA, client
 from .test_cli import ROOT, run_cli
@@ -134,7 +138,9 @@ def used(deployment):
 
 
 def contents(folder):
-    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    return {
+        p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file() and p.name != LOCK
+    }
 
 
 @pytest.mark.parametrize("absent", [True, False])
@@ -186,11 +192,118 @@ def test_a_backup_beside_the_running_server_is_whole(tmp_path, deployment):
         assert json.loads((tmp_path / f"s{n}" / "users.json").read_text())["kind"] == "users"
 
 
+@pytest.mark.parametrize("change", ["upload", "save"])
+def test_a_backup_waits_for_a_change_of_several_files(tmp_path, deployment, monkeypatch, change):
+    h, _ = used(deployment)
+    lea, target = h.settings.users["lea"], h.state_dir / "uploads" / "lea" / "n.csv"
+    waited = []
+
+    def halfway(*args):
+        """The change is half made: the backup starts now and must not end before the change does."""
+        running.append(pool.submit(write_backup, h.state_dir, tmp_path / "b.tar.gz", "Enterprise"))
+        waited.append(wait(running, 0.3).not_done)
+        return original(*args)
+
+    running = []
+    where, name = {"upload": (h.catalogue, "ingest"), "save": (h.kernels, "dump")}[change]
+    original = getattr(where, name)
+    monkeypatch.setattr(where, name, halfway)
+    with ThreadPoolExecutor(1) as pool:
+        if change == "upload":
+            h.upload(lea, "n.csv", b"a,b\n8,9\n", [], "confidential")
+        else:
+            h.save_state()
+        running[0].result()
+    assert waited[0]
+    restore_backup(tmp_path / "b.tar.gz", tmp_path / "s", "Enterprise")
+    rule = json.loads((tmp_path / "s" / "permissions.json").read_text())["items"]["uploads/lea/n.csv"]
+    got = (tmp_path / "s" / "uploads" / "lea" / "n.csv").read_bytes(), rule["data_class"]
+    assert got == (target.read_bytes(), "confidential" if change == "upload" else "restricted")
+
+
+def test_a_backup_never_holds_half_an_upload(tmp_path, deployment):
+    h, _ = used(deployment)
+    lea, stop = h.settings.users["lea"], threading.Event()
+    texts = [bytes([65 + n]) * 3_000_000 for n in range(2)]
+
+    def work():
+        while not stop.is_set():
+            for text in texts:
+                h.upload(lea, "big.bin", text, [], "internal")
+
+    h.upload(lea, "big.bin", texts[0], [], "internal")
+    with ThreadPoolExecutor(1) as pool:
+        busy = pool.submit(work)
+        try:
+            for n in range(6):
+                write_backup(h.state_dir, tmp_path / f"{n}.tar.gz", "Enterprise")
+        finally:
+            stop.set()
+        busy.result()
+    for n in range(6):
+        restore_backup(tmp_path / f"{n}.tar.gz", tmp_path / f"s{n}", "Enterprise")
+        assert (tmp_path / f"s{n}" / "uploads" / "lea" / "big.bin").read_bytes() in texts
+
+
+@pytest.mark.parametrize("failure", [OSError(errno.ENOLCK, "no locks"), OSError(errno.EIO, "disk")])
+def test_without_file_locks_a_backup_needs_the_word_that_the_server_is_stopped(
+    tmp_path, deployment, monkeypatch, failure
+):
+    h, _ = used(deployment)
+
+    def no_lock(*_):
+        raise failure
+
+    monkeypatch.setattr("kharness.state.fcntl.flock", no_lock)
+    refused = BackupError if failure.errno == errno.ENOLCK else OSError
+    with pytest.raises(refused, match="--server-stopped" if refused is BackupError else "disk"):
+        write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise")
+    assert not list(tmp_path.glob("*.gz")) and not list(h.state_dir.glob(".backup-*"))
+    if refused is BackupError:
+        write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise", server_stopped=True)
+        h.upload(h.settings.users["lea"], "more.csv", b"a\n1\n", [], "internal")  # the server itself goes on
+        assert (tmp_path / "b.tar.gz").exists()
+
+
+def test_a_backup_gives_up_when_the_state_never_comes_to_rest(tmp_path):
+    busy = pytest.raises(StateError, match="in use for")
+    with state_lock(tmp_path), state_lock(tmp_path), busy, state_lock(tmp_path, alone=True, seconds=0.05):
+        pass  # the first two are changes, which do not wait for each other
+    with state_lock(tmp_path, alone=True) as held:
+        assert held
+
+
+def test_a_file_system_without_hard_links_is_backed_up_by_copying(tmp_path, deployment, monkeypatch):
+    h, _ = used(deployment)
+    link = os.link
+
+    def no_links_in_the_state(source, target):
+        if h.state_dir in Path(target).parents:
+            raise PermissionError("no hard links here")
+        link(source, target)
+
+    monkeypatch.setattr("kharness.backup.os.link", no_links_in_the_state)
+    write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise")
+    restore_backup(tmp_path / "b.tar.gz", tmp_path / "s", "Enterprise")
+    assert contents(tmp_path / "s").keys() == contents(h.state_dir).keys()
+    assert all(p.stat().st_mode & 0o077 == 0 for p in (tmp_path / "s").rglob("*.json"))
+
+
+def test_a_linked_folder_is_named_not_left_out(tmp_path, deployment):
+    h, _ = used(deployment)
+    (h.state_dir / "uploads").rename(tmp_path / "elsewhere")
+    (h.state_dir / "uploads").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(BackupError, match="uploads is a link"):
+        write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise")
+
+
 def test_the_anchor_is_read_before_everything_and_the_log_after_it(deployment):
     h, _ = used(deployment)
     names = list(_paths(h.state_dir))
     assert names[0] == ANCHOR and names[-1] == LOG and len(names) == len(set(names)) == len(contents(h.state_dir))
     (h.state_dir / ".users.json.abc.tmp").write_text("{")
+    (h.state_dir / ".backup-killed").mkdir()
+    (h.state_dir / ".backup-killed" / "users.json").write_text("{}")
     assert list(_paths(h.state_dir)) == names
 
 
@@ -255,6 +368,8 @@ DAMAGE = {
         lambda n, d: [(f"state/{STAGE}/evil", d), (n, d)] if n == USERS else [(n, d)],
         "none of a state",
     ),
+    "no name": (lambda n, d: [("state/.", d), (n, d)] if n == USERS else [(n, d)], "none of a state"),
+    "a manifest too deep to read": (lambda n, d: [(n, b"[" * 200_000 if n == MANIFEST else d)], "RecursionError"),
     "a file outside": (lambda n, d: [("elsewhere", d), (n, d)] if n == USERS else [(n, d)], "none of a state"),
     "no manifest": (lambda n, d: [] if n == MANIFEST else [(n, d)], "no manifest"),
     "more after the manifest": (lambda n, d: [(n, d), ("state/x", b"")] if n == MANIFEST else [(n, d)], "follows"),
@@ -277,6 +392,23 @@ def test_a_damaged_or_foreign_archive_restores_nothing(tmp_path, deployment, dam
     with pytest.raises(BackupError, match=message):
         restore_backup(archive, target, "Enterprise")
     assert target.exists() is existed and not contents(tmp_path / "in") and not (tmp_path / "evil").exists()
+
+
+@pytest.mark.parametrize("at", [0.2, 0.5, 0.8])
+def test_damaged_bytes_anywhere_restore_nothing_and_a_good_archive_still_can(tmp_path, deployment, at):
+    h, _ = used(deployment)
+    h.upload(h.settings.users["lea"], "r.bin", os.urandom(200_000) + b"abc" * 100_000, [], "internal")
+    archive, bad = tmp_path / "b.tar.gz", tmp_path / "bad.tar.gz"
+    write_backup(h.state_dir, archive, "Enterprise")
+    data = archive.read_bytes()
+    start = int(len(data) * at)
+    for width in (1, 512, 20_000):
+        flipped = bytes(b ^ 255 for b in data[start : start + width])
+        bad.write_bytes(data[:start] + flipped + data[start + width :])
+        with pytest.raises(BackupError, match="was not restored"):
+            restore_backup(bad, tmp_path / "s", "Enterprise")
+        assert not (tmp_path / "s").exists()
+    restore_backup(archive, tmp_path / "s", "Enterprise")
 
 
 @pytest.mark.parametrize("cut", [0.3, 0.9, "not an archive"])

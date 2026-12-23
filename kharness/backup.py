@@ -3,9 +3,12 @@
 The archive is a gzipped tar: the files under ``state/``, then ``manifest.json`` (what it is, and the sha256 of every
 file), so an archive cut short has none. The config and the data folder are the operator's own files and are not in it.
 
-A backup may be taken while the server runs. Every state file is replaced whole, so each is read whole; the audit
-log only grows, so its anchor is read before it and the copy ends at a full line: the copied log always reaches the
-copied anchor. A restore writes only into an empty state directory and only once every file has been checked.
+A backup may be taken while the server runs. A change of several files, such as an upload and its access rule, holds
+the state directory's lock; the backup waits for it, links every file as that moment has them, lets go, and packs the
+links. The audit log only grows, so its anchor is taken before it and the copy ends at a full line: the copied log
+always reaches the copied anchor.
+
+A restore writes only into an empty state directory and only once every file has been checked.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import json
 import os
 import shutil
 import tarfile
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
@@ -23,7 +27,7 @@ from typing import IO, Any, BinaryIO
 
 from . import __version__
 from .audit import AuditLog
-from .state import StateError
+from .state import LOCK, StateError, state_lock
 
 FORMAT = 1
 MANIFEST = "manifest.json"
@@ -31,6 +35,7 @@ PREFIX = "state/"
 LOG = "audit.jsonl"
 ANCHOR = LOG + ".anchor"
 STAGE = ".restoring"
+SNAPSHOT = ".backup-"
 BLOCK = 1024 * 1024
 
 
@@ -40,12 +45,38 @@ class BackupError(StateError):
 
 def _paths(state_dir: Path) -> Iterator[str]:
     """Every file under the state directory, by its relative path; the anchor first and the audit log last."""
-    names = [p.relative_to(state_dir).as_posix() for p in state_dir.rglob("*") if p.is_file()]
+    names = []
+    for path in state_dir.rglob("*"):
+        name = path.relative_to(state_dir)
+        if name.parts[0].startswith(SNAPSHOT) or name.as_posix() == LOCK:
+            continue
+        if path.is_symlink():
+            raise BackupError(f"{path} is a link to somewhere else, which a backup would not hold")
+        if path.is_file() and not (path.name.startswith(".") and path.name.endswith(".tmp")):  # .tmp: on its way in
+            names.append(name.as_posix())
     order = {ANCHOR: 0, LOG: 2}
-    for name in sorted(names, key=lambda n: (order.get(n, 1), n)):
-        last = PurePosixPath(name).name
-        if not (last.startswith(".") and last.endswith(".tmp")):  # else: a state file on its way in
-            yield name
+    yield from sorted(names, key=lambda n: (order.get(n, 1), n))
+
+
+def _hold(state_dir: Path, snapshot: Path) -> dict[str, int]:
+    """Link every state file below `snapshot`, as one moment had them. Returns how much of each file counts.
+
+    A state file is replaced, never written over, so its link keeps that moment's content. Only the audit log grows
+    in place: what is added later is beyond its counted size.
+    """
+    sizes: dict[str, int] = {}
+    for name in _paths(state_dir):
+        held = snapshot / name
+        held.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            try:
+                os.link(state_dir / name, held)
+            except OSError:  # a file system without hard links; a file that is gone fails here again
+                shutil.copyfile(state_dir / name, held)
+        except FileNotFoundError:
+            continue  # deleted meanwhile, as an ended chat's notes are
+        sizes[name] = held.stat().st_size
+    return sizes
 
 
 def _full_lines(fh: BinaryIO, size: int) -> int:
@@ -82,23 +113,21 @@ def _add(tar: tarfile.TarFile, name: str, size: int, source: Any) -> None:
     tar.addfile(info, source)
 
 
-def _pack(state_dir: Path, tar: tarfile.TarFile) -> dict[str, dict[str, Any]]:
+def _pack(snapshot: Path, sizes: dict[str, int], tar: tarfile.TarFile) -> dict[str, dict[str, Any]]:
     files: dict[str, dict[str, Any]] = {}
-    for name in _paths(state_dir):
-        try:
-            fh = (state_dir / name).open("rb")
-        except FileNotFoundError:
-            continue  # deleted meanwhile, as an ended chat's notes are
-        with fh:
-            size = os.fstat(fh.fileno()).st_size
+    for name, size in sizes.items():
+        with (snapshot / name).open("rb") as fh:
             source = _Hashed(fh)
             _add(tar, PREFIX + name, _full_lines(fh, size) if name == LOG else size, source)
         files[name] = {"sha256": source.digest.hexdigest()}
     return files
 
 
-def write_backup(state_dir: Path, archive: Path, enterprise_name: str) -> dict[str, Any]:
-    """Archive the state directory. The archive appears only when it is whole; an existing file is never replaced."""
+def write_backup(state_dir: Path, archive: Path, enterprise_name: str, server_stopped: bool = False) -> dict[str, Any]:
+    """Archive the state directory. The archive appears only when it is whole; an existing file is never replaced.
+
+    `server_stopped` is the caller's word that nothing writes to the state, for a system without file locks.
+    """
     state_dir, archive = Path(state_dir).resolve(), Path(archive).resolve()
     if not state_dir.is_dir():
         raise BackupError(f"there is no state directory {state_dir}; nothing to back up")
@@ -109,11 +138,19 @@ def write_backup(state_dir: Path, archive: Path, enterprise_name: str) -> dict[s
     archive.parent.mkdir(parents=True, exist_ok=True)
     part = archive.with_name(f".{archive.name}.{os.getpid()}.part")
     about = {"format": FORMAT, "enterprise_name": enterprise_name, "kharness": __version__, "created": time.time()}
+    snapshot = Path(tempfile.mkdtemp(prefix=SNAPSHOT, dir=state_dir))
     try:
+        with state_lock(state_dir, alone=True) as held:
+            if not held and not server_stopped:
+                raise BackupError(
+                    "this system has no file locks, so a running server cannot be made to wait; stop it and give "
+                    "--server-stopped"
+                )
+            sizes = _hold(state_dir, snapshot)
         fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)  # it holds the company's files
         with os.fdopen(fd, "wb") as out:
             with tarfile.open(fileobj=out, mode="w:gz") as tar:
-                manifest = about | {"files": _pack(state_dir, tar)}
+                manifest = about | {"files": _pack(snapshot, sizes, tar)}
                 data = json.dumps(manifest, indent=1).encode()
                 _add(tar, MANIFEST, len(data), io.BytesIO(data))
             out.flush()
@@ -123,6 +160,7 @@ def write_backup(state_dir: Path, archive: Path, enterprise_name: str) -> dict[s
         except FileExistsError:
             raise BackupError(f"{archive} already exists; give the backup a new name") from None
     finally:
+        shutil.rmtree(snapshot)
         part.unlink(missing_ok=True)
     return manifest
 
@@ -140,7 +178,7 @@ def _unpack(tar: tarfile.TarFile, stage: Path) -> tuple[dict[str, str], dict[str
             return found, json.loads(fh.read())
         name = member.name.removeprefix(PREFIX)
         path = PurePosixPath(name)
-        outside = name == member.name or path.is_absolute() or ".." in path.parts
+        outside = name == member.name or not path.parts or path.is_absolute() or ".." in path.parts
         if outside or path.parts[0] == STAGE:
             raise BackupError(f"it names a file that is none of a state directory's: {member.name!r}")
         dest = stage / name
@@ -185,11 +223,13 @@ def restore_backup(archive: Path, state_dir: Path, enterprise_name: str) -> dict
             found, manifest = _unpack(tar, stage)
         _check(found, manifest, enterprise_name)
         ok, _, message = AuditLog.open_readonly(stage / LOG).verify()
-    except (tarfile.TarError, EOFError, OSError, ValueError, KeyError, TypeError, AttributeError, BackupError) as exc:
+    except BaseException as exc:  # whatever is wrong with an archive, the state directory is left as it was
         shutil.rmtree(stage)
         if not existed:
             state_dir.rmdir()
-        raise BackupError(f"{archive} was not restored: {exc}") from exc
+        if not isinstance(exc, Exception):
+            raise
+        raise BackupError(f"{archive} was not restored: {type(exc).__name__}: {exc}") from exc
     for path in stage.iterdir():
         os.replace(path, state_dir / path.name)
     stage.rmdir()

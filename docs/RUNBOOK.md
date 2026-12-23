@@ -41,7 +41,9 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
   whole state directory (uploads, audit log, people, notebooks, formulas, kernels), so store it like the files
   themselves. Keep the config and the data folder with it; they are not in it. On AWS the file system also has AWS
   Backup.
-- Restore: stop the server, move the old state directory aside, then
+  The server is held only while the files are linked. On Windows, or a file system without locks, stop the server and
+  add `--server-stopped`. A backup that was killed leaves a `.backup-...` folder in the state directory; delete it.
+- Restore: stop the server, move what is in the state directory aside (for a mounted volume, mount an empty one), then
   `kharness restore --config <config> --from <file>.tar.gz`, then start. Every file is checked before any is put in
   place, and the audit log records the restore. `kharness verify-audit` checks the log.
 

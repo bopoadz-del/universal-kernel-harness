@@ -14,17 +14,24 @@ still loaded (unknown fields are ignored, with a warning).
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+if sys.platform != "win32":
+    import fcntl
+
 SCHEMA_VERSION = 2
+LOCK = ".lock"
 log = logging.getLogger("kharness.state")
 
 
@@ -36,14 +43,48 @@ class CorruptStateError(StateError):
     """A saved state file is unreadable and the operator has not allowed starting over from the seed."""
 
 
+@contextmanager
+def state_lock(state_dir: Path, alone: bool = False, seconds: float = 60.0) -> Iterator[bool]:
+    """Hold the state directory while a change of several files is made, or, with `alone`, while none is being made.
+
+    Changes share the lock, so they never wait for each other; `alone` waits until none is under way, also in
+    another process, and raises StateError after `seconds`. Yields False, holding nothing, where the system or the
+    file system has no such locks.
+    """
+    if sys.platform == "win32":
+        yield False
+        return
+    with (Path(state_dir) / LOCK).open("a") as fh:
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                fcntl.flock(fh, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise StateError(f"{state_dir} was in use for {seconds:g} seconds; try again") from None
+                time.sleep(0.01)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOLCK, errno.ENOTSUP, errno.EINVAL):
+                    raise
+                yield False
+                return
+        yield True  # closing the file lets go
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """Write a file so that a crash leaves either the old or the new content, never a torn mix."""
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """`atomic_write_text` for bytes. Whoever has the old file open, or linked, keeps the old content."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)

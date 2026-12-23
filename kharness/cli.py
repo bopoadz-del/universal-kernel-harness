@@ -51,6 +51,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     b = sub.add_parser("backup", help="archive the state directory (may run beside the server)")
     b.add_argument("--config", default="harness.json")
     b.add_argument("--out", required=True, help="the archive to write (.tar.gz); never replaces a file")
+    b.add_argument("--server-stopped", action="store_true", help="only where files cannot be locked: nothing runs")
     o = sub.add_parser("restore", help="fill an empty state directory from a backup (stop the server first)")
     o.add_argument("--config", default="harness.json")
     o.add_argument("--from", dest="archive", required=True, help="the archive `kharness backup` wrote")
@@ -114,7 +115,7 @@ def run(args: argparse.Namespace) -> None:
     elif args.cmd == "backup":
         cfg = read_config(Path(args.config))
         _, state_dir = resolve_dirs(cfg, Path(args.config))
-        made = write_backup(state_dir, Path(args.out), cfg.enterprise_name)
+        made = write_backup(state_dir, Path(args.out), cfg.enterprise_name, args.server_stopped)
         print(f"OK: {len(made['files'])} files of {state_dir} are in {args.out}")
     elif args.cmd == "restore":
         cfg = read_config(Path(args.config))
