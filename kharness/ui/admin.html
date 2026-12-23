@@ -61,9 +61,10 @@ try{const r=await api('/api/admin/knowledge',{method:'POST',body:fd});if(mine!==
 function choose(list){const files=[...list];if(files.length){$('notice').hidden=true;$('plan').innerHTML=empty('Checking…');send(files,false)}}
 const drop=$('drop');drop.onclick=()=>$('fileInput').click();$('fileInput').onchange=e=>{choose(e.target.files);e.target.value=''};
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');choose(e.dataTransfer.files)};
-function review(f){let n={};try{n=JSON.parse(f.review_note.split('\n')[0])}catch(e){n={near_duplicate_of:f.review_note,comparison:[]}}
-const rows=(n.comparison||[]).map(c=>`<tr><td>${esc(JSON.stringify(c.inputs))}</td><td>${esc(c.enterprise)}</td><td>${esc(typeof c.user==='number'?Number(c.user.toPrecision(12)):c.user_error)}</td></tr>`).join('');
-return row(`${esc(f.namespace+'.'+f.name)}<small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(f.expression)}</code> · close to ${esc(n.near_duplicate_of)}</small>${rows?`<table><tr><th>inputs</th><th>company</th><th>theirs</th></tr>${rows}</table>`:''}`,btn('approve',f.namespace+'.'+f.name,'Approve')+btn('reject',f.namespace+'.'+f.name,'Reject'))}
+function review(f){let n={};try{n=JSON.parse(f.review_note.split('\n')[0])}catch(e){n={near_duplicate_of:f.review_note}}
+const near=n.near_duplicates||[n];const tables=near.map(d=>{const rows=(d.comparison||[]).map(c=>`<tr><td>${esc(JSON.stringify(c.inputs))}</td><td>${esc(c.enterprise)}</td><td>${esc(typeof c.user==='number'?Number(c.user.toPrecision(12)):c.user_error)}</td></tr>`).join('');
+return `<small>close to ${esc(d.near_duplicate_of)}</small>${rows?`<table><tr><th>inputs</th><th>company</th><th>theirs</th></tr>${rows}</table>`:''}`}).join('');
+return row(`${esc(f.namespace+'.'+f.name)}<small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(f.expression)}</code></small>${tables}`,btn('approve',f.namespace+'.'+f.name,'Approve')+btn('reject',f.namespace+'.'+f.name,'Reject'))}
 async function load(){const [k,s]=await Promise.all([api('/api/admin/knowledge'),api('/api/admin/status')]);
 $('reviews').innerHTML=s.pending_formula_reviews.map(review).join('')||empty('Nothing to review.');
 const active=k.formulas.filter(f=>f.status==='active'),live=k.kernels.filter(x=>x.status==='approved');

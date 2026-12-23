@@ -21,7 +21,9 @@
 
 ### Changed
 - A user's formula close to a newly published enterprise one waits for review at once, no longer only after the next
-  restart; an approved one stays approved after a restart. A user's formula that calls one no longer in use stops at once.
+  restart. One review compares it with every enterprise formula that takes the same inputs, and once approved it stays
+  approved after a restart. A user's formula stops at once when one it calls is no longer in use or gives another result.
+- An input bound in a formula, shipped seeds included, must be within +/- 1e18; a seed beyond it is refused at start.
 
 ### Fixed
 - The state files are saved together: an error part-way (a full disk) leaves all of them as they were.

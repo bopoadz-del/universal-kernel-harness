@@ -303,7 +303,7 @@ def test_a_users_formula_close_to_a_newly_published_one_waits_for_review_once(de
     r = load(c, INNER).json()
     assert r["user_formulas_stopped"] == ["user.sara.mine", "user.sara.calls"]
     assert [(k["name"], k["owner"]) for k in r["kernels_flagged"]] == [("own", "sara")]
-    note = json.loads(h.registry.get("user.sara.mine").review_note)
+    [note] = json.loads(h.registry.get("user.sara.mine").review_note)["near_duplicates"]
     assert note["near_duplicate_of"] == "enterprise.inner" and note["comparison"][0] == {
         "inputs": {"x": 1},
         "enterprise": 2,
@@ -319,9 +319,78 @@ def test_a_users_formula_close_to_a_newly_published_one_waits_for_review_once(de
     ]  # another one does
     approve_mine(h, formula("mine", "x * 2.2", 2.2))  # and so does a new version of theirs
     assert h.registry.get("user.sara.mine").status == "pending_review"
-    waiting = h.registry.get("user.sara.mine").review_note
-    assert load(c, formula("third", "x * 5", 5)).json()["user_formulas_stopped"] == []
-    assert h.registry.get("user.sara.mine").review_note == waiting  # one comparison at a time
+    assert _compared(h) == {"enterprise.inner": 2.2, "enterprise.twin": 2.2}
+    assert load(c, formula("third", "x * 5", 5)).json()["user_formulas_stopped"] == []  # it waits already
+    assert _compared(h) == {"enterprise.inner": 2.2, "enterprise.twin": 2.2, "enterprise.third": 2.2}
+
+
+def _compared(h):
+    note = json.loads(h.registry.get("user.sara.mine").review_note)
+    return {n["near_duplicate_of"]: n["comparison"][0]["user"] for n in note["near_duplicates"]}
+
+
+@pytest.mark.parametrize("count", [2, 3])
+@pytest.mark.parametrize("saved_first", [True, False])
+def test_one_approval_settles_every_company_formula_with_the_same_inputs(deployment, count, saved_first):
+    c, h, _ = client(deployment)
+    company = [formula(f"company{n}", f"x * {n}", n) for n in range(1, count + 1)]
+    mine = formula("mine", "x * 9", 9)
+    if saved_first:
+        approve_mine(h, mine)
+        load(c, company)
+    else:
+        load(c, company)
+        approve_mine(h, mine)
+    assert _compared(h) == {f"enterprise.company{n}": 9 for n in range(1, count + 1)}
+    body = {"formula": "user.sara.mine", "approved": True}
+    assert c.post("/api/formulas/review", headers=OMAR, json=body).json()["status"] == "active"
+    apart = {"inputs": EACH, "tests": [{"inputs": {"x": 1}, "expected": 1}]}
+    assert load(c, formula("apart", "x", 1) | apart, publish=False).json()["user_formulas_stopped"] == []
+    for _ in range(2):
+        c, h, _ = client(deployment)
+        assert h.registry.get("user.sara.mine").status == "active"
+
+
+def test_a_review_an_earlier_release_asked_for_covers_only_what_it_showed(deployment):
+    c, h, _ = client(deployment)
+    load(c, [INNER, formula("twin", "x * 4", 4)])
+    approve_mine(h, formula("mine", "x * 9", 9))
+    h.registry.get("user.sara.mine").review_note = json.dumps({"near_duplicate_of": "enterprise.inner"})
+    h.save_state()
+    c, h, _ = client(deployment)
+    body = {"formula": "user.sara.mine", "approved": True}
+    assert c.post("/api/formulas/review", headers=OMAR, json=body).json()["status"] == "pending_review"
+    assert _compared(h) == {"enterprise.twin": 9}
+    assert c.post("/api/formulas/review", headers=OMAR, json=body).json()["status"] == "active"
+    assert client(deployment)[1].registry.get("user.sara.mine").status == "active"
+
+
+@pytest.mark.parametrize(
+    ("again", "status"), [(formula("mine", "x * 2", 2), "pending_review"), (None, "active")], ids=["held", "changed"]
+)
+def test_a_new_version_of_a_users_formula_stops_the_ones_it_breaks_at_once(deployment, again, status):
+    c, h, _ = client(deployment)
+    load(c, INNER)
+    chain = [("mine", "x * 2", 2), ("calls", "user.sara.mine(x=x)", 2), ("calls_calls", "user.sara.calls(x=x) + 1", 3)]
+    approve_mine(h, *[formula(*f, inputs=EACH) for f in chain], formula("free", "x", 1, inputs=EACH))
+    seen = []
+    h.registry.listeners.append(lambda f, event: seen.append((f.qualified, event)))
+    approve_mine(h, again or formula("mine", "x * 3", 3, inputs=EACH))
+    stopped = ["user.sara.calls", "user.sara.calls_calls"]
+    assert [q for q, event in seen if event == "suspended"] == stopped
+    now = {q: v[1] for q, v in state(h)[0].items() if q.startswith("user.")}
+    assert now == {"user.sara.mine": status, "user.sara.free": "active"} | dict.fromkeys(stopped, "suspended")
+    unrelated = formula("z", "y", 1, inputs=[{"name": "y", "unit": "q"}], tests=[{"inputs": {"y": 1}, "expected": 1}])
+    assert load(c, unrelated, publish=False).json()["user_formulas_stopped"] == []
+    assert state(make_harness(deployment, [])[0]) == state(h)
+
+
+def test_a_withdrawn_company_formula_does_not_keep_another_one_in_use(deployment):
+    c, _, _ = client(deployment)
+    load(c, [INNER, OUTER])
+    assert c.post("/api/admin/formulas/inner/withdraw", headers=OMAR).status_code == 400  # outer calls it
+    assert c.post("/api/admin/formulas/outer/withdraw", headers=OMAR).status_code == 200
+    assert c.post("/api/admin/formulas/inner/withdraw", headers=OMAR).status_code == 200
 
 
 def test_a_formula_whose_own_tests_miss_the_change_stops_with_the_one_it_calls(deployment):

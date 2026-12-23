@@ -636,6 +636,12 @@ class FormulaRegistry:
 
     @locked
     def save(self, f: Formula) -> Formula:
+        self._save(f)
+        if f.namespace != ENTERPRISE:  # its new version may be held, or give another result: only its owner calls it
+            self.suspend_broken_callers(f.namespace)
+        return f
+
+    def _save(self, f: Formula) -> None:
         validate_expression(f.expression)
         if f.namespace != ENTERPRISE and not f.namespace.startswith("user."):
             raise FormulaError("namespace must be 'enterprise' or 'user.<id>'")
@@ -657,17 +663,19 @@ class FormulaRegistry:
         if f.namespace == ENTERPRISE:
             self._recheck_users_against(f)
         self._notify(f, "saved")
-        return f
 
     @locked
-    def suspend_broken_callers(self) -> None:
-        """Suspend every user's formula that calls another one and now fails its test cases, as the next start would:
-        one of those it calls has changed or is no longer active. Then the ones that call it, and so on."""
+    def suspend_broken_callers(self, namespace: str | None = None) -> None:
+        """Suspend every user's formula (or one user's, by `namespace`) that calls another one and now fails its test
+        cases, as the next start would: one of those it calls has changed or is no longer active. Then the ones that
+        call it, and so on."""
         stopped = True
         while stopped:
             stopped = False
             for f in list(self._formulas.values()):
-                if f.namespace == ENTERPRISE or f.status != "active" or not _called(f.expression):
+                if f.namespace == ENTERPRISE or namespace not in (None, f.namespace):
+                    continue
+                if f.status != "active" or not _called(f.expression):
                     continue
                 try:
                     self._run_tests(f)
@@ -722,34 +730,47 @@ class FormulaRegistry:
                 raise FormulaError(f"tier 1: {f.name!r} is an enterprise formula name")
             if e.quantity == f.quantity:
                 raise FormulaError(f"tier 2: quantity {f.quantity!r} is already defined by {e.qualified}")
-        for e in current:
-            if self._hold_if_near(f, e):
-                return
+        self._hold_if_near(f)
 
-    def _hold_if_near(self, f: Formula, e: Formula) -> bool:
-        """Tier 3: a user's formula that takes what an enterprise one takes waits until an admin has compared them."""
-        if self._signature(e) != self._signature(f) or e.qualified in f.cleared:
+    def _hold_if_near(self, f: Formula) -> bool:
+        """Tier 3: a user's formula that takes what enterprise ones take waits until an admin has compared them.
+
+        Every such formula not cleared before is in the note, so one review settles them all. True when that is news.
+        """
+        near = [
+            {"near_duplicate_of": e.qualified, "comparison": self._compare(f, e)}
+            for e in self.enterprise()
+            if e.status == "active" and self._signature(e) == self._signature(f) and e.qualified not in f.cleared
+        ]
+        note = json.dumps({"near_duplicates": near})
+        if not near or (f.status == "pending_review" and f.review_note == note):
             return False
+        f.status, f.review_note = "pending_review", note
+        return True
+
+    def _compare(self, f: Formula, e: Formula) -> list[dict]:
+        """What a user's formula gives for the test cases of an enterprise one."""
         diffs = []
         for t in e.tests:
             try:
                 diffs.append({"inputs": t.inputs, "enterprise": t.expected, "user": self.evaluate(f, t.inputs)})
             except FormulaError as exc:
                 diffs.append({"inputs": t.inputs, "enterprise": t.expected, "user_error": str(exc)})
-        f.status = "pending_review"
-        f.review_note = json.dumps({"near_duplicate_of": e.qualified, "comparison": diffs})
-        return True
+        return diffs
 
     @locked
     def clear_review(self, qualified: str, approved: bool, reviewer: str) -> Formula:
         f = self.get(qualified)
         if f.status != "pending_review":
             raise FormulaError(f"{qualified} is not pending review")
-        near = json.loads(f.review_note.split("\n")[0])["near_duplicate_of"]
-        if approved:  # remembered, so that neither a restart nor the next version of the enterprise one asks again
-            f.cleared = [*f.cleared, near]
+        note = json.loads(f.review_note.split("\n")[0])
+        # a note saved by an earlier release names one formula, not a list
+        compared = [n["near_duplicate_of"] for n in note.get("near_duplicates", [note])]
         f.status = "active" if approved else "suspended"
         f.review_note += f"\nreviewed by {reviewer}: {'cleared' if approved else 'rejected'}"
+        if approved:  # remembered, so that neither a restart nor the next version of the enterprise ones asks again
+            f.cleared = list(dict.fromkeys([*f.cleared, *compared]))
+            self._hold_if_near(f)  # one the admin was not shown (a note of an earlier release) still waits
         self._notify(f, "reviewed")
         self.suspend_broken_callers()
         return f
@@ -767,7 +788,7 @@ class FormulaRegistry:
                 f.status = "suspended"
                 f.review_note = reason
                 self._notify(f, "suspended")
-            elif f.status == "active" and self._hold_if_near(f, e):
+            elif self._hold_if_near(f):
                 self._notify(f, "held for review")
 
     # ---- persistence ----
@@ -796,7 +817,7 @@ class FormulaRegistry:
                 self._formulas[f.qualified] = f
                 continue
             try:
-                self.save(f)
+                self._save(f)
             except FormulaError as exc:
                 if seed and f.namespace == ENTERPRISE:
                     raise
