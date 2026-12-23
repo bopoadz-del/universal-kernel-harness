@@ -66,6 +66,11 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: '"true" when /<stack>/GEMINI_API_KEY exists in SSM and should be injected.'
+  DeepSeekKey:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: '"true" when /<stack>/DEEPSEEK_API_KEY exists in SSM and should be injected.'
   ExistingFileSystemId:
     Type: String
     Default: ""
@@ -87,6 +92,7 @@ Conditions:
   UseAnthropic: !Equals [!Ref AnthropicKey, "true"]
   UseOpenAI: !Equals [!Ref OpenAIKey, "true"]
   UseGemini: !Equals [!Ref GeminiKey, "true"]
+  UseDeepSeek: !Equals [!Ref DeepSeekKey, "true"]
   CreateFileSystem: !Equals [!Ref ExistingFileSystemId, ""]
   CreateLogGroup: !Equals [!Ref ExistingLogGroupName, ""]
 
@@ -360,6 +366,11 @@ Resources:
               - UseGemini
               - Name: GEMINI_API_KEY
                 ValueFrom: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/GEMINI_API_KEY
+              - !Ref AWS::NoValue
+            - !If
+              - UseDeepSeek
+              - Name: DEEPSEEK_API_KEY
+                ValueFrom: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/DEEPSEEK_API_KEY
               - !Ref AWS::NoValue
           MountPoints:
             - SourceVolume: state

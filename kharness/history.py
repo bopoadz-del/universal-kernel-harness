@@ -11,7 +11,8 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 from .types import Message
 
@@ -21,6 +22,13 @@ class Turn:
     question: str
     answer: str
     data_classes: frozenset[str]
+    # what the provider that wrote the answer wants back when the turn is replayed to it (see types.Message.replay)
+    provider: str | None = None
+    replay: dict[str, Any] | None = None
+
+    def reply(self) -> Message:
+        """The answer as the user was shown it, after the exit check, never the model's unchecked text."""
+        return Message("assistant", self.answer, provider=self.provider, replay=self.replay)
 
 
 class ConversationStore:
@@ -76,7 +84,7 @@ class ConversationStore:
                 return [], set()
             convs.move_to_end(conversation_id)
             turns = convs[conversation_id][1]
-            messages = [m for t in turns for m in (Message("user", t.question), Message("assistant", t.answer))]
+            messages = [m for t in turns for m in (Message("user", t.question), t.reply())]
             classes: set[str] = set().union(*(t.data_classes for t in turns))
             return messages, classes
 
@@ -85,7 +93,13 @@ class ConversationStore:
         return self.context(user_id, conversation_id)[0]
 
     def record(
-        self, user_id: str, conversation_id: str, question: str, answer: str, data_classes: set[str] | frozenset[str]
+        self,
+        user_id: str,
+        conversation_id: str,
+        question: str,
+        answer: str,
+        data_classes: set[str] | frozenset[str],
+        reply: Message | None = None,
     ) -> None:
         """Keep one turn with the data classes of everything it read (and inherited); the oldest turns drop first."""
         with self._lock:
@@ -93,7 +107,10 @@ class ConversationStore:
             self._expire(now)
             convs = self._users.setdefault(user_id, OrderedDict())
             _, turns = convs.pop(conversation_id, (now, []))
-            turns = [*turns, Turn(question, answer, frozenset(data_classes))][-self.max_turns :]
+            turn = Turn(question, answer, frozenset(data_classes))
+            if reply is not None:
+                turn = replace(turn, provider=reply.provider, replay=reply.replay)
+            turns = [*turns, turn][-self.max_turns :]
             convs[conversation_id] = (now, turns)
             while len(convs) > self.max_conversations:
                 evicted, _ = convs.popitem(last=False)

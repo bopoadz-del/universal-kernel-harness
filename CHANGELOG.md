@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Providers
+- DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
+- `models[].request_fields` adds what one model needs to its requests.
+- `providers[].reasoning_field` names the reasoning field a provider demands on every earlier turn; DeepSeek's is set.
+
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.
 - Provider keys and extra headers are refused over plain `http` to a non-loopback host.
@@ -11,6 +16,9 @@
 - The AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; ingress CIDR and log retention are settable.
 
 ### Fixed
+- An OpenAI-compatible model that thinks (DeepSeek and others) gets its reasoning back with the turns it wrote; without
+  it the provider refuses the second request of any question that uses a tool.
+- A reply the provider aborted part-way is a failed call, retried or passed to the next model, never an answer.
 - A reply cut off at the token limit, or a refusal, is no longer taken as the final answer.
 - The Anthropic adapter keeps thinking blocks and never sends an empty text block.
 - Shared state is locked against concurrent requests; the per-question time budget reaches provider calls.

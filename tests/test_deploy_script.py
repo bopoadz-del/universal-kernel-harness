@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -292,6 +293,33 @@ def test_create_from_nothing_deploys_the_archive_by_digest(env: Env) -> None:
     # the readiness gate hits the load balancer's /api/ready
     assert [c[-1] for c in env.curls()] == ["http://kh-alb-1.eu-central-1.elb.amazonaws.com/api/ready"]
     assert "DESTRUCTIVE" not in r.stdout
+
+
+PROVIDER_KEYS = [
+    p["api_key_env"]
+    for p in json.loads((ROOT / "deploy" / "harness.json").read_text())["providers"]
+    if p["api_key_env"]
+]
+
+
+@pytest.mark.parametrize("name", PROVIDER_KEYS)
+def test_any_one_provider_key_is_enough_and_reaches_the_service(env: Env, name: str) -> None:
+    r = env.run("apply", **{"ANTHROPIC_API_KEY": "<unset>", name: "the-only-key"})
+    assert r.returncode == 0, r.stderr
+    assert "the-only-key" not in r.stdout + r.stderr
+    st = env.get_state()
+    held = {k for k in st["params"] if k.endswith("_API_KEY")}
+    assert held == {f"/kernel-harness/{name}"}
+    assert st["params"][f"/kernel-harness/{name}"] == {"Type": "SecureString", "Value": "the-only-key"}
+    # the template gives the task that secret when, and only when, the flag the script turned on is "true"
+    lines = (ROOT / "deploy" / "cloudformation.yaml").read_text().splitlines()
+    at = lines.index(next(ln for ln in lines if ln.strip() == f"- Name: {name}"))
+    assert lines[at + 1].strip().endswith(f"parameter/${{AWS::StackName}}/{name}")
+    condition = lines[at - 1].strip().removeprefix("- ")
+    flag = re.search(rf'^  {condition}: !Equals \[!Ref (\w+), "true"\]$', "\n".join(lines), re.M)
+    assert flag is not None
+    flags = {k: v for k, v in env.stack_params().items() if k.endswith("Key")}
+    assert len(flags) == len(PROVIDER_KEYS) and [k for k, v in flags.items() if v == "true"] == [flag[1]]
 
 
 def test_apply_refuses_an_archive_that_is_not_the_verified_image(env: Env) -> None:
@@ -803,7 +831,6 @@ def test_template_shape() -> None:
     ):
         assert needle in text, needle
     # no account id is written into the template: only the AllowedPattern for ECR hosts mentions 12 digits
-    import re
 
     assert not re.search(r"(?<![\[{])\b\d{12}\b", text)
 
@@ -1214,7 +1241,6 @@ def test_deploy_lib_state_helpers() -> None:
 
 
 def _resource_block(text: str, name: str) -> str:
-    import re
 
     m = re.search(rf"^  {name}:\n(.*?)(?=^  [A-Za-z]+:\n|^[A-Za-z]+:)", text, re.MULTILINE | re.DOTALL)
     assert m, name
