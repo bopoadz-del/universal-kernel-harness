@@ -12,7 +12,10 @@
 - A restored backup ends the actions that were open in it, so none is carried out twice.
 
 ### Live test
-- The live smoke runs on `main` and by hand only, scores the whole question set also when its first question fails,
+- An answer with figures that have no verified source goes back to the model once, with the reasons, before the exit
+  check removes them (`budgets.correction_rounds`). The check itself is unchanged and has the last word.
+- `kharness eval` takes a figure written with more digits than the expected one for what it is: 21.22% is 21.2%.
+- The live smoke runs by hand and before a deploy only, scores the whole question set also when its first question fails,
   and keeps the report. `kharness eval` prints what it spent and the answer to each question that failed.
 - The model is told to tag a number inside a name it quotes, and to write each value once.
 

@@ -26,7 +26,7 @@ from .config import (
 )
 from .drawings import parse_zone, verify_zone
 from .egress import device_proof
-from .exitchecks import find_figures, same_quantity
+from .exitchecks import Figure, find_figures, same_quantity
 from .formulas import FormulaError
 from .harness import (
     Harness,
@@ -352,7 +352,7 @@ def score_answer(q: dict[str, Any], answer: str, declined: bool, removed: list, 
     stated = find_figures(answer)
     for want in expect.get("figures", []):
         targets = find_figures(str(want))
-        if not targets or not all(any(same_quantity(f, t) for f in stated) for t in targets):
+        if not targets or not all(any(_states(f, t) for f in stated) for t in targets):
             misses.append(f"missing figure {want}")
     for text in expect.get("contains", []):
         if str(text).lower() not in answer.lower():
@@ -360,6 +360,15 @@ def score_answer(q: dict[str, Any], answer: str, declined: bool, removed: list, 
     if expect.get("cites", True) and not expect.get("declined") and not sources:
         misses.append("cites no file or formula")
     return misses
+
+
+def _states(stated: Figure, wanted: Figure) -> bool:
+    """The answer's figure is the expected one, to the precision of whichever of the two is written with fewer digits.
+
+    A question set writes 21.2% and an answer may well say 21.22%, or the other way round. That the answer's figure is
+    the source's own is not decided here: the exit check has done that already.
+    """
+    return same_quantity(stated, wanted) or same_quantity(wanted, stated)
 
 
 def restrict_router(router: ModelRouter, model: str) -> ModelRouter:
