@@ -10,6 +10,7 @@ from kharness.state import (
     SCHEMA_VERSION,
     CorruptStateError,
     StateError,
+    atomic_write_all,
     atomic_write_text,
     migrate,
     read_state,
@@ -103,6 +104,35 @@ def test_atomic_write_never_leaves_a_partial_file(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         atomic_write_text(p, "new content")
     assert p.read_text() == "old" and [x.name for x in tmp_path.iterdir()] == ["s.json"]
+
+
+@pytest.mark.parametrize("fails_at", ["a.json", "b.json", "new.json"])
+@pytest.mark.parametrize("step", ["replace", "fsync"])
+def test_files_saved_together_change_together_or_not_at_all(tmp_path, monkeypatch, fails_at, step):
+    old = {"a.json": "a1", "b.json": "b1"}
+    for name, text in old.items():
+        (tmp_path / name).write_text(text)
+    real, calls = getattr(os, step), []
+
+    def boom(*args):
+        calls.append(args)
+        hit = (
+            str(args[-1]).endswith(fails_at)
+            if step == "replace"
+            else len(calls) == ["a", "b", "n"].index(fails_at[0]) + 1
+        )
+        if hit and "failed" not in calls:
+            calls.append("failed")
+            raise OSError("disk full")
+        return real(*args)
+
+    monkeypatch.setattr(os, step, boom)
+    files = [(tmp_path / n, f"{n} second") for n in ("a.json", "new.json", "b.json")]
+    with pytest.raises(OSError):
+        atomic_write_all(files)
+    assert {x.name: x.read_text() for x in tmp_path.iterdir()} == old
+    atomic_write_all(files)
+    assert {x.name: x.read_text() for x in tmp_path.iterdir()} == {p.name: text for p, text in files}
 
 
 def test_read_state_missing_and_parse_failure(tmp_path):

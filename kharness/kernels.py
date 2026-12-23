@@ -11,9 +11,9 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .formulas import Formula, FormulaError, FormulaRegistry, known_fields, locked
+from .formulas import Formula, FormulaError, FormulaRegistry, Number, known_fields, locked
 
 LAYERS = ("domain", "enterprise", "user")
 LAYER_RANK = {"user": 0, "enterprise": 1, "domain": 2}  # higher wins
@@ -90,9 +90,9 @@ Text = Annotated[str, Field(min_length=1, max_length=2000)]
 
 class KernelExampleSpec(_Spec):
     formula: Annotated[str, Field(min_length=1, max_length=200)]
-    inputs: dict[str, StrictInt | StrictFloat | dict[str, StrictInt | StrictFloat | str]]
-    expected: StrictInt | StrictFloat
-    tolerance: Annotated[float, Field(ge=0, le=1e6)] = 1e-6
+    inputs: dict[str, Number | dict[str, Number | str]]
+    expected: Number
+    tolerance: Annotated[float, Field(ge=0, le=1e6, allow_inf_nan=False)] = 1e-6
 
 
 class KernelSpec(_Spec):
@@ -129,8 +129,8 @@ def _words(text: str) -> set[str]:
 
 
 def same_kernel(a: Kernel, b: Kernel) -> bool:
-    """The same method and examples, whatever its version, author and status."""
-    parts = ("name", "layer", "purpose", "when_to_use", "steps", "examples", "source")
+    """Whether two kernels of one name and layer hold the same method and examples."""
+    parts = ("purpose", "when_to_use", "steps", "examples", "source")
     return all(getattr(a, p) == getattr(b, p) for p in parts)
 
 

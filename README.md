@@ -295,7 +295,7 @@ The admin page (`/admin`, linked from the chat page for admins) and `POST /api/a
 }
 ```
 
-The files are tried on a copy first: every formula's test cases and every kernel's worked examples run, formulas in the order they need each other. The answer lists each one as new, changed, unchanged or an error, with the kernels and the users' formulas the change would stop. With one error nothing is published. A change that would break the test cases of another published formula is an error, until a corrected version of that one is loaded with it.
+The files are tried on a copy first: every formula's test cases and every kernel's worked examples run, formulas in the order they need each other. The answer lists each one as new, changed, unchanged or an error, with the kernels and the users' formulas the change would stop. With one error nothing is published. A user's formula that takes the same inputs as a newly published one waits for the admin's review, once: after it is approved, neither a restart nor a new version of the company's formula asks again. A change that would break the test cases of another published formula is an error, until a corrected version of that one is loaded with it.
 
 ## Run it in Docker
 

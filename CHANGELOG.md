@@ -19,7 +19,12 @@
 - Uploads are capped after decompression (`max_cells`, `max_pdf_pages`, `max_unzipped_bytes`).
 - The AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; ingress CIDR and log retention are settable.
 
+### Changed
+- A user's formula close to a newly published enterprise one waits for review at once, no longer only after the next
+  restart; an approved one stays approved after a restart. A user's formula that calls one no longer in use stops at once.
+
 ### Fixed
+- The state files are saved together: an error part-way (a full disk) leaves all of them as they were.
 - Changing an enterprise formula could leave another one failing its own test cases, and the service then refused to
   start again. Such a change is refused, saved formulas load in the order they need each other, and a saved formula that
   fails its re-check is suspended and listed for the admin.

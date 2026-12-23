@@ -14,10 +14,19 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import Annotated, Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    ValidationError,
+    model_validator,
+)
 
 ENTERPRISE = "enterprise"
 MAX_MAGNITUDE = 1e18  # every input, constant and intermediate result must stay within +/- this bound
@@ -68,6 +77,8 @@ class Formula:
     status: str = "active"  # active | pending_review | suspended
     review_note: str = ""
     source: str = ""  # where the definition comes from (a standard, a publisher's definition, a policy)
+    # the enterprise formulas an admin has compared this one with and cleared it against (see clear_review)
+    cleared: list[str] = field(default_factory=list)
 
     @property
     def qualified(self) -> str:
@@ -85,7 +96,13 @@ class Formula:
         return Formula(**d)
 
 
-Number = StrictInt | StrictFloat
+def _bounded(value: float) -> float:
+    if not abs(value) <= MAX_MAGNITUDE:  # also true of NaN and the infinities, which JSON files can carry
+        raise ValueError(f"must be a finite number within +/- {MAX_MAGNITUDE:g}")
+    return value
+
+
+Number = Annotated[StrictInt | StrictFloat, AfterValidator(_bounded)]
 Identifier = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
 
@@ -109,7 +126,7 @@ class FormulaInputSpec(_Spec):
 class FormulaTestSpec(_Spec):
     inputs: dict[str, Number]
     expected: Number
-    tolerance: Annotated[float, Field(ge=0, le=1e6)] = 1e-9
+    tolerance: Annotated[float, Field(ge=0, le=1e6, allow_inf_nan=False)] = 1e-9
 
 
 class FormulaSpec(_Spec):
@@ -353,8 +370,8 @@ class RecentCalls:
 
 
 def same_formula(a: Formula, b: Formula) -> bool:
-    """The same definition, whatever its version, author and status."""
-    parts = ("qualified", "quantity", "unit", "inputs", "expression", "tests", "source")
+    """Whether two formulas of one name hold the same definition."""
+    parts = ("quantity", "unit", "inputs", "expression", "tests", "source")
     return all(getattr(a, p) == getattr(b, p) for p in parts)
 
 
@@ -643,18 +660,21 @@ class FormulaRegistry:
         return f
 
     @locked
-    def suspend_broken_callers(self, changed: set[str]) -> None:
-        """Suspend every user's formula that calls one of `changed`, directly or through others, and now fails its
-        test cases, as the next start would."""
-        callers = set().union(*(self.dependents(q) for q in changed)) - changed
-        for f in [self._formulas[q] for q in sorted(callers)]:
-            if f.namespace == ENTERPRISE or f.status != "active":
-                continue
-            try:
-                self._run_tests(f)
-            except FormulaError as exc:
-                f.status, f.review_note = "suspended", f"its test cases no longer hold: {exc}"
-                self._notify(f, "suspended")
+    def suspend_broken_callers(self) -> None:
+        """Suspend every user's formula that calls another one and now fails its test cases, as the next start would:
+        one of those it calls has changed or is no longer active. Then the ones that call it, and so on."""
+        stopped = True
+        while stopped:
+            stopped = False
+            for f in list(self._formulas.values()):
+                if f.namespace == ENTERPRISE or f.status != "active" or not _called(f.expression):
+                    continue
+                try:
+                    self._run_tests(f)
+                except FormulaError as exc:
+                    f.status, f.review_note = "suspended", f"its test cases no longer hold: {exc}"
+                    self._notify(f, "suspended")
+                    stopped = True
 
     @locked
     def withdraw(self, qualified: str, admin: str) -> Formula:
@@ -671,7 +691,7 @@ class FormulaRegistry:
             raise FormulaError(f"{qualified} is used by {', '.join(callers)}: change or withdraw those first")
         f.status, f.review_note = "suspended", f"withdrawn by {admin}"
         self._notify(f, "suspended")
-        self.suspend_broken_callers({qualified})
+        self.suspend_broken_callers()
         return f
 
     # ---- a copy to try changes on, taken back whole ----
@@ -703,25 +723,35 @@ class FormulaRegistry:
             if e.quantity == f.quantity:
                 raise FormulaError(f"tier 2: quantity {f.quantity!r} is already defined by {e.qualified}")
         for e in current:
-            if self._signature(e) == self._signature(f):
-                diffs = []
-                for t in e.tests:
-                    try:
-                        diffs.append({"inputs": t.inputs, "enterprise": t.expected, "user": self.evaluate(f, t.inputs)})
-                    except FormulaError as exc:
-                        diffs.append({"inputs": t.inputs, "enterprise": t.expected, "user_error": str(exc)})
-                f.status = "pending_review"
-                f.review_note = json.dumps({"near_duplicate_of": e.qualified, "comparison": diffs})
+            if self._hold_if_near(f, e):
                 return
+
+    def _hold_if_near(self, f: Formula, e: Formula) -> bool:
+        """Tier 3: a user's formula that takes what an enterprise one takes waits until an admin has compared them."""
+        if self._signature(e) != self._signature(f) or e.qualified in f.cleared:
+            return False
+        diffs = []
+        for t in e.tests:
+            try:
+                diffs.append({"inputs": t.inputs, "enterprise": t.expected, "user": self.evaluate(f, t.inputs)})
+            except FormulaError as exc:
+                diffs.append({"inputs": t.inputs, "enterprise": t.expected, "user_error": str(exc)})
+        f.status = "pending_review"
+        f.review_note = json.dumps({"near_duplicate_of": e.qualified, "comparison": diffs})
+        return True
 
     @locked
     def clear_review(self, qualified: str, approved: bool, reviewer: str) -> Formula:
         f = self.get(qualified)
         if f.status != "pending_review":
             raise FormulaError(f"{qualified} is not pending review")
+        near = json.loads(f.review_note.split("\n")[0])["near_duplicate_of"]
+        if approved:  # remembered, so that neither a restart nor the next version of the enterprise one asks again
+            f.cleared = [*f.cleared, near]
         f.status = "active" if approved else "suspended"
         f.review_note += f"\nreviewed by {reviewer}: {'cleared' if approved else 'rejected'}"
         self._notify(f, "reviewed")
+        self.suspend_broken_callers()
         return f
 
     def _recheck_users_against(self, e: Formula) -> None:
@@ -737,6 +767,8 @@ class FormulaRegistry:
                 f.status = "suspended"
                 f.review_note = reason
                 self._notify(f, "suspended")
+            elif f.status == "active" and self._hold_if_near(f, e):
+                self._notify(f, "held for review")
 
     # ---- persistence ----
     @locked
@@ -745,11 +777,12 @@ class FormulaRegistry:
             return [f.to_dict() for f in self._formulas.values()]
 
     @locked
-    def load(self, items: list[dict], seed: bool = False) -> None:
+    def load(self, items: list[dict], seed: bool = False, rehearsal: bool = False) -> None:
         """Load saved or seed formulas.
 
         A saved formula that no longer passes its re-check is suspended, never fatal: the service starts, and the
-        admin sees it. A shipped seed that fails is a mistake in the deployment, and is raised.
+        admin sees it. A shipped seed that fails is a mistake in the deployment, and is raised. A rehearsal is the same
+        load done to see what would happen, so it logs nothing.
         """
         if not isinstance(items, list):
             raise FormulaError("formula list expected")
@@ -767,9 +800,9 @@ class FormulaRegistry:
             except FormulaError as exc:
                 if seed and f.namespace == ENTERPRISE:
                     raise
-                log.error(
-                    "saved formula failed its re-check; suspended", extra={"formula": f.qualified, "reason": str(exc)}
-                )
+                if not rehearsal:
+                    why = {"formula": f.qualified, "reason": str(exc)}
+                    log.error("saved formula failed its re-check; suspended", extra=why)
                 f.status, f.review_note = "suspended", f"failed re-check on load: {exc}"
                 self._formulas[f.qualified] = f
                 continue

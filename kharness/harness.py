@@ -40,7 +40,7 @@ from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
 from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .router import ModelProfile, ModelRouter
-from .state import read_state, write_state
+from .state import read_state, write_states
 from .types import PolicyError, check_data_class
 
 log = logging.getLogger("kharness")
@@ -216,16 +216,24 @@ class Harness:
                     raise SeedError(f"seed kernel {p}: {exc}") from None
 
     def save_state(self) -> None:
+        """Save the formulas, kernels, permission rules and drafts together: all of them, or on an error none."""
         with self._lock:
-            write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
-            write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
-            write_state(self.state_dir / "permissions.json", "permissions", self.manifest.overlay)
-            self._save_drafts()
+            write_states(
+                [
+                    (self.state_dir / "formulas.json", "formulas", self.registry.dump()),
+                    (self.state_dir / "kernels.json", "kernels", self.kernels.dump()),
+                    (self.state_dir / "permissions.json", "permissions", self.manifest.overlay),
+                    self._drafts_state(),
+                ]
+            )
+
+    def _drafts_state(self) -> tuple[Path, str, list[dict]]:
+        items = [{"draft_id": d, "owner": owner, "formula": f.to_dict()} for d, (owner, f) in self.drafts.items()]
+        return self.state_dir / "drafts.json", "drafts", items
 
     def _save_drafts(self) -> None:
         with self._lock:
-            items = [{"draft_id": d, "owner": owner, "formula": f.to_dict()} for d, (owner, f) in self.drafts.items()]
-            write_state(self.state_dir / "drafts.json", "drafts", items)
+            write_states([self._drafts_state()])
 
     def _kernels_flagged(self, kernels: list[Kernel], cause: str) -> None:
         self.audit.append(
@@ -398,7 +406,7 @@ class Harness:
                     "files": [name for name, _ in files],
                     "published": done,
                     "kernels_flagged": [k["name"] for k in out.effects["kernels_flagged"]],
-                    "user_formulas_suspended": out.effects["user_formulas_suspended"],
+                    "user_formulas_stopped": out.effects["user_formulas_stopped"],
                 },
             )
         return out.view(not out.errors)

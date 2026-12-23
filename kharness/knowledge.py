@@ -28,7 +28,7 @@ from .kernels import Kernel, KernelError, KernelStore, kernel_from_draft, same_k
 
 KERNEL_LAYERS = ("domain", ENTERPRISE)  # the layers a company's admin publishes; the third one is each user's own
 # what a saved or shipped file may carry beside the definition itself: the harness sets these on publishing
-FORMULA_META = frozenset({"namespace", "author", "version", "status", "review_note"})
+FORMULA_META = frozenset({"namespace", "author", "version", "status", "review_note", "cleared"})
 KERNEL_META = frozenset({"layer", "author", "owner", "version", "status", "approval_hash", "flag_note", "uses"})
 MAX_ITEMS = 2000  # formulas and kernels in one load
 
@@ -118,7 +118,8 @@ def read(files: Iterable[tuple[str, bytes]], author: str) -> Load:
     for file, data in files:
         try:
             entries = _entries(json.loads(data.decode("utf-8-sig")))
-        except UnicodeDecodeError:
+            json.dumps(entries, ensure_ascii=False).encode()  # half a character (\ud800) could not be saved or shown
+        except UnicodeError:
             load.items.append(Item("file", file, file, error="the file is not UTF-8 text"))
             continue
         except (ValueError, RecursionError) as exc:
@@ -161,7 +162,6 @@ def plan(load: Load, registry: FormulaRegistry, kernels: KernelStore, approver: 
             items.append(Item("formula", f.name, file, error=twice))
         else:
             given[f.qualified] = (file, f)
-    changed = set()
     for f in by_dependency([f for _, f in given.values()]):
         item = Item("formula", f.name, given[f.qualified][0], ENTERPRISE)
         items.append(item)
@@ -175,12 +175,11 @@ def plan(load: Load, registry: FormulaRegistry, kernels: KernelStore, approver: 
             item.error = str(exc)
             continue
         item.change = "changed" if old is not None else "new"
-        changed.add(f.qualified)
-    trial.suspend_broken_callers(changed)
+    trial.suspend_broken_callers()
     # what is saved must load again at the next start: not a formula whose test cases another one's change breaks, and
     # not formulas that call one another in a circle
     restarted = FormulaRegistry()
-    restarted.load(trial.dump())
+    restarted.load(trial.dump(), rehearsal=True)
     for f in trial.enterprise():
         again = restarted.get(f.qualified)
         if f.status == "active" and again.status != "active":
@@ -221,10 +220,10 @@ def effects(
             for k in store.all()
             if k.status == "flagged" and store.key(k) not in flagged
         ],
-        "user_formulas_suspended": [
+        "user_formulas_stopped": [
             f.qualified
             for f in trial.all()
-            if f.status == "suspended" and f.namespace != ENTERPRISE and f.qualified in active
+            if f.status != "active" and f.namespace != ENTERPRISE and f.qualified in active
         ],
     }
 

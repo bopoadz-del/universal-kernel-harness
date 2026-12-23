@@ -1,6 +1,7 @@
 """A company loads its own formulas and kernels at run time: checked first, published whole or not at all."""
 
 import json
+import os
 import re
 import threading
 
@@ -88,6 +89,22 @@ def test_a_check_changes_nothing_and_a_publish_puts_everything_in_use(deployment
         ({"name": "odd"}, "odd", "this has neither"),
         (INNER | {"steps": ["x"]}, "inner", "this has both"),
         ([5], "entry 1", "this has neither"),
+        (
+            formula("inner", "x * 2", 2, inputs=[{"name": "x", "unit": "n", "max": float("inf")}]),
+            "inner",
+            "finite number",
+        ),
+        (formula("inner", "x * 2", float("nan")), "inner", "finite number"),
+        (formula("inner", "x * 2", 10**400), "inner", "finite number"),
+        (kernel("job", "net_margin", float("-inf")), "job", "finite number"),
+        (
+            kernel(
+                "job", "net_margin", 1, examples=[{"formula": "enterprise.x", "inputs": {"x": 10**400}, "expected": 1}]
+            ),
+            "job",
+            "finite number",
+        ),
+        (json.dumps({"name": "\ud800"}).encode(), "f1.json", "not UTF-8"),
         ([], "f1.json", "holds no formula and no kernel"),
         ({"formulas": {}}, "f1.json", "must be lists"),
         ({"formulas": [], "rules": []}, "f1.json", "unknown keys ['rules']"),
@@ -107,6 +124,45 @@ def test_one_error_anywhere_and_nothing_is_published(deployment, doc, name, why)
     assert "knowledge_published" not in {e["kind"] for e in h.audit.tail(10)}
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"quantity": "other"},
+        {"unit": "kg"},
+        {"inputs": [{"name": "x", "unit": "n", "min": 0}]},
+        {"expression": "x + x"},
+        {"tests": [{"inputs": {"x": 2}, "expected": 4}]},
+        {"source": "Policy 3"},
+    ],
+)
+def test_a_change_to_any_part_of_a_formula_is_published(deployment, change):
+    c, h, _ = client(deployment)
+    load(c, INNER)
+    assert by_name(load(c, INNER | change)) == {"inner": ("changed", 2)}
+    f = h.registry.get("enterprise.inner")
+    assert by_name(load(c, INNER | change)) == {"inner": ("unchanged", 2)} and f.version == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"purpose": "another"},
+        {"when_to_use": "sometimes"},
+        {"steps": ["first look", "call enterprise.inner"]},
+        {"examples": [{"formula": "enterprise.inner", "inputs": {"x": 3}, "expected": 6}]},
+        {"source": "Manual 5"},
+    ],
+)
+def test_a_change_to_any_part_of_a_kernel_is_published(deployment, change):
+    c, h, _ = client(deployment)
+    job = kernel("job", "inner", 2)
+    load(c, [INNER, job])
+    assert by_name(load(c, job | change)) == {"job": ("changed", 2)}
+    got = h.kernels.load("job", "sara").to_dict()
+    assert all(got[k] == v or k == "examples" for k, v in change.items()) and got["examples"][0]["expected"] in (2, 6)
+    assert by_name(load(c, job | change)) == {"job": ("unchanged", 2)}
+
+
 def test_the_same_name_twice_in_a_load_is_an_error(deployment):
     c, h, _ = client(deployment)
     r = load(c, [INNER, OUTER, JOB], [formula("inner", "x * 3", 3), kernel("job", "inner", 2)])
@@ -118,12 +174,13 @@ def test_the_same_name_twice_in_a_load_is_an_error(deployment):
     )
 
 
-def test_a_change_that_breaks_another_formula_needs_that_one_corrected_with_it(deployment):
+def test_a_change_that_breaks_another_formula_needs_that_one_corrected_with_it(deployment, caplog):
     c, h, _ = client(deployment)
     load(c, [INNER, OUTER, JOB])
     tripled = formula("inner", "x * 3", 3)
     r = load(c, tripled)
     assert "expected 3, got 4" in by_name(r)["outer"] and r.json()["published"] is False
+    assert "re-check" not in caplog.text  # trying it is not a fault of the service
     one = c.post("/api/admin/formulas", headers=OMAR, json=tripled)  # the older route keeps the same rule
     assert one.status_code == 400 and "outer" in one.json()["detail"]
     assert h.registry.get("enterprise.inner").version == 1
@@ -213,13 +270,79 @@ def test_a_users_formula_stops_when_the_company_one_it_needs_changes(deployment)
         approve_mine(h, formula(name, expression, 7 if name == "mine" else 1.5, inputs=EACH))
     changed = formula("inner", "x * 3", 3)
     want = ["user.sara.mine"]
-    assert load(c, changed, publish=False).json()["user_formulas_suspended"] == want
+    assert load(c, changed, publish=False).json()["user_formulas_stopped"] == want
     assert h.registry.get("user.sara.mine").status == "active"
-    assert load(c, changed).json()["user_formulas_suspended"] == want
+    assert load(c, changed).json()["user_formulas_stopped"] == want
     f = h.registry.get("user.sara.mine")
     assert f.status == "suspended" and "expected 7, got 8" in f.review_note
     assert h.registry.get("user.sara.other").status == "active"
     assert h.registry.get("user.sara.close").status == "pending_review"
+
+
+@pytest.mark.parametrize("clash", [{"name": "mine"}, {"quantity": "mine"}])
+def test_the_check_lists_every_user_formula_that_stops_down_the_chain(deployment, clash):
+    c, h, _ = client(deployment)
+    chain = [("mine", "x * 2", 2), ("calls", "user.sara.mine(x=x)", 2), ("calls_calls", "user.sara.calls(x=x) + 1", 3)]
+    approve_mine(h, *[formula(*f, inputs=EACH) for f in chain], formula("free", "x", 1, inputs=EACH))
+    company = formula("theirs", "x * 7", 7) | clash
+    want = ["user.sara.mine", "user.sara.calls", "user.sara.calls_calls"]
+    assert load(c, company, publish=False).json()["user_formulas_stopped"] == want
+    assert h.registry.get("user.sara.calls").status == "active"
+    assert load(c, company).json()["user_formulas_stopped"] == want
+    assert {q: v[1] for q, v in state(h)[0].items() if q in want} == dict.fromkeys(want, "suspended")
+    assert state(make_harness(deployment, [])[0]) == state(h)
+
+
+def test_a_users_formula_close_to_a_newly_published_one_waits_for_review_once(deployment):
+    c, h, _ = client(deployment)
+    approve_mine(h, formula("mine", "x * 2.1", 2.1), formula("calls", "user.sara.mine(x=x)", 2.1, inputs=EACH))
+    own = kernel("own", "inner", 2.1)
+    own["examples"][0]["formula"] = "user.sara.mine"
+    h.kernels.propose(knowledge.kernel_from_draft(own, "user", "sara", "sara"))
+    h.kernels.approve("user", "own", "sara", "sara")
+    r = load(c, INNER).json()
+    assert r["user_formulas_stopped"] == ["user.sara.mine", "user.sara.calls"]
+    assert [(k["name"], k["owner"]) for k in r["kernels_flagged"]] == [("own", "sara")]
+    note = json.loads(h.registry.get("user.sara.mine").review_note)
+    assert note["near_duplicate_of"] == "enterprise.inner" and note["comparison"][0] == {
+        "inputs": {"x": 1},
+        "enterprise": 2,
+        "user": 2.1,
+    }
+    body = {"formula": "user.sara.mine", "approved": True}
+    assert c.post("/api/formulas/review", headers=OMAR, json=body).json()["status"] == "active"
+    assert load(c, formula("inner", "x * 3", 3)).json()["user_formulas_stopped"] == []
+    c, h, _ = client(deployment)  # neither a new version nor a restart asks again
+    assert h.registry.get("user.sara.mine").status == "active"
+    assert load(c, formula("twin", "x * 4", 4)).json()["user_formulas_stopped"] == [
+        "user.sara.mine"
+    ]  # another one does
+    approve_mine(h, formula("mine", "x * 2.2", 2.2))  # and so does a new version of theirs
+    assert h.registry.get("user.sara.mine").status == "pending_review"
+    waiting = h.registry.get("user.sara.mine").review_note
+    assert load(c, formula("third", "x * 5", 5)).json()["user_formulas_stopped"] == []
+    assert h.registry.get("user.sara.mine").review_note == waiting  # one comparison at a time
+
+
+def test_a_formula_whose_own_tests_miss_the_change_stops_with_the_one_it_calls(deployment):
+    c, h, _ = client(deployment)
+    load(c, INNER)
+    two_tests = [{"inputs": {"x": 1}, "expected": 2}, {"inputs": {"x": 5}, "expected": 10}]
+    approve_mine(h, formula("first", "x * 2", 2, inputs=EACH))
+    approve_mine(h, formula("second", "enterprise.inner(x=x)", 2, inputs=EACH, tests=two_tests))
+    approve_mine(h, formula("first", "user.sara.second(x=x)", 2, inputs=EACH))  # tested at 1 only
+    changed = formula("inner", "x * 2 if x < 3 else 0", 2)
+    assert load(c, changed).json()["user_formulas_stopped"] == ["user.sara.first", "user.sara.second"]
+    assert "user.sara.second is suspended" in h.registry.get("user.sara.first").review_note
+
+
+def test_rejecting_a_formula_stops_the_ones_that_call_it(deployment):
+    _, h, _ = client(deployment)
+    approve_mine(h, formula("mine", "x * 2.1", 2.1), formula("calls", "user.sara.mine(x=x)", 2.1, inputs=EACH))
+    f = h.registry.get("user.sara.mine")  # as a release that did not stop its callers at once could leave it
+    f.status, f.review_note = "pending_review", json.dumps({"near_duplicate_of": "enterprise.net_margin"})
+    h.review_formula(h.settings.users["omar"], "user.sara.mine", False)
+    assert [h.registry.get(f"user.sara.{n}").status for n in ("mine", "calls")] == ["suspended", "suspended"]
 
 
 def test_a_users_formula_stops_when_the_company_one_it_needs_is_withdrawn(deployment):
@@ -227,7 +350,7 @@ def test_a_users_formula_stops_when_the_company_one_it_needs_is_withdrawn(deploy
     load(c, INNER)
     approve_mine(h, formula("mine", "enterprise.inner(x=x) + 5", 7, inputs=EACH))
     r = c.post("/api/admin/formulas/inner/withdraw", headers=OMAR)
-    assert r.json()["user_formulas_suspended"] == ["user.sara.mine"]
+    assert r.json()["user_formulas_stopped"] == ["user.sara.mine"]
     assert h.registry.get("user.sara.mine").status == "suspended"
 
 
@@ -246,9 +369,31 @@ def test_when_a_publish_cannot_be_saved_nothing_changes(deployment, monkeypatch)
     assert state(h) == before
 
 
-def test_nothing_else_changes_between_the_trial_and_the_publish(deployment, monkeypatch):
+@pytest.mark.parametrize("failing", ["formulas.json", "kernels.json", "permissions.json", "drafts.json"])
+def test_a_publish_that_fails_half_way_through_saving_leaves_no_trace(deployment, monkeypatch, failing):
     c, h, _ = client(deployment)
-    sara, real, others = h.settings.users["sara"], knowledge.plan, []
+    load(c, [INNER, kernel("job", "inner", 2)])
+    before, real = state(h), os.replace
+
+    def fails(a, b):
+        if str(b).endswith(failing) and not failed:
+            failed.append(b)
+            raise OSError("input/output error")
+        real(a, b)
+
+    failed = []
+    monkeypatch.setattr(os, "replace", fails)
+    assert load(c, [formula("inner", "x * 3", 3), kernel("job", "inner", 3)]).status_code == 500
+    assert failed and state(h) == before and state(make_harness(deployment, [])[0]) == before
+    assert not list(h.state_dir.glob("*.tmp")) and not list(h.state_dir.glob(".*.tmp"))
+    assert load(c, formula("inner", "x * 3", 3)).json()["published"] is True
+
+
+@pytest.mark.parametrize("act", ["publish", "withdraw"])
+def test_nothing_else_changes_between_the_trial_and_the_change(deployment, monkeypatch, act):
+    c, h, _ = client(deployment)
+    name = "plan" if act == "publish" else "effects"
+    sara, real, others = h.settings.users["sara"], getattr(knowledge, name), []
     draft = h.stage_formula("sara", knowledge.FormulaSpec(**DRAFT).build("user.sara", "sara"))
 
     mine = knowledge.kernel_from_draft(kernel("own", "net_margin", 0.25), "user", "sara", "sara")
@@ -264,12 +409,18 @@ def test_nothing_else_changes_between_the_trial_and_the_publish(deployment, monk
             t.join(0.3)
         return out
 
-    monkeypatch.setattr(knowledge, "plan", plan_while_a_user_saves)
-    assert load(c, INNER).json()["published"] is True
+    if act == "withdraw":
+        load(c, INNER)
+    monkeypatch.setattr(knowledge, name, plan_while_a_user_saves)
+    if act == "publish":
+        assert load(c, INNER).json()["published"] is True
+    else:
+        assert c.post("/api/admin/formulas/inner/withdraw", headers=OMAR).status_code == 200
     for t in others:
         t.join(5)
     assert h.kernels.find(("user", "sara", "own")) is not None
-    assert {"enterprise.inner", "user.sara.cost_ratio"} <= set(state(h)[0])
+    want = "active" if act == "publish" else "suspended"
+    assert "user.sara.cost_ratio" in state(h)[0] and h.registry.get("enterprise.inner").status == want
 
 
 def test_withdrawing_takes_a_formula_or_kernel_out_and_publishing_brings_it_back(deployment):
@@ -295,7 +446,7 @@ def test_withdrawing_takes_a_formula_or_kernel_out_and_publishing_brings_it_back
     assert h.registry.get("user.sara.outer").status == "active"
     r = load(c, [OUTER, JOB])
     assert by_name(r) == {"outer": ("changed", 2), "job": ("changed", 2)}
-    assert r.json()["user_formulas_suspended"] == ["user.sara.outer"] and h.kernels.load("job", "sara").version == 2
+    assert r.json()["user_formulas_stopped"] == ["user.sara.outer"] and h.kernels.load("job", "sara").version == 2
 
 
 def test_the_export_loads_into_another_company_unchanged(deployment, tmp_path):

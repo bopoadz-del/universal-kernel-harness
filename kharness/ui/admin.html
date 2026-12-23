@@ -44,21 +44,21 @@ code{font-size:12px;overflow-wrap:anywhere}table{border-collapse:collapse;font-s
   </div>
 </main>
 <script>
-const $=id=>document.getElementById(id);const token=sessionStorage.getItem('kh_token')||'';let chosen=[];
+const $=id=>document.getElementById(id);const token=sessionStorage.getItem('kh_token')||'';let turn=0;
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path,opts={}){opts.headers=Object.assign({},opts.headers||{},{Authorization:'Bearer '+token});const r=await fetch(path,opts);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:d.detail?JSON.stringify(d.detail):r.statusText);return d}
 function notice(text,bad){$('notice').hidden=false;$('notice').className='block '+(bad?'bad':'ok');$('notice').textContent=text}
 const row=(body,button)=>`<div class="item row"><div>${body}</div>${button||''}</div>`;
 const empty=text=>`<div class="empty">${esc(text)}</div>`;
 const btn=(act,arg,text)=>`<button class="ghost" data-act="${act}" data-arg="${esc(arg)}">${text}</button>`;
-function effects(r){const out=[];if(r.kernels_flagged.length)out.push('Kernels that stop working until corrected: '+r.kernels_flagged.map(k=>k.name).join(', '));if(r.user_formulas_suspended.length)out.push('User formulas that are suspended: '+r.user_formulas_suspended.join(', '));return out}
-function showPlan(r){const lines=r.items.map(i=>row(`${esc(i.name)}<span class="tag${i.error?' bad':''}">${i.error?'error':esc(i.change)}</span><small>${esc(i.kind)}${i.file&&i.file!==i.name?' in '+esc(i.file):''}${i.version?' · version '+i.version:''}</small>${i.error?`<div class="bad">${esc(i.error)}</div>`:''}`)).join('');
+function effects(r){const out=[];if(r.kernels_flagged.length)out.push('Kernels that stop working until corrected: '+r.kernels_flagged.map(k=>k.name).join(', '));if(r.user_formulas_stopped.length)out.push('User formulas that stop, or wait for your review: '+r.user_formulas_stopped.join(', '));return out}
+function showPlan(r,files){const lines=r.items.map(i=>row(`${esc(i.name)}<span class="tag${i.error?' bad':''}">${i.error?'error':esc(i.change)}</span><small>${esc(i.kind)}${i.file&&i.file!==i.name?' in '+esc(i.file):''}${i.version?' · version '+i.version:''}</small>${i.error?`<div class="bad">${esc(i.error)}</div>`:''}`)).join('');
 const todo=r.items.filter(i=>i.change&&i.change!=='unchanged').length;
 $('plan').innerHTML=lines+effects(r).map(t=>`<div class="bad mt8">${esc(t)}</div>`).join('')+(r.errors?`<div class="bad mt8">${r.errors} error(s): nothing can be published until they are corrected.</div>`:todo?`<div class="mt8"><button id="publish">Publish ${todo}</button></div>`:empty('Everything in these files is already published.'));
-const p=$('publish');if(p)p.onclick=()=>{p.disabled=true;send(true)}}
-async function send(publish){const fd=new FormData();for(const f of chosen)fd.append('files',f);fd.append('publish',publish);
-try{const r=await api('/api/admin/knowledge',{method:'POST',body:fd});if(r.published){$('plan').innerHTML='';notice(['Published.',...effects(r)].join(' '),false);await load()}else showPlan(r)}catch(e){$('plan').innerHTML=`<div class="bad">${esc(e.message)}</div>`}}
-function choose(files){chosen=[...files];if(chosen.length){$('notice').hidden=true;$('plan').innerHTML=empty('Checking…');send(false)}}
+const p=$('publish');if(p)p.onclick=()=>{p.disabled=true;send(files,true)}}
+async function send(files,publish){const mine=++turn;const fd=new FormData();for(const f of files)fd.append('files',f);fd.append('publish',publish);
+try{const r=await api('/api/admin/knowledge',{method:'POST',body:fd});if(mine!==turn&&!r.published)return;if(r.published){$('plan').innerHTML='';notice(['Published.',...effects(r)].join(' '),false);await load()}else showPlan(r,files)}catch(e){if(mine===turn)$('plan').innerHTML=`<div class="bad">${esc(e.message)}</div>`}}
+function choose(list){const files=[...list];if(files.length){$('notice').hidden=true;$('plan').innerHTML=empty('Checking…');send(files,false)}}
 const drop=$('drop');drop.onclick=()=>$('fileInput').click();$('fileInput').onchange=e=>{choose(e.target.files);e.target.value=''};
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');choose(e.dataTransfer.files)};
 function review(f){let n={};try{n=JSON.parse(f.review_note.split('\n')[0])}catch(e){n={near_duplicate_of:f.review_note,comparison:[]}}
