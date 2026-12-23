@@ -45,7 +45,8 @@ def ask(deployment, *steps, **budgets):
 def test_the_model_is_told_which_figures_and_why_and_its_corrected_answer_is_shown(deployment):
     h, model, r = ask(deployment, one_missing, all_tagged)
     assert (r.answer, r.removed) == ("Revenue 1,200,000 [1] and cost 900,000 [2].", [])
-    told = model.seen[-1]["messages"][-1]
+    own, told = model.seen[-1]["messages"][-2:]
+    assert (own.role, own.content) == ("assistant", one_missing(model.seen[1]["messages"] + model.seen[2]["messages"]))
     assert told.role == "user"
     assert "- 900,000: no source" in told.content
     assert "1,200,000" not in told.content  # that one was fine
@@ -156,6 +157,45 @@ def test_what_breaks_the_correction_later_on_leaves_the_first_answer(deployment,
     assert r.answer == "Revenue 1,200,000 [1] and cost [figure removed]."
     record = h.audit.tail(1)[0]["record"]
     assert (record["answer"], [c["figure"] for c in record["corrected"]]) == (r.answer, ["900,000"])
+
+
+SHAPES = [
+    '{"values": ["900,000"]}',
+    '{"values": [900000, null, ["p"]]}',
+    '{"values": {"cost": {"value": 900000, "pointer": "p"}}}',
+    '{"values": [{"value": 900000, "pointer": ["p"]}]}',
+    '{"values": null}',
+    '{"values": 900000}',
+]
+
+
+@pytest.mark.parametrize("reply", SHAPES)
+def test_a_worker_may_reply_in_any_shape(deployment, reply):
+    """What it gives without a pointer that verifies is rejected, and the turn goes on to its corrected answer."""
+    call = [("spawn_workers", {"tasks": [{"task": "read the cost", "file_ids": [FID]}]})]
+    script = [SCOPE_OK, READ, one_missing, call, all_tagged]
+    h, model, _ = make_harness(deployment, script, worker_script=[reply], budgets=Budgets())
+    r = h.ask(h.settings.users["sara"], QUESTION, "c1")
+    assert r.answer == "Revenue 1,200,000 [1] and cost 900,000 [2]."
+    (found,) = json.loads(model.seen[-1]["messages"][-1].content)["results"]
+    assert (found["values"], bool(found["rejected"])) == ([], True)
+
+
+@pytest.mark.parametrize("trouble", [RuntimeError("odd"), RecursionError(), KeyError("x")])
+def test_a_fault_nobody_expected_leaves_the_first_answer_and_is_logged(deployment, monkeypatch, caplog, trouble):
+    h, model, _ = make_harness(deployment, [SCOPE_OK, READ, one_missing], budgets=Budgets())
+
+    def odd(messages):
+        raise trouble
+
+    model.script.append(odd)
+    assert h.ask(h.settings.users["sara"], QUESTION, "c1").answer == "Revenue 1,200,000 [1] and cost [figure removed]."
+    (logged,) = [r for r in caplog.records if "could not be corrected" in r.message]
+    assert type(trouble).__name__ in logged.reason
+    assert logged.exc_info[0] is type(trouble)
+    model.script += [SCOPE_OK, odd]
+    with pytest.raises(type(trouble)):  # with no answer to fall back on, it is still a failure
+        h.ask(h.settings.users["sara"], QUESTION, "c2")
 
 
 def test_half_a_tool_call_is_never_run(deployment):
