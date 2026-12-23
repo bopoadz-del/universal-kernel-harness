@@ -459,6 +459,8 @@ class Harness:
         access = access or old
         if old and access:
             first: FileAccess | None = strictest([old, access])
+            if first == FileAccess(access.owner, sorted(access.readers), access.data_class):
+                first = access  # the same rule with its readers in another order: one save is enough
         else:  # a stored file without a rule is for admins only, and stays so until the new content is in place
             first = None if self.catalogue.is_stored(rel) else access
         self._save_rule(rel, first)

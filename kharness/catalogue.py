@@ -24,7 +24,7 @@ from .types import DATA_CLASSES, check_data_class
 
 if TYPE_CHECKING:
     from pypdf import PdfReader
-    from pypdf.generic import StreamObject
+    from pypdf.generic import DictionaryObject, StreamObject
 
 SUPPORTED = {".csv", ".tsv", ".xlsx", ".xlsm", ".txt", ".md", ".pdf", ".json"}
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}")
@@ -382,14 +382,24 @@ def parse_file(
             raise FileTooLarge(f"the PDF has {len(reader.pages)} pages, more than {limits.max_pages}")
         if upload:
             _check_pdf(reader, limits)
-        blank = []
+        blank, garbled = [], []
         for n, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
             if not text.strip():
                 blank.append(n)
+            unread = text.count("\ufffd") + len(_CONTROLS.findall(text))  # glyphs the font gives no character for
+            if unread:
+                garbled.append(n)
+            if upload and unread * 2 > sum(not c.isspace() for c in text):
+                raise ValueError(
+                    f"most of the text of page {n} cannot be read: its font is damaged or names no characters"
+                )
             _paragraphs(pf, text, base, f"page{n}")
         if upload and blank:
             _check_blank_pages(path, blank)
+        if garbled:
+            pages = ", ".join(map(str, garbled))
+            pf.warnings.append(f"some characters on page(s) {pages} could not be read")
         if blank:
             pages = ", ".join(map(str, blank))
             pf.warnings.append(f"no text layer on page(s) {pages}: scanned pages are not read, so they hold no sources")
@@ -408,9 +418,8 @@ _OTHER_KINDS = {
     "an RTF document": re.compile(r"\A\s*\{\\rtf"),
     "a PostScript file": re.compile(r"\A\s*%!PS"),
 }
-_MARKUP = {
-    "a web page or XML": re.compile(r"\A\s*<(!|\?xml\b|(html|head|body|table)\b)", re.IGNORECASE)
-}  # text, but never a table
+# a tag, comment or declaration at the start is text, but never a table, unless a next cell follows it ("<name>,amount")
+_MARKUP = {"a web page or XML": re.compile(r"\A\s*<[!?a-z][^>]*>(?!\s*[,\t])", re.IGNORECASE)}
 _HEAD = 1024  # characters searched for such an opening, as PDF readers do
 _CONTROLS = re.compile(r"[\x00-\x08\x0e-\x19\x1b-\x1f]")
 
@@ -486,12 +495,30 @@ def _check_pdf(reader: PdfReader, limits: ParseLimits) -> None:
         parts = [content] if isinstance(content, StreamObject) else content
         if not isinstance(parts, list) or not all(isinstance(p.get_object(), StreamObject) for p in parts):
             raise ValueError(f"the PDF is damaged: the content of page {n} cannot be found")
+        if not _fonts_present(page):
+            raise ValueError(f"the PDF is damaged: a font of page {n} cannot be found, so its text cannot be read")
     left = limits.max_unzipped_bytes
     for generation, offsets in list(reader.xref.items()):
         for number in list(offsets):
             obj = reader.get_object(IndirectObject(number, generation, reader))
             if isinstance(obj, StreamObject) and obj.get("/Subtype") != "/Image":  # pictures are not read
                 left -= _unpacked_size(_compressed(obj), left)
+
+
+def _fonts_present(page: DictionaryObject) -> bool:
+    """False when a font a page names, or a part that font names, is no longer in the PDF."""
+    from pypdf.generic import DictionaryObject, is_null_or_none
+
+    holder = page
+    for key in ("/Resources", "/Font"):
+        if key not in holder:
+            return True  # a page without fonts
+        inner = holder[key]
+        if not isinstance(inner, DictionaryObject):
+            return False
+        holder = inner
+    fonts = [font.get_object() for font in holder.values()]
+    return all(isinstance(f, DictionaryObject) and not any(is_null_or_none(v) for v in f.values()) for f in fonts)
 
 
 def _check_blank_pages(path: Path, blank: list[int]) -> None:

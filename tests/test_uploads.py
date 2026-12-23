@@ -88,6 +88,8 @@ ASCII_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\ntrai
         ("plan.csv", V1, b'<?xml version="1.0"?>\n<Workbook></Workbook>', [["North", 1200]]),
         ("plan.csv", V1, b"<!-- error page -->\n<table><tr><td>Sign in</td></tr></table>", [["North", 1200]]),
         ("plan.csv", V1, b"<table>\n<tr><td>9</td></tr></table>", [["North", 1200]]),
+        ("plan.csv", V1, b"<div>Please sign in</div>", [["North", 1200]]),
+        ("plan.csv", V1, b"<Workbook xmlns='u'>\n<Row/></Workbook>", [["North", 1200]]),
         # a quoted cell that never closes swallows every row after it
         ("plan.csv", V1, b'region,revenue\n"North,1500\nSouth,300\nEast,7\n', [["North", 1200]]),
         # nothing in it, at any depth
@@ -438,6 +440,82 @@ def test_a_pdf_with_a_damaged_page_never_replaces_the_good_one(deployment, at, w
     assert "TOTAL 300" in text and "TOTAL 400" in text and "TOTAL 100" not in text
 
 
+def _pdf_in_its_own_font(names_most=True):
+    """A PDF as office programs write them: glyph numbers for text, and a table in the font that names each glyph."""
+    letters = dict(enumerate("Item costs 0123456789", start=1))
+    text = "Item costs 1234"
+    glyphs = "".join(f"{next(n for n, c in letters.items() if c == t):04X}" for t in text)
+    named = letters if names_most else {n: c for n, c in letters.items() if c in "Ie "}
+    rows = "\n".join(f"<{n:04X}> <{ord(c):04X}>" for n, c in named.items())
+    table = (
+        "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+        f"{len(named)} beginbfchar\n{rows}\nendbfchar endcmap end"
+    )
+    page = f"BT /F1 12 Tf 72 720 Td <{glyphs}> Tj ET"
+    bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font 5 0 R >> >>",
+        f"<< /Length {len(page)} >>\nstream\n{page}\nendstream",
+        "<< /F1 6 0 R >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /A /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 8 0 R >>",
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /A /DW 600 "
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>",
+        f"<< /Length {len(table)} >>\nstream\n{table}\nendstream",
+    ]
+    out, offsets = b"%PDF-1.5\n", []
+    for n, body in enumerate(bodies, start=1):
+        offsets.append(len(out))
+        out += f"{n} 0 obj\n{body}\nendobj\n".encode()
+    xref = len(out)
+    out += b"xref\n0 9\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    return out + b"trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+
+
+@pytest.mark.parametrize("lost", [5, 6, 8])  # the page's list of fonts, the font, and the table that names its glyphs
+def test_a_pdf_that_lost_a_font_never_replaces_the_good_one(deployment, lost):
+    h, _, _ = make_harness(deployment, [])
+    sara, good = h.settings.users["sara"], _pdf_in_its_own_font()
+    fid = h.upload(sara, "d.pdf", good, [], "internal")[0].file_id
+    before = content(h, fid)
+    assert before[2] == ["Item costs 1234"] and h.catalogue.entry(fid).warnings == []
+    at = good.index(b"%d 0 obj" % lost)
+    bad = good[:at] + b"\0" * 16 + good[at + 16 :]
+    entry, why = h.upload(sara, "d.pdf", bad, [], "internal")
+    assert entry is None and "a font of page 1 cannot be found" in why and content(h, fid) == before
+    (h.uploads_dir / "sara" / "d.pdf").write_bytes(bad)  # one stored by an earlier release stays listed
+    assert fid in make_harness(deployment, [])[0].catalogue.entries
+
+
+def test_a_pdf_whose_font_names_few_of_its_characters_is_refused_when_new_and_warned_about_when_stored(deployment):
+    h, _, _ = make_harness(deployment, [])
+    sara, good = h.settings.users["sara"], _pdf_in_its_own_font()
+    fid = h.upload(sara, "d.pdf", good, [], "internal")[0].file_id
+    entry, why = h.upload(sara, "d.pdf", _pdf_in_its_own_font(names_most=False), [], "internal")
+    assert entry is None and "most of the text of page 1 cannot be read" in why
+    (h.uploads_dir / "sara" / "d.pdf").write_bytes(_pdf_in_its_own_font(names_most=False))
+    warnings = make_harness(deployment, [])[0].catalogue.entry(fid).warnings
+    assert warnings == ["some characters on page(s) 1 could not be read"]
+
+
+def test_a_damaged_picture_in_a_pdf_does_not_stop_its_text_from_being_read(deployment):
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import EncodedStreamObject, NameObject
+
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    for kind, fine in (("/Image", True), ("/Form", False)):  # a form holds text, so a damaged one is refused
+        writer = PdfWriter(clone_from=PdfReader(io.BytesIO(GOOD_PDF)))
+        part = EncodedStreamObject()
+        part._data = _drawn(300)[:-60]
+        part[NameObject("/Subtype")], part[NameObject("/Filter")] = NameObject(kind), NameObject("/FlateDecode")
+        writer.pages[0][NameObject("/PieceInfo")] = writer._add_object(part)
+        buf = io.BytesIO()
+        writer.write(buf)
+        entry, why = h.upload(sara, "d.pdf", buf.getvalue(), [], "internal")
+        assert (entry is not None) is fine and (fine or "the PDF is damaged" in why)
+
+
 @pytest.mark.parametrize(
     ("data", "fine"),
     [
@@ -566,6 +644,7 @@ def test_every_kind_of_line_end_is_read_the_same(deployment, end):
         ("note.txt", b"A PDF opens with %PDF-1.7 and an RTF file with {\\rtf1."),
         ("page.md", b"<html> is the first tag of a web page."),
         ("log.txt", b"\x1b[32mpassed\x1b[0m"),
+        ("fields.csv", b"<name>,<amount>\nsteel,5\n"),
         ("pipes.csv", b'size,count\n5" pipe,2\n"6"" pipe",3\n'),
         ("note.txt", b'She said "yes'),
         ("tags.csv", b"tag,use\n<html>,page\nthe %PDF-1.7 mark,header\n"),
@@ -683,6 +762,15 @@ def test_new_content_is_never_left_under_a_wider_rule_when_the_save_fails(deploy
     for x in (h, make_harness(deployment, [])[0]):  # what is listed now is what is listed after a restart
         assert rows(x, fid) == [["North", 1500], ["South", 300]]
         assert x.catalogue.entry(fid).readers == ["sara"]
+
+
+def test_a_replace_under_the_same_rule_needs_one_save(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "plan.csv", V1, ["finance"], "internal")[0].file_id
+    _fail_saves(monkeypatch, h, after=1)
+    assert h.upload(sara, "plan.csv", V2, ["finance"], "internal")[0]
+    assert rows(h, fid) == [["North", 1500], ["South", 300]] and h.catalogue.can_read(fid, "kim", {"finance"})
 
 
 def test_a_replace_whose_rule_cannot_be_saved_changes_nothing(deployment, monkeypatch):
