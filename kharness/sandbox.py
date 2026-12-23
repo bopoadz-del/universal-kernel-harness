@@ -59,18 +59,21 @@ class Sandbox:
         if file_id not in self.permitted:
             raise SandboxError(f"no such file {file_id!r}")
         with self.catalogue.lock:  # the entry and its parse must come from the same ingest
-            entry, pf = self.catalogue.entries[file_id], self.catalogue.parsed[file_id]
+            entry, pf = self.catalogue.entries.get(file_id), self.catalogue.parsed.get(file_id)
+        if entry is None or pf is None:  # deleted while this question was being answered
+            raise SandboxError(f"no such file {file_id!r}")
         self.data_classes.add(entry.data_class)
         return pf
 
     def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
-        hits = self.catalogue.query(text, self.permitted, limit)
-        for h in hits:
-            self.data_classes.add(self.catalogue.entry(h["file_id"]).data_class)
+        with self.catalogue.lock:  # no file is deleted between a hit and the record of its data class
+            hits = self.catalogue.query(text, self.permitted, limit)
+            for e in self.catalogue.entries_for(h["file_id"] for h in hits):
+                self.data_classes.add(e.data_class)
         return hits
 
     def list_files(self) -> list[dict]:
-        entries = sorted((self.catalogue.entry(fid) for fid in self.permitted), key=lambda e: e.path)
+        entries = self.catalogue.entries_for(self.permitted)
         return [{"file_id": e.file_id, "path": e.path, "kind": e.kind} for e in entries]
 
     def grep(
@@ -105,7 +108,12 @@ class Sandbox:
 
         out: list[dict] = []
         for fid in file_ids or sorted(self.permitted):
-            pf = self._file(fid)
+            try:
+                pf = self._file(fid)
+            except SandboxError:
+                if file_ids:
+                    raise
+                continue  # a search of every file goes on without one deleted since the question began
             for t in pf.tables:
                 for row in t.rows:
                     for col, c in zip(t.columns, row, strict=True):

@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import threading
+import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -21,7 +22,17 @@ from pydantic import ValidationError
 
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
-from .catalogue import Catalogue, CatalogueEntry, FileAccess, ParseLimits, PermissionsManifest
+from .catalogue import (
+    UPLOADS,
+    Catalogue,
+    CatalogueEntry,
+    FileAccess,
+    ParsedFile,
+    ParseLimits,
+    PermissionsManifest,
+    UnreadableFile,
+    strictest,
+)
 from .config import (
     ConfigError,
     HarnessConfig,
@@ -40,9 +51,25 @@ from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_vers
 from .people import People, User, hash_token, read_saved
 from .router import ModelProfile, ModelRouter
 from .state import read_state, write_state
-from .types import PolicyError, check_data_class
+from .types import NotAllowedError, PolicyError
 
 log = logging.getLogger("kharness")
+MAX_FILENAME_BYTES = 200  # leaves room under the usual 255-byte limit of a file system
+
+
+def _unprintable(char: str) -> bool:
+    """A character no file name should hold: control characters, line breaks, and marks that reorder what is shown."""
+    return unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or unicodedata.bidirectional(char) in (
+        "LRE",
+        "RLE",
+        "LRO",
+        "RLO",
+        "PDF",
+        "LRI",
+        "RLI",
+        "FSI",
+        "PDI",
+    )
 
 
 def _lost_rights(before: User, now: User | None) -> bool:
@@ -119,7 +146,7 @@ class Harness:
         self.manifest = PermissionsManifest(rules, overlay)
         lim = self.limits
         parse_limits = ParseLimits(lim.max_cells, lim.max_pdf_pages, lim.max_unzipped_bytes)
-        self.catalogue = Catalogue(self.files_dir, self.manifest, {"uploads": self.uploads_dir}, parse_limits)
+        self.catalogue = Catalogue(self.files_dir, self.manifest, {UPLOADS: self.uploads_dir}, parse_limits)
         self.registry = FormulaRegistry()
         self.kernels = KernelStore(self.registry)
         self.kernels.on_flagged.append(self._kernels_flagged)
@@ -161,6 +188,7 @@ class Harness:
         # seeds or formulas may have changed since kernels were approved: re-run every worked example on boot
         self.kernels.reverify_all(cause="boot")
         self.save_state()
+        self.catalogue.clear_incoming()
         self.catalogue.ingest_all()
         # the drawing reader's declared vision model (None: not configured) and the HTTP client it is called with
         self.vision: VisionSpec | None = None
@@ -205,8 +233,12 @@ class Harness:
         with self._lock:
             write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
             write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
-            write_state(self.state_dir / "permissions.json", "permissions", self.manifest.overlay)
+            self._save_permissions()
             self._save_drafts()
+
+    def _save_permissions(self) -> None:
+        # a copy, taken in one step: an upload on another thread may add a rule while the file is written
+        write_state(self.state_dir / "permissions.json", "permissions", dict(self.manifest.overlay))
 
     def _save_drafts(self) -> None:
         with self._lock:
@@ -324,23 +356,138 @@ class Harness:
     def upload(
         self, user: User, filename: str, data: bytes, share_groups: list[str], data_class: str
     ) -> tuple[CatalogueEntry | None, str | None]:
-        check_data_class(data_class)
+        """Store a file under the user's uploads. (entry, None), or (None, why) when it cannot be read.
+
+        A file of the same name is replaced only once the new one has been read in full.
+        """
+        self._check_size(data)
+        safe = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not safe or safe.startswith(".") or any(_unprintable(c) for c in safe):
+            raise ValueError("bad file name")
+        if len(safe.encode()) > MAX_FILENAME_BYTES:
+            raise ValueError(f"the file name is longer than {MAX_FILENAME_BYTES} bytes")
+        access = FileAccess(user.id, self._readers(user.id, user.groups, share_groups), data_class)
+        return self._store(user, f"{UPLOADS}/{user.id}/{safe}", data, access)
+
+    def replace_file(self, user: User, file_id: str, data: bytes) -> tuple[CatalogueEntry | None, str | None]:
+        """Put new content in an uploaded file, keeping its name, its readers and its data class."""
+        self._check_size(data)
+        return self._store(user, self._own_upload(user, file_id).path, data, None)
+
+    def delete_file(self, user: User, file_id: str) -> CatalogueEntry:
+        """Delete an uploaded file for everyone. Only its owner or an admin may; shipped files are never deleted."""
+        with self._lock:
+            path = self._own_upload(user, file_id).path
+            rule = self.manifest.access_for(path)
+            self._save_rule(path, None)
+            try:
+                e = self.catalogue.remove(file_id)
+            except BaseException:
+                self._save_rule(path, rule)
+                raise
+        self.audit.append("file_deleted", {"user": user.id, "path": e.path, "version": e.version, "owner": e.owner})
+        return e
+
+    def set_file_access(self, user: User, file_id: str, share_groups: list[str], data_class: str) -> CatalogueEntry:
+        """Change an uploaded file's data class and the groups it is shared with (all of them: the list replaces)."""
+        with self._lock:
+            e = self._own_upload(user, file_id)
+            # an owner shares with their own groups; an admin may keep or add any group a user of this config has
+            owner = self.settings.users.get(e.owner)
+            groups = user.groups | (owner.groups if owner else set())
+            if user.admin:
+                groups = groups.union(*(u.groups for u in self.settings.users.values()))
+            before = {"readers": list(e.readers), "data_class": e.data_class}
+            access = FileAccess(e.owner, self._readers(e.owner, groups, share_groups), data_class)
+            self._save_rule(e.path, access)
+            e = self.catalogue.apply_rule(file_id)
+        self.audit.append(
+            "file_access_changed",
+            {"user": user.id, "path": e.path, "before": before, "readers": e.readers, "data_class": e.data_class},
+        )
+        return e
+
+    def may_change(self, user: User, entry: CatalogueEntry) -> bool:
+        """An upload is changed or deleted by its owner or an admin; the company's shipped files by nobody."""
+        return self.catalogue.is_upload(entry.path) and (user.admin or entry.owner == user.id)
+
+    def _own_upload(self, user: User, file_id: str) -> CatalogueEntry:
+        """The upload, when this user may change it. A file they cannot even read does not exist for them."""
+        entry = next(iter(self.catalogue.entries_for([file_id])), None)
+        if entry is None or not (
+            self.catalogue.can_read(file_id, user.id, user.groups, user.admin) or self.may_change(user, entry)
+        ):
+            raise LookupError("no such file")
+        if not self.may_change(user, entry):
+            raise NotAllowedError("only the owner of an uploaded file, or an admin, can change it")
+        return entry
+
+    @staticmethod
+    def _readers(owner: str, groups: set[str], share_groups: list[str]) -> list[str]:
+        unknown = sorted(set(share_groups) - groups)
+        if unknown:
+            raise ValueError(f"cannot share with group(s) you are not in: {', '.join(unknown)}")
+        return [owner, *(f"group:{g}" for g in dict.fromkeys(share_groups))]
+
+    def _check_size(self, data: bytes) -> None:
         if len(data) > self.limits.max_upload_bytes:
             raise ValueError(f"file is larger than {self.limits.max_upload_bytes} bytes")
-        safe = Path(filename).name
-        if not safe or safe.startswith("."):
-            raise ValueError("bad file name")
-        dest = self.uploads_dir / user.id / safe
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        rel = self.catalogue.rel_path(dest)
-        readers = [user.id] + [f"group:{g}" for g in share_groups if g in user.groups]
-        self.manifest.set(rel, FileAccess(owner=user.id, readers=readers, data_class=data_class))
-        entry = self.catalogue.ingest(dest)
-        self.save_state()
-        failure = self.catalogue.failures.get(rel)
-        self.audit.append("file_ingested", {"user": user.id, "path": rel, "ok": entry is not None, "failure": failure})
-        return entry, failure
+
+    def _store(
+        self, user: User, rel: str, data: bytes, access: FileAccess | None
+    ) -> tuple[CatalogueEntry | None, str | None]:
+        """Read an upload, then put it in place of whatever is there; `access` None keeps the current access."""
+        record: dict[str, Any] = {"user": user.id, "path": rel}
+        try:
+            with self.catalogue.receive(rel, data) as (pf, incoming), self._lock:
+                previous = next(iter(self.catalogue.entries_for([pf.file_id])), None)
+                if access is None and previous is None:
+                    raise LookupError("no such file")  # deleted while its replacement was read
+                record["replaces"] = previous.version if previous else None
+                entry = self._swap(rel, pf, incoming, access)
+        except UnreadableFile as exc:
+            self.catalogue.note_refused(rel, str(exc))
+            self.audit.append("file_ingested", {**record, "ok": False, "failure": str(exc)})
+            return None, str(exc)
+        self.audit.append("file_ingested", {**record, "ok": True, "failure": None, "version": entry.version})
+        return entry, None
+
+    def _swap(self, rel: str, pf: ParsedFile, incoming: Path, access: FileAccess | None) -> CatalogueEntry:
+        """Put new content in place under `access` (None: the rule it has).
+
+        The content and its rule are two writes, and a crash or a full disk can come between them. So the rule saved
+        first is one that suits the old content and the new: no wider than either access. Only then does the content
+        change, and only then is the rule widened to `access`.
+        """
+        old = self.manifest.access_for(rel)
+        access = access or old
+        if old and access:
+            first: FileAccess | None = strictest([old, access])
+            if first == FileAccess(access.owner, sorted(access.readers), access.data_class):
+                first = access  # the same rule with its readers in another order: one save is enough
+        else:  # a stored file without a rule is for admins only, and stays so until the new content is in place
+            first = None if self.catalogue.is_stored(rel) else access
+        self._save_rule(rel, first)
+        try:
+            entry = self.catalogue.place(rel, pf, incoming)
+        except BaseException:
+            if incoming.exists():  # the old content is still in place, so its own rule is the right one
+                self._save_rule(rel, old)
+            raise
+        if first != access:
+            self._save_rule(rel, access)
+            entry = self.catalogue.apply_rule(entry.file_id)
+        return entry
+
+    def _save_rule(self, rel: str, access: FileAccess | None) -> None:
+        """Change an upload's access rule (None: no rule) on disk and in memory; when it cannot be saved, in neither."""
+        before = self.manifest.access_for(rel)
+        self.manifest.set(rel, access)
+        try:
+            self._save_permissions()
+        except BaseException:
+            self.manifest.set(rel, before)
+            raise
 
     # ---------- formulas ----------
     def stage_formula(self, user_id: str, f: Formula) -> str:

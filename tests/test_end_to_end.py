@@ -176,7 +176,7 @@ def test_api_upload_ask_and_ui(deployment):
         "/api/files",
         headers=auth,
         files={"file": ("budget.csv", b"item,amount\nsteel,4500\n", "text/csv")},
-        data={"data_class": "internal", "share_groups": "finance,hr"},
+        data={"data_class": "internal", "share_groups": "finance"},
     )
     assert up.status_code == 200, up.text
     files = c.get("/api/files", headers=auth).json()

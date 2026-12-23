@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- An uploaded file can be replaced (`PUT`), shared or reclassified (`PATCH`) and deleted (`DELETE /api/files/{id}`) by
+  its owner, from the page or the API, or by an admin through the API.
+
 ### People
 - An admin adds and disables people, sets their groups and admin flag, and issues and revokes tokens while the server
   runs, in the page or through `/api/admin/users`. Saved in `users.json`; only token hashes are kept.
@@ -20,6 +24,14 @@
 - The AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; ingress CIDR and log retention are settable.
 
 ### Fixed
+- An upload that cannot be read no longer destroys the stored file of the same name: the new file is read in full first.
+- An upload that is another kind of file under a `.csv`, `.tsv`, `.txt` or `.md` name, or that holds no text or data, is
+  refused; it used to be stored and read as gibberish. So is a PDF or a workbook with a damaged page, font or sheet, which was
+  read without it. Files stored earlier stay listed as they were. A Windows-1252 or UTF-16 text file is read properly.
+- A change to an upload's access is saved before the content changes, so a failed save or a crash never leaves new
+  content readable by someone only the old content was shared with.
+- Sharing an upload with a group you are not in is refused; it used to be dropped without a word.
+- Reading a large upload no longer stops the server from answering other requests.
 - An OpenAI-compatible model that thinks (DeepSeek and others) gets its reasoning back with the turns it wrote; without
   it the provider refuses the second request of any question that uses a tool.
 - A reply the provider aborted part-way is a failed call, retried or passed to the next model, never an answer.
