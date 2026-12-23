@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### People
+- An admin adds and disables people, sets their groups and admin flag, and issues and revokes tokens while the server
+  runs, in the page or through `/api/admin/users`. Saved in `users.json`; only token hashes are kept.
+
 ### Providers
 - DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
 - `models[].request_fields` adds what one model needs to its requests.
