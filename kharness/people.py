@@ -110,7 +110,14 @@ class People:
         self._apply = apply  # gets everyone who may sign in after each change
         self._audit = audit
         self._lock = threading.Lock()
-        self._saved = read_saved(state_dir)
+        self._saved = {
+            # the config has taken this person over, for good: if it drops them, what they were before must not return
+            p: s.model_copy(update={"added": False, "name": "", "groups": [], "admin": False})
+            if s.added and p in self.configured
+            else s
+            for p, s in read_saved(state_dir).items()
+        }
+        self._save(self._saved)
         self._users = self._active(self._saved)
 
     @property
@@ -167,6 +174,9 @@ class People:
         return out
 
     # ---------- changes ----------
+    def _save(self, saved: Mapping[str, Saved]) -> None:
+        write_state(self.path, "users", [p.model_dump() for p in saved.values()])
+
     def _commit(self, changed: Saved) -> None:
         """Save one person's record and let it count; `_lock` is held."""
         saved = {**self._saved, changed.id: changed}
@@ -174,7 +184,7 @@ class People:
         now = self.now()
         if not any(u.admin and u.token_hashes(now) for u in users.values()):
             raise PeopleError("no admin could sign in after this; give another admin a token first")
-        write_state(self.path, "users", [p.model_dump() for p in saved.values()])
+        self._save(saved)
         self._saved, self._users = saved, users
         self._apply(users)
 

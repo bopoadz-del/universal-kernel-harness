@@ -10,6 +10,7 @@ from kharness.config import ConfigError
 from kharness.harness import hash_token, load_config
 from kharness.people import MAX_TOKENS
 from kharness.state import CorruptStateError
+from kharness.types import ProviderError
 
 from .test_api import OMAR, SARA, client
 from .test_thinking_providers import SCOPE
@@ -288,7 +289,7 @@ def test_the_config_wins_for_an_id_it_also_has_and_a_user_taken_out_is_gone(tmp_
     assert h.authenticate(kim) is None and h.authenticate(fresh).id == "kim"
     h = load_config(write_config(tmp_path, deployment, OWNERS | {"kim": {}}))
     assert h.authenticate("kim") is None  # nor does the config token that was revoked
-    assert (h.authenticate(lea).name, h.authenticate(lea).admin) == ("Added", True)
+    assert h.authenticate(lea) is None and "lea" not in {p["id"] for p in h.people.view()}  # nor the admin they were
 
 
 @pytest.mark.parametrize("bad", ["{", '{"schema_version": 2, "kind": "users", "items": [{"id": "../x"}]}', "twice"])
@@ -370,3 +371,80 @@ def test_a_token_is_revoked_only_by_its_whole_id(deployment, cut):
     token_id = listed(c, "sara")["tokens"][0]["id"]
     assert c.delete(f"{URL}/sara/tokens/{token_id[:cut]}", headers=OMAR).status_code == 404
     assert me(c, SARA)["id"] == "sara"
+
+
+@pytest.mark.parametrize("meanwhile", [False, True])
+@pytest.mark.parametrize("earlier", [0, 1])
+def test_the_notes_of_a_turn_that_failed_go_with_the_right_to_the_file(deployment, meanwhile, earlier):
+    fact = {"fact": "The south lost money", "document": "finance/sales.csv"}
+    note = ("save_note", {"scope": "chat", "type": "verified_fact", "content": fact})
+    c, h, main = client(deployment, [*[SCOPE, "Before."] * earlier, SCOPE, [note], SCOPE, "After."])
+    lea = add(c, groups=["finance"])
+    ask = {"question": "q", "conversation_id": "c1"}
+    for _ in range(earlier):
+        c.post("/api/ask", headers=lea, json=ask)
+    complete, calls = main.complete, []
+
+    def down_after_the_note(*a, **k):
+        calls.append(1)
+        if len(calls) > 2:
+            if meanwhile:
+                patch(c, "lea", groups=[])
+            raise ProviderError("server", "down", 503)
+        return complete(*a, **k)
+
+    main.complete = down_after_the_note
+    assert c.post("/api/ask", headers=lea, json=ask).status_code == 502
+    main.complete = complete
+    if not meanwhile:
+        assert len(h.notebook.notes("lea", "c1", ("chat",))) == earlier  # a chat that was never begun keeps none
+        patch(c, "lea", groups=[])
+    assert h.notebook.notes("lea", "c1", ("chat",)) == []
+    assert c.post("/api/ask", headers=lea, json=ask).status_code == 200
+    assert "south" not in str([m.content for m in main.seen[-1]["messages"]])
+
+
+def test_each_revoked_config_token_stays_revoked(tmp_path, deployment):
+    users = OWNERS | {"kim": {"tokens": [{"sha256": hash_token("kim2")}, {"sha256": hash_token("kim3")}]}}
+    path = write_config(tmp_path, deployment, users)
+    h = load_config(path)
+    issued = h.people.issue_token(h.settings.users["ops"], "kim")[0]
+    for token in ("kim", "kim2"):
+        h.people.revoke_token(h.settings.users["ops"], "kim", hash_token(token)[:12])
+        for x in (h, load_config(path)):
+            assert x.authenticate(token) is None and x.authenticate("kim") is None
+            assert x.authenticate("kim3").id == x.authenticate(issued).id == "kim"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("POST", URL, {"id": "lea", "expire": "2030-01-01T00:00:00+00:00"}),
+        ("PATCH", f"{URL}/sara", {"disable": True}),
+        ("POST", f"{URL}/sara/tokens", {"until": "2030-01-01T00:00:00+00:00"}),
+    ],
+)
+def test_a_mistyped_field_is_refused_not_ignored(deployment, method, path, body):
+    c, _, _ = client(deployment)
+    before = c.get(URL, headers=OMAR).json()
+    assert c.request(method, path, headers=OMAR, json=body).status_code == 422
+    assert c.get(URL, headers=OMAR).json() == before
+
+
+@pytest.mark.parametrize("groups", [["hr"], ["finance", "hr"]])
+def test_the_audit_log_says_what_was_given(deployment, groups):
+    c, h, _ = client(deployment)
+    add(c, groups=groups, admin=True)
+    patch(c, "lea", groups=groups[:1], admin=False)
+    added, changed = [e["record"] for e in h.audit.tail(10) if e["kind"].startswith("person_")]
+    assert (added["groups"], added["admin"]) == (groups, True)
+    assert (changed["groups"], changed["admin"]) == (groups[:1], False)
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_someone_the_config_took_over_and_then_dropped_is_gone(tmp_path, deployment, admin):
+    h = load_config(write_config(tmp_path, deployment, OWNERS))
+    token, _ = h.people.add(h.settings.users["ops"], "lea", "Lea", ["finance"], admin)
+    assert load_config(write_config(tmp_path, deployment, OWNERS | {"lea": {}})).authenticate(token).id == "lea"
+    h = load_config(write_config(tmp_path, deployment, OWNERS))
+    assert h.authenticate(token) is None and "lea" not in {p["id"] for p in h.people.view()}

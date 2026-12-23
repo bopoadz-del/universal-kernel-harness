@@ -216,7 +216,7 @@ The model keeps notes through four tools, each with a `scope`: `save_note`, `upd
 | Scope | Belongs to | Ends |
 | --- | --- | --- |
 | `permanent` | the deployment (`enterprise_name` is the project) and the signed-in user | only when a note is deleted |
-| `chat` | one conversation of that user | when the chat is ended (`DELETE /api/conversations/{id}`), expires, is evicted, or the server restarts |
+| `chat` | one conversation of that user | when the chat is ended (`DELETE /api/conversations/{id}`), expires, is evicted, or the server restarts; when its first question fails; when its user loses a group or the admin flag, or is disabled |
 
 A record is `{id, scope, type, content, created_turn, updated_turn}` plus `deleted` and the data classes the writing turn had read. Types and their fields: `user_correction {correction}`, `preference {preference}`, `verified_fact {fact, document}`, `source_note {figure_kind, document, location}` (where a kind of figure lives, never its value) and `user_choice {subject, chosen, chosen_source, over: [{value, source}]}`. A `document` must name a file the user can read and is stored as its path. `user_correction`, `verified_fact` and `source_note` refuse any digit outside the document name. The turn id, the user and the project come from the conversation; a tool call that sets them is refused as an unknown argument. Each scope holds at most `notebook_max_records` live notes and `notebook_max_bytes` bytes.
 
@@ -276,13 +276,13 @@ When every approved model fails, `/api/ask` returns 502 with `{"detail": {"messa
 
 ## People and tokens
 
-An admin manages people in the page's People block, or through `/api/admin/users`, with no restart: add a person with their groups, change groups and the admin flag, disable and enable, issue and revoke tokens. A change counts from the person's next request, and each one is in the audit log. Whoever loses a group, the admin flag or the right to sign in also loses their open chats, whose earlier answers may rest on what they can no longer read.
+An admin manages people in the page's People block, or through `/api/admin/users`, with no restart: add a person with their groups, change groups and the admin flag, disable and enable, issue and revoke tokens. A change counts from the person's next request, and each one is in the audit log. Whoever loses a group or the admin flag, or is disabled, also loses their open chats and the notes kept for them, whose earlier answers may rest on what they can no longer read.
 
-- The users of the config stay in the config: their name, groups and admin flag change there. At run time they can be disabled, and given or denied tokens. If an added person's id later appears in the config, the config's fields are used.
+- The users of the config stay in the config: their name, groups and admin flag change there. At run time they can be disabled, and given or denied tokens. If an added person's id later appears in the config, the config takes them over: taken out of it again, they are gone, though a token issued at run time works while they are in it.
 - A person is disabled, not deleted, because their files, notes and formulas belong to their id. Do not give an old id to a new person. Enabling someone brings back their tokens that were not revoked.
 - A token is shown once, when it is issued. Only its hash is kept.
 - A change that would leave no admin able to sign in is refused. If every admin token has expired all the same, add an admin with a new id to the config and restart.
-- The changes are in `users.json` in the state directory. If that file is unreadable the server does not start, also under `allow_state_reset`, because without it everyone who was disabled could sign in again. Release 0.1.0 does not know the file: before going back to it, put the changes in the config.
+- The changes are in `users.json` in the state directory. If that file is unreadable the server does not start, also under `allow_state_reset`, because without it everyone who was disabled could sign in again. An older release does not know the file and lets everyone in the config sign in: before going back to one, put the changes in the config. `check-config` knows added people, who may own files in `permissions.json`, only where it finds the state directory.
 
 ## Run it in Docker
 

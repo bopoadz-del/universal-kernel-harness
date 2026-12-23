@@ -305,14 +305,19 @@ class Harness:
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        history, classes = self.conversations.context(user.id, conversation_id)
-        session = self.session(user, conversation_id)
-        result = session.ask(question, history, classes)
-        self.conversations.record(
-            user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
-        )
-        if _lost_rights(user, self.settings.users.get(user.id)):  # while the answer was on its way
-            self.conversations.end(user.id, conversation_id)
+        try:
+            history, classes = self.conversations.context(user.id, conversation_id)
+            session = self.session(user, conversation_id)
+            result = session.ask(question, history, classes)
+            self.conversations.record(
+                user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
+            )
+        finally:
+            if _lost_rights(user, self.settings.users.get(user.id)):  # while the answer was on its way
+                self.conversations.end(user.id, conversation_id)
+            elif conversation_id not in self.conversations.conversations(user.id):
+                # a chat whose first question failed is no chat yet: its notes would outlive every rule on chats
+                self._conversation_dropped(user.id, conversation_id)
         return result
 
     # ---------- uploads ----------
