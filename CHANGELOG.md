@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Live test
+- The live smoke runs on `main` and by hand only, scores the whole question set also when its first question fails,
+  and keeps the report. `kharness eval` prints what it spent and the answer to each question that failed.
+- The model is told to tag a number inside a name it quotes, and to write each value once.
+
 ### Set-up
 - `kharness init` starts a new, empty company: config, data folder and first admin.
 - `kharness backup` and `kharness restore` archive the state directory and bring it back, every file checked.
