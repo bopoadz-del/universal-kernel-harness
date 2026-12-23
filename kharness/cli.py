@@ -46,6 +46,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     i.add_argument("--name", required=True, help="the company's name")
     i.add_argument("--scope", default=SCOPE, help="what may be asked; anything else is declined")
     i.add_argument("--admin", default="admin", help="the first admin's user id (default admin)")
+    i.add_argument("--admin-token-env", help="make no token: this variable holds the sha256 of the admin's token")
     i.add_argument("--local-model", help="also use this model on your own machines, for every data class")
     i.add_argument("--local-url", default=LOCAL_URL, help=f"its OpenAI-compatible address (default {LOCAL_URL})")
     b = sub.add_parser("backup", help="archive the state directory (may run beside the server)")
@@ -107,9 +108,18 @@ def run(args: argparse.Namespace) -> None:
         print(f"token (give to the user):        {t}")
         print(f"token_sha256 (put in config):    {hash_token(t)}")
     elif args.cmd == "init":
-        path, t = start_company(Path(args.folder), args.name, args.scope, args.admin, args.local_model, args.local_url)
+        path, token = start_company(
+            Path(args.folder),
+            args.name,
+            args.scope,
+            args.admin,
+            args.local_model,
+            args.local_url,
+            args.admin_token_env,
+        )
         print(f"config:                          {path}")
-        print(f"admin's token (shown only now):  {t}")
+        if token:
+            print(f"admin's token (shown only now):  {token}")
         print(f"next: set an API key, for one of {', '.join(key_variables(read_config(path)))}")
         print(f"then: kharness serve --config {path}")
     elif args.cmd == "backup":

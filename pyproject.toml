@@ -72,6 +72,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S104", "S105", "S106", "S108", "S311", "S607", "PT011", "PT018", "E501", "RUF001"]
 "scripts/*" = ["S607"]
+"store/*" = ["S105", "S310", "S607"]  # the pack's release gate calls the server it has just started
 
 [tool.ruff.lint.flake8-bugbear]
 extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.File", "fastapi.Form"]
@@ -81,7 +82,7 @@ quote-style = "double"
 
 [tool.mypy]
 python_version = "3.12"
-files = ["kharness", "scripts/deploy_lib.py", "scripts/check_licenses.py", "scripts/boq_pack.py", "scripts/check_image.py"]
+files = ["kharness", "scripts/deploy_lib.py", "scripts/check_licenses.py", "scripts/boq_pack.py", "scripts/check_image.py", "scripts/build_store_pack.py", "store/kernel_harness/scripts/release_gate.py"]
 strict_optional = true
 check_untyped_defs = true
 disallow_untyped_defs = true

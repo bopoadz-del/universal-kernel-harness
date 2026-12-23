@@ -42,11 +42,13 @@ jobs:
       - name: zizmor (workflow security)
         run: zizmor --offline .github/workflows
       - name: shellcheck
-        run: shellcheck scripts/deploy_aws.sh
+        run: shellcheck scripts/deploy_aws.sh store/kernel_harness/scripts/entrypoint.sh
       - name: cfn-lint (deploy/cloudformation.yaml)
         run: cfn-lint deploy/cloudformation.yaml
       - name: Dockerfile checks (non-root user, hash-checked pip installs, liveness healthcheck)
-        run: python scripts/check_image.py
+        run: |
+          python scripts/check_image.py
+          python scripts/check_image.py --dockerfile store/kernel_harness/Dockerfile
       - name: pip-audit (known vulnerabilities in every lock file)
         run: pip-audit --require-hashes --disable-pip -r requirements.lock -r requirements-dev.lock -r requirements-build.lock
 
@@ -70,6 +72,11 @@ jobs:
       - run: python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock
       - name: tests, warnings as errors, with the coverage gate
         run: python -m pytest -q --cov=kharness --cov-report=term --cov-fail-under=92
+      # the build ends with the pack's own release gate: the image starts an empty company and signs in, twice
+      - name: the Store pack builds into an image that starts an empty company
+        run: |
+          python scripts/build_store_pack.py --out "$RUNNER_TEMP/store"
+          docker build --progress=plain -t kernel-harness "$RUNNER_TEMP/store/kernel_harness"
 
   image:
     runs-on: ubuntu-24.04

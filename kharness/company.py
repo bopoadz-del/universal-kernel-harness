@@ -40,12 +40,17 @@ def start_company(
     admin: str = "admin",
     local_model: str | None = None,
     local_url: str = LOCAL_URL,
-) -> tuple[Path, str]:
-    """Write a new company's folder. Returns the config's path and the admin's token, which is kept nowhere."""
+    token_env: str | None = None,
+) -> tuple[Path, str | None]:
+    """Write a new company's folder. Returns the config's path and the admin's token, which is kept nowhere.
+
+    With `token_env` no token is made: the sha256 of the admin's token is read from that variable at every start.
+    """
     folder = Path(folder)
     if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
         raise ConfigError(f"{folder} is not an empty folder; nothing was written")
-    token = new_token()
+    token = None if token_env else new_token()
+    key = {"token_sha256": hash_token(token)} if token else {"token_sha256_env": token_env}
     models: dict[str, Any] = json.loads(TEMPLATE.read_text(encoding="utf-8"))
     if local_model:
         models = with_local_model(models, local_model, local_url)
@@ -55,7 +60,7 @@ def start_company(
         "data_dir": "data",
         "state_dir": "state",
         **models,
-        "users": [{"id": admin, "admin": True, "token_sha256": hash_token(token)}],
+        "users": [{"id": admin, "admin": True, **key}],
     }
     parse_config(cfg)  # a bad name, id or address is refused before anything is written
     for sub in ("files", "kernels/domain", "kernels/enterprise"):
