@@ -418,8 +418,12 @@ _OTHER_KINDS = {
     "an RTF document": re.compile(r"\A\s*\{\\rtf"),
     "a PostScript file": re.compile(r"\A\s*%!PS"),
 }
-# a tag, comment or declaration at the start is text, but never a table, unless a next cell follows it ("<name>,amount")
-_MARKUP = {"a web page or XML": re.compile(r"\A\s*<[!?a-z][^>]*>(?!\s*[,\t])", re.IGNORECASE)}
+# a page or an XML file is text, but never a table. It opens with a declaration, a comment or a page's own tag, or with
+# any other tag and closes one further on. A column named "<name>" has a next cell on its line, or no closing tag
+_MARKUP = re.compile(
+    r"\s*<(?:!|\?xml\b|(?:html|head|body|table)\b|[a-z][^>]*>(?![^\S\r\n]*[,;\t])(?=.*</[a-z]))",
+    re.IGNORECASE | re.DOTALL,
+)
 _HEAD = 1024  # characters searched for such an opening, as PDF readers do
 _CONTROLS = re.compile(r"[\x00-\x08\x0e-\x19\x1b-\x1f]")
 
@@ -432,8 +436,9 @@ def _text(path: Path, pf: ParsedFile, upload: bool, table: bool) -> str:
     """
     text, legacy, damaged = _decode(path.read_bytes())
     if upload:
-        kinds = _OTHER_KINDS | _MARKUP if table else _OTHER_KINDS
-        found = next((kind for kind, opening in kinds.items() if opening.search(text[:_HEAD])), None)
+        found = next((kind for kind, opening in _OTHER_KINDS.items() if opening.search(text[:_HEAD])), None)
+        if table and _MARKUP.match(text):
+            found = "a web page or XML"
         if found:
             raise ValueError(f"the file is {found}, not {'a table' if table else 'plain text'}")
         if "\0" in text or (legacy and _CONTROLS.search(text)):
