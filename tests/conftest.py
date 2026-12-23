@@ -141,7 +141,9 @@ def make_harness(
             allow_state_reset=allow_state_reset,
         ),
         router,
-        budgets or Budgets(max_rounds=6),
+        # a script says what the model answers and the tests what is made of that answer; the second look is asked for
+        # by the tests that are about it (test_correction.py)
+        budgets or Budgets(max_rounds=6, correction_rounds=0),
         limits,
     )
     return h, main, workers

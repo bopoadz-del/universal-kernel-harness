@@ -18,7 +18,8 @@
 #
 # Jobs that need secrets are skipped at job level (they show as "skipped", not as a green no-op) when
 # the secrets are absent. A manual run (workflow_dispatch) asks for the live smoke explicitly, so a
-# manual run without provider keys fails in the gate job instead of skipping. A pull request never runs it.
+# manual run without provider keys fails in the gate job instead of skipping. Otherwise it runs only
+# before a deploy.
 name: ci
 on:
   push:
@@ -78,10 +79,13 @@ jobs:
 
   live-smoke:
     # one real question and the scored question set through the real providers
-    # it costs money on the provider's account each time, so a pull request does not run it: a push to main and a
-    # manual run do
+    # it costs money on the provider's account each time, so it runs only by hand and before a deploy
     needs: [gate, checks]
-    if: needs.gate.outputs.have_provider_keys == 'true' && github.event_name != 'pull_request'
+    if: >-
+      needs.gate.outputs.have_provider_keys == 'true'
+      && (github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && needs.gate.outputs.have_aws == 'true'
+      && needs.checks.outputs.image_scan == 'passed'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
