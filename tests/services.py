@@ -144,7 +144,7 @@ class Services:
         rows = [self._trimmed(r) for r in self.grid[int(first) - 1 : int(last)]]
         while rows and not rows[-1]:
             rows.pop()
-        return httpx.Response(200, json={"values": rows} if rows else {})
+        return httpx.Response(200, content=json.dumps({"values": rows} if rows else {}))  # any text, as \\uXXXX
 
     @staticmethod
     def _cell(where):

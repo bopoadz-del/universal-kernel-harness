@@ -84,6 +84,9 @@ class Scheduler:
             return self.egress.carry_out(action.id, BY_SCHEDULE) is not None
         except ReadFailed as exc:
             return self._later(action, now, str(exc))
+        except Exception as exc:  # one step's trouble never holds up the steps after it
+            log.exception("a step failed in a way nobody expected", extra={"action": action.id})
+            return self._later(action, now, f"the server failed while it checked it ({type(exc).__name__})")
 
     def _later(self, action: Action, now: float, why: str) -> bool:
         tried = action.attempts + 1

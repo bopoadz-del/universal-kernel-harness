@@ -56,7 +56,7 @@ from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, Formul
 from .history import CHATS, ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
 from .memory import ConversationMemory
-from .messaging import Destination, Inbox, MessagingDoor, Receiver
+from .messaging import RECEIVED, Destination, Inbox, MessagingDoor, Receiver
 from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .people import People, User, hash_token, read_saved
@@ -64,7 +64,7 @@ from .router import ModelProfile, ModelRouter
 from .scheduler import ReminderDoor, Scheduler, ScheduleRules
 from .sheets import Column, Sheet, SheetDoor
 from .state import read_state, state_lock, write_states
-from .types import NotAllowedError, PolicyError
+from .types import NotAllowedError, PolicyError, whole_text
 
 log = logging.getLogger("kharness")
 MAX_FILENAME_BYTES = 200  # leaves room under the usual 255-byte limit of a file system
@@ -294,7 +294,8 @@ class Harness:
         return {"refused": failure} if entry is None else {"file_id": entry.file_id, "path": entry.path}
 
     def actions_view(self, user: User, newest: int = 50) -> list[dict[str, Any]]:
-        """The user's own outward actions, newest first; what one would do is hidden once a file behind it is."""
+        """The user's own outward actions, newest first: every open one, and the newest of those that ended. What one
+        would do is hidden once a file behind it is."""
         permitted = self.readable_sources(user)
 
         def shown(a: Action) -> dict[str, Any]:
@@ -303,7 +304,7 @@ class Harness:
             view = {k: v for k, v in a.view().items() if k != "result"} if hidden else a.view()
             return view | about | ({"shown": {}} if hidden else {})
 
-        return [shown(a) for a in self.egress.store.of_user(user.id)[::-1][:newest]]
+        return [shown(a) for a in self.egress.store.of_user(user.id, newest)[::-1]]
 
     # ---------- loading and persistence ----------
     def _read_state(self, name: str, kind: str, parse: Callable[[Any], Any]) -> Any | None:
@@ -452,12 +453,13 @@ class Harness:
         return self.catalogue.permitted(user.id, user.groups, user.admin) | {s.source for s in sheets}
 
     def current_classes(self, sources: Iterable[str]) -> set[str]:
-        """The data class each of these files and sheets has now; one that is gone has none."""
+        """The data class each of these files and sheets, and what was received, has now; one that is gone has none."""
         wanted = set(sources)
         with self.catalogue.lock:
             entries = [self.catalogue.entries.get(i) for i in wanted]
         sheets = self.sheets.sheets.values() if self.sheets is not None else []
-        return {e.data_class for e in entries if e is not None} | {s.data_class for s in sheets if s.source in wanted}
+        now = {e.data_class for e in entries if e is not None} | {s.data_class for s in sheets if s.source in wanted}
+        return now | ({self.messaging.inbound_class} if self.messaging is not None and RECEIVED in wanted else set())
 
     def files_behind(self, note: Note) -> set[str]:
         """The files behind a note: what its writing turn had been shown, and the document it names."""
@@ -475,6 +477,7 @@ class Harness:
 
     def ask(self, user: User, question: str, conversation_id: str) -> TurnResult:
         """Answer the next question of a chat, and keep the turn unless its user ends the chat meanwhile."""
+        question = whole_text(question)
         self._check_question(question)
         with self.conversations.asking(user.id, conversation_id) as asking:
             permitted = self.readable_sources(user)
@@ -501,6 +504,7 @@ class Harness:
 
     def ask_once(self, user: User, question: str) -> TurnResult:
         """Answer one question on its own: no earlier turn is shown to the model, and no chat is kept."""
+        question = whole_text(question)
         self._check_question(question)
         conversation_id = f"once-{secrets.token_hex(8)}"
         try:

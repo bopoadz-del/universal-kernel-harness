@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from kharness import egress
 from kharness.api import create_app
 from kharness.config import ConfigError, HarnessConfig, UserSpec, check_device_key
 from kharness.contract import DENIED, FAILED, OK, UNKNOWN, Refusal
@@ -15,6 +16,7 @@ from kharness.egress import device_proof
 from kharness.harness import Limits
 from kharness.logs import configure_logging
 from kharness.people import hash_token
+from kharness.state import read_or_set_aside
 
 from .conftest import make_harness
 from .services import CREW, SECRETS, connect, document_message, incoming, messaging_config, sheets_config
@@ -574,3 +576,56 @@ def test_a_download_address_is_not_logged(deployment, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "still logged" in err
     assert "media.test" not in err
+
+
+@pytest.mark.parametrize("level", ["none", "user"])
+@pytest.mark.parametrize(
+    "change", [{"arguments": {"to": CREW, "text": "Pay now"}}, {"due": -60.0}, {"tool": "write_sheet"}]
+)
+def test_a_record_changed_on_the_disk_is_not_carried_out(deployment, monkeypatch, level, change):
+    h, _, _ = make_harness(deployment, [])
+    services, clock = connect(h, monkeypatch, with_consent(level))
+    step = {"at": clock.after(hours=1), "tool": "send_message", "arguments": HELLO}
+    action = run(session(h), "schedule_step", **step)["action"]["id"]
+    if level == "user":
+        approve(h, action)
+    (path,) = (h.state_dir / "actions" / "open").glob("*.json")
+    saved = json.loads(path.read_text())
+    record = next(v for v in saved.values() if isinstance(v, dict))
+    record.update(change | ({"due": record["due"] + change["due"]} if "due" in change else {}))
+    path.write_text(json.dumps(saved))
+    clock.move(hours=1)
+    assert h.scheduler.run_due() == [action]
+    ended = h.egress.store.get(action)
+    assert (ended.state, services.requests) == ("refused", [])
+    assert "changed after it was asked for" in ended.result["reason"]
+
+
+def test_the_device_proof_is_the_one_every_client_makes():
+    """RFC 2104 over "<action>:<digest>", worked out with another tool (openssl dgst -sha256 -hmac)."""
+    assert (
+        device_proof("device-key", "act_1", "d1") == "11d42a9b76bc93a7b4dac4ee7592315936d72d045c8a7e896adb766d74077822"
+    )
+    assert (
+        device_proof("device-key", "act_1", "d2") == "ea436cb155d8e500746628ca6920536f9293be98137b90a7c2ab8b8a937640ef"
+    )
+
+
+def test_a_users_actions_are_found_without_reading_anybody_elses(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    _, clock = connect(h, monkeypatch)
+    for n in range(4):
+        for user in ("sara", "omar"):
+            clock.move(seconds=1)
+            run(session(h, user), "send_message", to="crew", text=f"{user} {'x' * n}")
+    run(session(h), "schedule_step", at=clock.after(hours=1), tool="remind", arguments={"text": "Call"})
+    read = []
+    monkeypatch.setattr(
+        egress, "read_or_set_aside", lambda p, *a, real=read_or_set_aside: read.append(p) or real(p, *a)
+    )
+    sara = h.settings.users["sara"]
+    shown = h.actions_view(sara)
+    assert [a["state"] for a in shown] == ["ready"] + ["done"] * 4
+    assert [a["shown"].get("text") for a in shown[1:]] == ["sara xxx", "sara xx", "sara x", "sara "[:-1]]
+    assert len(read) == 5
+    assert [a["shown"].get("text") for a in h.actions_view(sara, newest=2)] == ["Call", "sara xxx", "sara xx"]

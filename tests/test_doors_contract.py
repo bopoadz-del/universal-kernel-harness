@@ -27,7 +27,7 @@ from kharness.types import ToolCall
 
 from .conftest import make_harness
 from .services import SECRETS, connect, messaging_config, sheets_config
-from .test_end_to_end import FID
+from .test_end_to_end import FID, SCOPE_OK
 
 
 def session(h, user="sara", conversation="c1"):
@@ -303,3 +303,18 @@ def test_the_readmes_example_is_a_config_both_services_accept(monkeypatch):
     assert [d.name for d in door.destinations] == ["site-team"]
     assert list(build_sheets(SpreadsheetSpec.model_validate(example["spreadsheet"])).sheets) == ["register"]
     ScheduleSpec.model_validate_json(json.dumps(example["schedule"]))
+
+
+def test_a_turns_model_is_offered_only_what_something_stands_behind(deployment, monkeypatch):
+    h, model, _ = make_harness(deployment, [])
+    needs = {t: d.capability for t, d in DOORS.items() if d.capability in ("messaging", "spreadsheet")}
+    assert set(needs.values()) == {"messaging", "spreadsheet"}
+    sara = h.settings.users["sara"]
+    for connected in (False, True):
+        if connected:
+            connect(h, monkeypatch)
+        model.script += [SCOPE_OK, "Hello."]
+        h.ask(sara, "Hello", "c1")
+        offered = set(model.seen[-1]["tools"])
+        assert set(DOORS) - set(needs) <= offered
+        assert set(needs) & offered == (set(needs) if connected else set())

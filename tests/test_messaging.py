@@ -10,7 +10,9 @@ from fastapi.testclient import TestClient
 from kharness.api import MAX_DELIVERY_BYTES, create_app
 from kharness.config import ConfigError, MessagingSpec
 from kharness.contract import INVALID, OK
-from kharness.harness import Limits, build_messaging
+from kharness.harness import MAX_FILENAME_BYTES, Limits, build_messaging
+from kharness.messaging import stored_name
+from kharness.providers.base import InboundMessage
 
 from .conftest import make_harness
 from .services import SECRETS, SENDER, connect, document_message, incoming, messaging_config, text_message
@@ -295,3 +297,90 @@ def test_a_choice_that_says_nothing_is_an_empty_message(deployment, monkeypatch)
     about = {"from": SENDER, "id": "m9", "timestamp": "1790000000", "type": "interactive", "interactive": {"type": "x"}}
     assert h.receive(*incoming(about)) == TAKEN
     assert [m["body"] for m in inbox(h)["messages"]] == [""]
+
+
+def test_servers_that_share_only_the_disk_take_a_delivery_in_once(deployment, monkeypatch):
+    """Each has its own locks in memory; what keeps them apart is the lock on the state directory."""
+    start, servers, counts = threading.Barrier(4), [], []
+    for _ in range(4):
+        h, _, _ = make_harness(deployment, [])
+        services, _ = connect(h, monkeypatch)
+        services.media["900"] = b"a,b\n1,2\n"
+        real = h.messaging_door().provider.fetch
+
+        def slow(attachment, limit, real=real):
+            threading.Event().wait(0.1)  # between looking and keeping, where another server would get in
+            return real(attachment, limit)
+
+        monkeypatch.setattr(h.messaging_door().provider, "fetch", slow)
+        servers.append((h, services))
+    delivery = incoming(document_message("m1", "900", "a.csv"))
+
+    def deliver(h):
+        start.wait()
+        counts.append(h.receive(*delivery))
+
+    threads = [threading.Thread(target=deliver, args=(h,)) for h, _ in servers]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted((c["received"], c["repeated"]) for c in counts) == [(0, 1)] * 3 + [(1, 0)]
+    assert sorted(len(services.requests) for _, services in servers) == [0, 0, 0, 2]  # its address, and the file
+    kept = [json.loads(line) for line in (servers[0][0].state_dir / "audit.jsonl").read_text().splitlines()]
+    assert [e["kind"] for e in kept].count("message_received") == 1
+
+
+def test_a_received_message_counts_with_the_class_messages_have_now(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    services, _ = connect(h, monkeypatch, messaging_config(inbound_data_class="internal", consent="user"))
+    h.receive(*incoming(text_message("m1", "Bring sand")))
+    s = session(h)
+    run(s, "read_messages")
+    assert s.data_classes() == {"internal"}
+    run(s, "write_memory", text="Sand is needed", provenance="model_inference", retention="chat")
+    action = run(s, "send_message", to="crew", text="Sand is coming")["action"]["id"]
+    h.messaging.inbound_class = "restricted"
+    for tool in ("read_messages", "read_memory"):
+        later = session(h)
+        assert run(later, tool)["status"] == OK
+        assert "restricted" in later.data_classes()
+    outcome = h.egress.decide(h.settings.users["sara"], action, True)
+    assert (outcome.status, "restricted" in outcome.fields["reason"], services.sent) == ("DENIED", True, [])
+
+
+def test_a_message_file_that_cannot_be_read_is_moved_aside_and_stops_nothing(deployment, monkeypatch, caplog):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch)
+    h.receive(*incoming(text_message("m1", "One")))
+    (path,) = (h.state_dir / "messages").rglob("*.json")
+    path.write_text("{ torn")
+    assert h.receive(*incoming(text_message("m2", "Two"))) == TAKEN
+    assert [m["body"] for m in inbox(h)["messages"]] == ["Two"]
+    assert path.with_suffix(".corrupt").read_text() == "{ torn"
+    assert "moved aside" in caplog.text
+    assert h.receive(*incoming(text_message("m1", "One"))) == TAKEN  # sent again, it is taken in again
+
+
+@pytest.mark.parametrize(
+    "name", ["\N{CJK UNIFIED IDEOGRAPH-6C99}" * 200 + ".csv", "a" * 400 + ".csv", "." * 50 + "csv"]
+)
+def test_a_long_attachment_name_in_any_script_is_kept_shorter(deployment, monkeypatch, name):
+    h, _, _ = make_harness(deployment, [])
+    services, _ = connect(h, monkeypatch)
+    services.media["900"] = b"a,b\n1,2\n"
+    h.receive(*incoming(document_message("m1", "900", name)))
+    (attachment,) = inbox(h)["messages"][0]["attachments"]
+    assert attachment.get("refused") is None
+    assert attachment["path"].endswith(".csv")
+
+
+def test_a_stored_name_fits_whatever_its_parts_are():
+    message = InboundMessage("m1", SENDER, "2026-11-02T09:00:00+00:00", "")
+    for name in (
+        "a." + "\N{CJK UNIFIED IDEOGRAPH-6C99}" * 300,
+        "\N{CJK UNIFIED IDEOGRAPH-6C99}" * 300 + ".csv",
+        "",
+        ".",
+    ):
+        assert len(stored_name(message, name, "text/csv", 0).encode()) <= MAX_FILENAME_BYTES

@@ -11,11 +11,11 @@ import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .adapters.base import ModelAdapter
-from .types import Message, ModelResponse, PolicyError, ProviderError, ToolSpec
+from .types import Message, ModelResponse, PolicyError, ProviderError, ToolSpec, whole_text
 
 log = logging.getLogger("kharness.router")
 REASON_CHARS = 200
@@ -195,6 +195,12 @@ class ModelRouter:
                     if profile.request_fields:
                         options["request_fields"] = profile.request_fields
                     resp = adapter.complete(profile.model, messages, tools, max_tokens=limit, **options)
+                    # the calls' arguments stay as they came, so that a tool can refuse them (Session.run_tool)
+                    resp.text, resp.replay = whole_text(resp.text), whole_text(resp.replay)
+                    resp.provider_blocks = whole_text(resp.provider_blocks)
+                    resp.tool_calls = [
+                        replace(c, id=whole_text(c.id), name=whole_text(c.name)) for c in resp.tool_calls
+                    ]
                     resp.usage.cost = (
                         resp.usage.input_tokens * profile.input_cost_per_mtok
                         + resp.usage.output_tokens * profile.output_cost_per_mtok

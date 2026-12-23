@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..config import is_loopback_host
 from ..router import redact
+from ..types import whole_text
 
 log = logging.getLogger("kharness.providers")
 REASON_CHARS = 200
@@ -141,7 +142,7 @@ class Provider(ABC):
             why = self._why(httpx.Response(resp.status_code, content=data))
             raise (_TryAgain if resp.status_code in RETRYABLE else ReadFailed)(why)
         try:
-            return httpx.Response(resp.status_code, content=data).json()
+            return whole_text(httpx.Response(resp.status_code, content=data).json())
         except ValueError:
             raise ReadFailed("the service's answer is no JSON") from None
 

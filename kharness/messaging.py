@@ -24,14 +24,16 @@ from typing import Any
 from .contract import DENIED, INVALID, MESSAGE, OK, Outcome, Refusal, Span, names
 from .egress import Caller, EgressDoor, Plan
 from .people import User
-from .providers.base import InboundMessage, MessagingProvider, ReadFailed
-from .state import read_state, state_lock, write_state
+from .providers.base import Attachment, InboundMessage, MessagingProvider, ReadFailed
+from .state import read_or_set_aside, state_lock, write_state
+from .types import whole_text
 
 KIND = "message"
+RECEIVED = "messages"  # what a user received, where it stands among what counts for a data class
 SHOWN_CHARS = 4000  # of one message's text, to a model
 FOLDER_CHARS, POINTER_CHARS, MARK_CHARS = 40, 16, 8  # of a digest: a user's folder, a message, an attachment's mark
 DELIVERY_WAIT_SECONDS = 300.0  # for the delivery before it, which may fetch large attachments
-STEM_CHARS, ENDING_CHARS = 60, 16  # of the name an attachment is stored under
+STEM_BYTES, ENDING_BYTES = 120, 32  # of the name an attachment is stored under
 
 
 @dataclass(frozen=True)
@@ -158,7 +160,8 @@ class Inbox:
 
     def of_user(self, user: str) -> list[ReceivedMessage]:
         """Oldest first, by the time they were sent."""
-        found = [read_state(p, KIND, lambda d: ReceivedMessage(**d)) for p in self._folder(user).glob("*.json")]
+        paths = self._folder(user).glob("*.json")
+        found = [read_or_set_aside(p, KIND, lambda d: ReceivedMessage(**d)) for p in paths]
         return sorted((m for m in found if m is not None), key=lambda m: (m.timestamp, m.received))
 
 
@@ -193,7 +196,7 @@ class Receiver:
         counts = {"received": 0, "repeated": 0, "refused": 0}
         with self.inbox.one_delivery():
             for message in self.door.provider.messages(body):
-                counts[self._take_one(message)] += 1
+                counts[self._take_one(_whole(message))] += 1
         return counts
 
     def _take_one(self, m: InboundMessage) -> str:
@@ -236,10 +239,21 @@ class Receiver:
         return self.door.inbound_class
 
 
+def _whole(m: InboundMessage) -> InboundMessage:
+    """The message with every text in it fit to be stored and shown."""
+    files = [Attachment(a.ref, whole_text(a.name), whole_text(a.content_type)) for a in m.attachments]
+    return InboundMessage(whole_text(m.message_id), whole_text(m.sender), m.timestamp, whole_text(m.body), files)
+
+
+def _fit(text: str, size: int) -> str:
+    """The start of a text, of at most `size` bytes as a file system counts them."""
+    return text.encode()[:size].decode(errors="ignore")
+
+
 def stored_name(m: InboundMessage, name: str, content_type: str, n: int) -> str:
     """The upload's name for an attachment: its own, with a mark of its message, so it never replaces another file."""
     path = PurePosixPath(name.replace("\\", "/"))
     ending = path.suffix or mimetypes.guess_extension(content_type.split(";")[0].strip()) or ""
     mark = hashlib.sha256(json.dumps([m.message_id, n]).encode()).hexdigest()[:MARK_CHARS]
     stem = "".join(c if c.isalnum() or c in " ._-" else "_" for c in path.stem).strip(" .") or "attachment"
-    return f"{stem[:STEM_CHARS]}-{mark}{ending[:ENDING_CHARS]}"
+    return f"{_fit(stem, STEM_BYTES)}-{mark}{_fit(ending, ENDING_BYTES)}"

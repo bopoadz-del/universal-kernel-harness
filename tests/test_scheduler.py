@@ -406,3 +406,52 @@ def test_after_a_restore_a_step_can_be_asked_for_again(deployment, monkeypatch, 
     clock.move(hours=5)
     assert again.scheduler.run_due() == [action]
     assert len(services.sent) == 1
+
+
+@pytest.mark.parametrize("kept_in", ["a memory", "an earlier action"])
+def test_the_file_behind_a_note_behind_what_was_read_again_still_counts_when_the_step_is_due(
+    deployment, monkeypatch, kept_in
+):
+    """A note rests on a file; a memory or action carries that on; so does the step a later turn schedules from it."""
+    h, _, _ = make_harness(deployment, [])
+    services, clock = connect(h, monkeypatch)
+    first = session(h)
+    first.noted_files.add(FID)  # as a turn that was shown a note resting on that file
+    if kept_in == "a memory":
+        run(first, "write_memory", text="Listed by region", provenance="model_inference", retention="chat")
+    else:
+        schedule(first, clock.after(hours=5), "remind", {"text": "Look at the regions"})
+    later = session(h)
+    run(later, "read_memory" if kept_in == "a memory" else "list_actions")
+    assert later.noted_files == {FID}
+    action = schedule(later, clock.after(hours=1))["action"]["id"]
+    h.catalogue.entries[FID].data_class = "restricted"
+    clock.move(hours=1)
+    assert h.scheduler.run_due() == [action]
+    (event,) = executions(h, action)
+    assert (event["status"], "restricted" in event["result"], services.sent) == (DENIED, True, [])
+
+
+def test_one_step_that_cannot_be_looked_at_does_not_hold_up_the_others(deployment, monkeypatch, caplog):
+    h, _, _ = make_harness(deployment, [])
+    services, clock = connect(h, monkeypatch, rules=ScheduleRules(max_attempts=2, retry_seconds=60))
+    bad = schedule(session(h), clock.after(hours=1), arguments=HELLO | {"text": "First"})["action"]["id"]
+    good = schedule(session(h), clock.after(hours=2))["action"]["id"]
+    real = h.egress._recheck
+
+    def recheck(action):
+        if action.id == bad:
+            raise RuntimeError("odd")
+        return real(action)
+
+    monkeypatch.setattr(h.egress, "_recheck", recheck)
+    clock.move(hours=2)
+    assert h.scheduler.run_due() == [good]
+    assert [m["text"]["body"] for m in services.sent] == ["On our way"]
+    assert h.egress.store.get(bad).state == "ready"
+    clock.move(minutes=2)
+    assert h.scheduler.run_due() == [bad]
+    ended = h.egress.store.get(bad)
+    assert (ended.state, "RuntimeError" in ended.result["reason"]) == ("failed", True)
+    assert "nobody expected" in caplog.text
+    assert len(services.sent) == 1

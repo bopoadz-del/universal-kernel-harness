@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .state import atomic_write_text
-from .types import Message
+from .types import Message, whole_text
 
 log = logging.getLogger("kharness.history")
 SCHEMA_VERSION = 1
@@ -35,7 +35,7 @@ CHATS = "conversations"  # their folder in the state directory
 
 def _json_line(d: dict) -> str:
     """One line of JSON; half a character (a lone surrogate), which no answer could be sent with, becomes "?"."""
-    return json.dumps(d, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n"
+    return str(whole_text(json.dumps(d, ensure_ascii=False))) + "\n"
 
 
 @dataclass(frozen=True)
@@ -285,7 +285,7 @@ class ConversationStore:
             if asking is not None and asking.ended:
                 return
             turn = Turn(
-                question.encode("utf-8", errors="replace").decode("utf-8"),
+                whole_text(question),
                 answer,
                 frozenset(data_classes),
                 frozenset(files),

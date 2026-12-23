@@ -384,3 +384,30 @@ def test_a_written_cell_is_read_again_only_for_a_user_of_the_sheet(deployment, m
     sara.groups.clear()
     with pytest.raises(Refusal, match="not an allowed sheet"):
         h.sheets.now(sara, "register", 2, ["amount"])
+
+
+def test_a_cell_written_before_the_sheet_was_rearranged_is_no_source(deployment, monkeypatch):
+    """The column it was written to holds something else now: citing that as the amount would be a wrong figure."""
+    h, model, _ = make_harness(deployment, [])
+    services, _ = connect(h, monkeypatch)
+    sara = h.settings.users["sara"]
+    s = session(h)
+    s.question = "Set steel to 5000"
+    action = run(s, "write_sheet", sheet="register", row=2, cells=[{"column": "amount", "number": 5000}])
+    assert h.egress.decide(sara, action["action"]["id"], True).status == OK
+    for row, new in zip(services.grid, ("count", 12, 7), strict=True):
+        row.insert(1, new)
+    out = run(session(h), "list_actions")
+    assert out["spans"] == []
+    assert "the header of sheet register" in out["not_read"][0]
+    model.script += [SCOPE_OK, [("list_actions", {})], "Steel is 12 [[src:register!2:amount]]."]
+    assert h.ask(sara, "What is steel?", "c1").answer == "Steel is [figure removed]."
+
+
+@pytest.mark.parametrize("source", ["src:nowhere", "calc:c_1", "memory:mem_1", "the budget"])
+def test_a_number_the_user_stated_does_not_carry_a_source_that_verifies_nothing(deployment, monkeypatch, source):
+    _, services, s = ready(deployment, monkeypatch)
+    s.question = "Set it to 5000"
+    out = ask(s, {"column": "amount", "number": 5000, "source": source})
+    assert (out["status"], "no verified source" in out["reason"], services.writes) == (DENIED, True, 0)
+    assert ask(s, {"column": "amount", "number": 5000})["action"]["state"] == "waiting"

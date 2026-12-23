@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .catalogue import CatalogueEntry
 from .config import Name
@@ -32,7 +32,7 @@ from .harness import Harness, User, load_config
 from .kernels import KernelError
 from .knowledge import KERNEL_LAYERS, export
 from .people import PeopleError
-from .types import NotAllowedError, PolicyError, ProviderError
+from .types import NotAllowedError, PolicyError, ProviderError, whole_text
 
 UI = Path(__file__).parent / "ui" / "index.html"
 ADMIN_UI = UI.with_name("admin.html")
@@ -78,19 +78,28 @@ def security_headers(request: Request, csp: str) -> dict[str, str]:
 CONVERSATION_ID = {"min_length": 1, "max_length": 64, "pattern": r"^[A-Za-z0-9._-]+$"}
 
 
-class AskBody(BaseModel):
+class Body(BaseModel):
+    """What a request says, with every text in it fit to be stored and sent back."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _whole(cls, data: Any) -> Any:
+        return whole_text(data)
+
+
+class AskBody(Body):
     question: str
     conversation_id: Annotated[str, Field(**CONVERSATION_ID)] = "default"
 
 
-class DrawingBody(BaseModel):
+class DrawingBody(Body):
     file: Annotated[str, Field(min_length=1, max_length=1024)]
     page: Annotated[int, Field(ge=1)]
     zone: Annotated[list[float], Field(min_length=4, max_length=4)]
     name: Annotated[str, Field(min_length=1, max_length=200)]
 
 
-class FileAccessBody(BaseModel):
+class FileAccessBody(Body):
     """The whole new access of an uploaded file: `share_groups` replaces the groups it was shared with."""
 
     data_class: str
@@ -110,7 +119,7 @@ def file_errors() -> Iterator[None]:
         raise HTTPException(400, str(exc)) from None
 
 
-class NewUserBody(BaseModel):
+class NewUserBody(Body):
     model_config = ConfigDict(extra="forbid")
     id: Name
     name: Annotated[str, Field(max_length=200)] = ""
@@ -119,7 +128,7 @@ class NewUserBody(BaseModel):
     expires: str | None = None  # when the first token stops working (ISO 8601 with an offset)
 
 
-class UserChangeBody(BaseModel):
+class UserChangeBody(Body):
     model_config = ConfigDict(extra="forbid")
     name: Annotated[str, Field(max_length=200)] | None = None
     groups: list[Name] | None = None
@@ -127,12 +136,12 @@ class UserChangeBody(BaseModel):
     disabled: bool | None = None
 
 
-class TokenBody(BaseModel):
+class TokenBody(Body):
     model_config = ConfigDict(extra="forbid")
     expires: str | None = None
 
 
-class DecisionBody(BaseModel):
+class DecisionBody(Body):
     """The user's own answer to an action that waits for them."""
 
     model_config = ConfigDict(extra="forbid")
@@ -141,7 +150,7 @@ class DecisionBody(BaseModel):
     device_proof: Annotated[str, Field(max_length=128)] | None = None
 
 
-class ReviewBody(BaseModel):
+class ReviewBody(Body):
     formula: str
     approved: bool
 
@@ -168,6 +177,13 @@ class RateLimiter:
             return None
 
 
+class ReadableJSON(JSONResponse):
+    """JSON that can always be sent, also when a text saved by an earlier release holds half of a character."""
+
+    def render(self, content: Any) -> bytes:
+        return super().render(whole_text(content))
+
+
 def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @asynccontextmanager
     async def running(_: FastAPI) -> AsyncIterator[None]:
@@ -177,7 +193,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
         finally:
             await run_in_threadpool(harness.scheduler.stop)
 
-    app = FastAPI(title="Universal Kernel Harness", lifespan=running)
+    app = FastAPI(title="Universal Kernel Harness", lifespan=running, default_response_class=ReadableJSON)
     limiter = limiter or RateLimiter(harness.limits.rate_limit_per_minute)
     csp = content_security_policy(UI.read_text(encoding="utf-8"))
     admin_csp = content_security_policy(ADMIN_UI.read_text(encoding="utf-8"))

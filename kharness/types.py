@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 
@@ -83,12 +83,24 @@ class ModelResponse:
         return Message(
             "assistant",
             self.text,
-            list(self.tool_calls),
+            [replace(c, arguments=whole_text(c.arguments)) for c in self.tool_calls],
             provider_blocks=self.provider_blocks,
             provider_kind=self.provider_kind,
             provider=self.provider,
             replay=self.replay,
         )
+
+
+def whole_text(value: Any) -> Any:
+    """The value with every half of a character in its texts (a lone surrogate, which JSON can carry and UTF-8 cannot)
+    replaced by "?": nothing that holds one can be sent, written or shown."""
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {whole_text(k): whole_text(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [whole_text(v) for v in value]
+    return value
 
 
 DATA_CLASSES = ("public", "internal", "confidential", "restricted")

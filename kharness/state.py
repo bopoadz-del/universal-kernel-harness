@@ -236,6 +236,19 @@ def read_state(
         return None
 
 
+def read_or_set_aside(path: Path, kind: str, parse: Callable[[Any], Any]) -> Any | None:
+    """One record of many, each in a file of its own: None when it is gone, or when it cannot be read. That one is moved
+    aside under another ending, so it is never used and never stops the others."""
+    try:
+        return read_state(path, kind, parse)
+    except FileNotFoundError:  # gone since it was looked for
+        return None
+    except CorruptStateError as exc:
+        os.replace(path, Path(path).with_suffix(".corrupt"))
+        log.error("not a saved record; moved aside", extra={"kind": kind, "file": path.name, "reason": str(exc)})
+        return None
+
+
 # ---------------------------------------------------------------- going back to schema version 1
 STATE_FILES = {"formulas.json": "formulas", "kernels.json": "kernels", "permissions.json": "permissions"}
 # the record fields schema version 1 (kharness 0.1.0) knew; release 0.1.0 fails on any other field

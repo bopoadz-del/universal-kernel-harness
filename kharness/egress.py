@@ -25,7 +25,7 @@ import os
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -50,12 +50,13 @@ from .contract import (
 )
 from .people import User
 from .providers.base import OutcomeUnknown, ReadFailed, WriteRejected
-from .state import CorruptStateError, read_state, state_lock, write_state
+from .state import read_or_set_aside, state_lock, write_state
 
 log = logging.getLogger("kharness.egress")
 KIND = "action"
 ACTIONS = "actions"  # their folder in the state directory
-ID_CHARS = 20  # of the digest an action is known by
+OWNER_CHARS, ID_CHARS = 12, 20  # of its user's digest and its own, by which an action is known
+OWNER_END = len("act_") + OWNER_CHARS
 FILE_NAME_CHARS = 40
 PURGE_EVERY_SECONDS = 3600
 BROKE_OFF = "the server failed while it was carried out"
@@ -168,13 +169,18 @@ def digest_of(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _owner(user_id: str) -> str:
+    """How the id of each of this user's actions begins."""
+    return "act_" + digest_of(user_id)[:OWNER_CHARS]
+
+
 def device_proof(key: str, action_id: str, digest: str) -> str:
     """What a user's device answers with: an HMAC-SHA256 of the action's id and digest under that device's key."""
     return hmac.new(key.encode(), f"{action_id}:{digest}".encode(), hashlib.sha256).hexdigest()
 
 
 class ActionStore:
-    """The actions on disk, one file each: those still open in one folder, those that ended in another."""
+    """The actions on disk, one file each: those still open in one folder, those that ended in one for each user."""
 
     def __init__(self, root: Path, keep_seconds: float) -> None:
         self.root = Path(root)
@@ -183,8 +189,12 @@ class ActionStore:
         for folder in ("open", "ended"):
             (self.root / folder).mkdir(parents=True, exist_ok=True)
 
+    def _ended(self, owner: str) -> Path:
+        return self.root / "ended" / hashlib.sha256(owner.encode()).hexdigest()[:FILE_NAME_CHARS]
+
     def _path(self, folder: str, action_id: str) -> Path:
-        return self.root / folder / f"{hashlib.sha256(action_id.encode()).hexdigest()[:FILE_NAME_CHARS]}.json"
+        where = self._ended(action_id[:OWNER_END]) if folder == "ended" else self.root / folder
+        return where / f"{hashlib.sha256(action_id.encode()).hexdigest()[:FILE_NAME_CHARS]}.json"
 
     @contextmanager
     def held(self) -> Iterator[None]:
@@ -194,22 +204,10 @@ class ActionStore:
 
     def get(self, action_id: str) -> Action | None:
         for folder in ("ended", "open"):  # ended first: a crash between the two writes of `save` leaves both
-            action = self._read(self._path(folder, action_id))
+            action = _read(self._path(folder, action_id))
             if action is not None:
                 return action
         return None
-
-    @staticmethod
-    def _read(path: Path) -> Action | None:
-        """An action's file, or None when it is gone. One that cannot be read is moved aside, and never carried out."""
-        try:
-            return read_state(path, KIND, Action.from_dict)
-        except FileNotFoundError:  # ended or purged since it was looked for
-            return None
-        except CorruptStateError as exc:
-            os.replace(path, path.with_suffix(".corrupt"))
-            log.error("not an action record; moved aside", extra={"file": path.name, "reason": str(exc)})
-            return None
 
     def save(self, action: Action, afresh: bool = False) -> None:
         ended = action.state in ENDED
@@ -219,15 +217,15 @@ class ActionStore:
         if ended:
             self._path("open", action.id).unlink(missing_ok=True)
 
-    def _all(self, folder: str) -> list[Action]:
-        found = (self._read(path) for path in (self.root / folder).glob("*.json"))
-        return sorted((a for a in found if a is not None), key=lambda a: (a.created, a.id))
-
     def open_actions(self) -> list[Action]:
-        return self._all("open")
+        return _oldest_first(_read(path) for path in (self.root / "open").glob("*.json"))
 
-    def of_user(self, user_id: str) -> list[Action]:
-        return sorted((a for a in self._all("open") + self._all("ended") if a.user == user_id), key=lambda a: a.created)
+    def of_user(self, user_id: str, newest: int) -> list[Action]:
+        """This user's actions, oldest first: every open one, and the `newest` of those that ended."""
+        ended = sorted(self._ended(_owner(user_id)).glob("*.json"), key=_written, reverse=True)[:newest]
+        found = {a.id: a for a in self.open_actions() if a.user == user_id}
+        found |= {a.id: a for a in map(_read, ended) if a is not None}
+        return _oldest_first(found.values())
 
     def end_open(self, reason: str, now: float) -> int:
         """End every open action as one nobody can tell the outcome of. Returns how many there were."""
@@ -238,9 +236,24 @@ class ActionStore:
         return len(found)
 
     def purge(self, now: float) -> None:
-        for action in self._all("ended"):
+        for action in _oldest_first(_read(path) for path in (self.root / "ended").glob("*/*.json")):
             if action.ended is not None and now - action.ended > self.keep_seconds:
                 self._path("ended", action.id).unlink(missing_ok=True)
+
+
+def _read(path: Path) -> Action | None:
+    return read_or_set_aside(path, KIND, Action.from_dict)
+
+
+def _written(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except FileNotFoundError:  # purged meanwhile
+        return 0.0
+
+
+def _oldest_first(actions: Iterable[Action | None]) -> list[Action]:
+    return sorted((a for a in actions if a is not None), key=lambda a: (a.created, a.id))
 
 
 @dataclass(frozen=True)
@@ -301,8 +314,9 @@ class Egress:
         self._check_classes(door, classes)
         now = self.now().timestamp()
         digest = digest_of(tool, plan.arguments, due)
+        own = digest_of(who.user.id, who.conversation_id, digest, None if due else time.time_ns())
         action = Action(
-            id="act_" + digest_of(who.user.id, who.conversation_id, digest, None if due else time.time_ns())[:ID_CHARS],
+            id=_owner(who.user.id) + own[:ID_CHARS],
             user=who.user.id,
             conversation=who.conversation_id,
             turn=who.turn_id,
@@ -511,6 +525,8 @@ class Egress:
         return True
 
     def _recheck(self, action: Action) -> EgressDoor:
+        if digest_of(action.tool, action.arguments, action.due) != action.digest:
+            raise Refusal(DENIED, "its record was changed after it was asked for")
         user = self.user_for(action.user)
         if user is None:
             raise Refusal(DENIED, "its user may no longer sign in")

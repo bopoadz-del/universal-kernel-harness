@@ -35,11 +35,13 @@ from .formulas import CallRecord, FormulaError, formula_from_draft
 from .history import Context
 from .kernels import KernelError, kernel_from_draft
 from .memory import FROM_SOURCE, MemoryItem, when
+from .messaging import RECEIVED
 from .notebook import CHAT, NOTE_FIELDS, PERMANENT, SCOPES, USER_CHOICE, Note, NotebookError, render
 from .people import User
 from .providers.base import ReadFailed
 from .sandbox import Sandbox, SandboxError
 from .types import (
+    FINISH_COMPLETE,
     FINISH_REFUSED,
     FINISH_TRUNCATED,
     Message,
@@ -49,6 +51,7 @@ from .types import (
     ToolCall,
     ToolSpec,
     Usage,
+    whole_text,
 )
 
 if TYPE_CHECKING:
@@ -289,7 +292,9 @@ TOOL_SPECS = {
     **{name: door.spec() for name, door in DOORS.items()},
 }
 ORCHESTRATOR_TOOLS = list(TOOL_SPECS)
+HALF_CHARACTER = "a text in the arguments holds half of a character (a lone surrogate); write it again"
 MAX_MESSAGES = 100
+MAX_ENDED = 200  # of a user's ended actions, how many are looked through for those of a chat
 MAX_WRITTEN_ROWS = 10  # of a chat's written rows, how many list_actions reads again
 WORKER_TOOLS = ["catalogue_query", "list_files", "grep", "read_rows", "read_span"]
 
@@ -422,6 +427,7 @@ class Session:
         if call.name in DOORS and call.name in allowed:
             return self._run_door(call)
         started = time.monotonic()
+        arguments = whole_text(call.arguments)
         result: Any
         try:
             if call.name not in allowed or call.name not in TOOL_SPECS:
@@ -429,6 +435,8 @@ class Session:
             problems = validate_arguments(TOOL_SPECS[call.name].parameters, call.arguments)
             if problems:
                 raise ValueError("invalid arguments: " + "; ".join(problems))
+            if arguments != call.arguments:
+                raise ValueError(HALF_CHARACTER)
             result = getattr(self, f"_t_{call.name}")(**call.arguments)
             ok = True
         except (SandboxError, FormulaError, KernelError, NotebookError, PolicyError, TypeError, ValueError) as exc:
@@ -437,7 +445,7 @@ class Session:
         self.trace.append(
             {
                 "tool": call.name,
-                "arguments": call.arguments,
+                "arguments": arguments,
                 "ok": ok,
                 "result": out[:2000],
                 "seconds": round(time.monotonic() - started, 4),
@@ -448,10 +456,13 @@ class Session:
     # ---------- the doors: one contract for each of them (kharness/contract.py) ----------
     def _run_door(self, call: ToolCall) -> str:
         door, at, started = DOORS[call.name], self.h.now(), time.monotonic()
+        arguments = whole_text(call.arguments)
         try:
             problems = validate_arguments(object_schema(door.arguments), call.arguments)
             if problems:
                 raise Refusal(INVALID, "invalid arguments: " + "; ".join(problems))
+            if arguments != call.arguments:
+                raise Refusal(INVALID, HALF_CHARACTER)
             outcome: Outcome = getattr(self, f"_d_{call.name}")(**call.arguments)
         except Refusal as exc:
             outcome = exc.outcome()
@@ -471,12 +482,12 @@ class Session:
             raise RuntimeError(f"{call.name} broke its contract: {'; '.join(wrong)}")
         for span in outcome.spans:
             self.sandbox.evidence.record_span(span)
-        event = trace_event(call.id, call.name, call.arguments, outcome, at, time.monotonic() - started, BY_MODEL)
+        event = trace_event(call.id, call.name, arguments, outcome, at, time.monotonic() - started, BY_MODEL)
         self.trace.append(event | {"ok": outcome.ok})
         about: dict[str, Any] = {"user": self.user_id, "conversation": self.conversation_id, "turn": self.turn_id}
         about["files_behind"] = sorted(self.files())
         self.h.audit.append("trace", about | event)
-        return json.dumps(result, ensure_ascii=False)
+        return str(whole_text(json.dumps(result, ensure_ascii=False)))
 
     def checked_text(self, text: str) -> str:
         """A text about to leave this chat, without its source tags. Every figure in it is checked like an answer's."""
@@ -588,7 +599,7 @@ class Session:
         return self.h.egress.submit(self, tool, arguments, due)
 
     def _chat_actions(self) -> list[Action]:
-        mine = self.h.egress.store.of_user(self.user_id)
+        mine = self.h.egress.store.of_user(self.user_id, MAX_ENDED)
         return [a for a in mine if a.conversation == self.conversation_id]
 
     def _d_list_actions(self) -> Outcome:
@@ -643,7 +654,7 @@ class Session:
             except ValueError as exc:
                 raise Refusal(INVALID, str(exc)) from None
             found = [m for m in found if m.sender == address]
-        found = [m for m in found[-limit:] if self._load({m.data_class}, set(), set())]
+        found = [m for m in found[-limit:] if self._load({m.data_class}, set(), {RECEIVED})]
         fields = {"messages": [m.view() for m in found]}
         return Outcome(OK, fields, [m.span() for m in found], "" if found else "no message was received")
 
@@ -965,16 +976,18 @@ class Session:
             *history,
             Message("user", question),
         ]
-        best: ModelResponse | None = None  # the answer with the fewest figures to remove, and how many those are
-        fewest = 0
+        best: tuple[ModelResponse, CheckedAnswer] | None = None  # the answer to show, unless a correction beats it
         corrections = b.correction_rounds
+        asked: list[dict] = []  # what the exit check found in the last answer, before the model hears of it
         tool_rounds = 0
         for _ in range(b.max_rounds):
             if self.over_budget():
                 break
+            self.corrected += asked
+            asked = []
             try:
-                resp = self._complete("orchestrator", messages, self.offered())
-            except (ProviderError, PolicyError) as exc:
+                resp, results = self._step(messages)
+            except (ProviderError, PolicyError) as exc:  # of this model, or of a worker's
                 if best is None:
                     raise
                 log.warning("an answer could not be corrected; the first one stands", extra={"reason": str(exc)})
@@ -990,32 +1003,37 @@ class Session:
             messages.append(resp.as_message())
             if not resp.tool_calls:
                 checked = self._check(resp.text, question)
-                if best is None or len(checked.removed) < fewest:
-                    best, fewest = resp, len(checked.removed)
+                if best is None or _beats(checked, best[1]):
+                    best = resp, checked
                 if not checked.removed or not corrections:
                     break
                 corrections -= 1
-                self.corrected += checked.removed
+                asked = checked.removed
                 wrong = "\n".join(f"- {r['figure']}: {r['reason']}" for r in checked.removed)
                 messages.append(Message("user", CORRECTION.format(wrong=wrong)))
                 continue
             tool_rounds += 1
-            for c in resp.tool_calls:
-                messages.append(
-                    Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name)
-                )
+            messages += results
         note = ""
         if best is None:
             messages.append(Message("user", FINAL_NUDGE))
             resp = self._complete("orchestrator", messages, [])
             if resp.finish == FINISH_REFUSED:
                 return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
-            best = resp
+            best = resp, self._check(resp.text, question)
             note = TRUNCATED_NOTE if resp.finish == FINISH_TRUNCATED else ""
-        self.reply = best.as_text()
-        checked = self._check(best.text, question)  # as everything stands at the exit
+        self.reply = best[0].as_text()
+        checked = self._check(best[0].text, question)  # as everything stands at the exit
         suggest = tool_rounds >= 2 and not any(k["layer"] == "user" for k in self.loaded_kernels)
         return self._finish(question, checked, declined=False, started=started, suggest=suggest, note=note)
+
+    def _step(self, messages: list[Message]) -> tuple[ModelResponse, list[Message]]:
+        """The model's next reply and, where it is whole and calls tools, their results."""
+        resp = self._complete("orchestrator", messages, self.offered())
+        calls = resp.tool_calls if resp.finish == FINISH_COMPLETE else []
+        return resp, [
+            Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name) for c in calls
+        ]
 
     def _finish(
         self,
@@ -1062,6 +1080,13 @@ class Session:
             models=self.models,
             audit_hash=entry["hash"],
         )
+
+
+def _beats(correction: CheckedAnswer, first: CheckedAnswer) -> bool:
+    """Whether a corrected answer is shown instead of the one it corrects: it has fewer figures without a source, and
+    it still answers. One that is empty, or cites nothing where the first did, gave up what was already verified."""
+    still_answers = bool(correction.text.strip()) and (bool(correction.sources) or not first.sources)
+    return still_answers and len(correction.removed) < len(first.removed)
 
 
 def _read_verdict(text: str) -> tuple[bool, str] | None:
