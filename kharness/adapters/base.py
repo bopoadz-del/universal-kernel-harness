@@ -21,6 +21,8 @@ class ProviderConfig:
     api_key_env: str | None = None  # env var holding the key; None for keyless local servers
     timeout: float = 120.0
     extra_headers: dict[str, str] = field(default_factory=dict)
+    # openai_compat: the message field this provider demands on every earlier assistant turn, its own reasoning
+    reasoning_field: str | None = None
 
     def available(self) -> bool:
         """True when the provider can be called: keyless, or its key is set in the environment."""

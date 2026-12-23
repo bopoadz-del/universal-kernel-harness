@@ -5,6 +5,7 @@ Each property below is one the pipeline relies on; removing it from a workflow f
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -383,6 +384,24 @@ def test_gate_reports_missing_secrets_and_fails_a_manual_run_without_keys(tmp_pa
     r, out = _gate(tmp_path, AWS_ACCESS_KEY_ID="a", AWS_SECRET_ACCESS_KEY="s", KHARNESS_ADMIN_TOKEN_SHA256="h")
     assert "have_aws=false" in out  # no provider key: nothing worth deploying
     assert "inputs.require_live" in jobs("ci.yml")["gate"]["steps"][0]["env"]["REQUIRE_LIVE"]
+
+
+PROVIDER_KEYS = [p["api_key_env"] for p in json.loads((ROOT / "deploy" / "harness.json").read_text())["providers"]]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("name", PROVIDER_KEYS)
+def test_any_one_provider_key_opens_the_live_smoke_and_both_deploys(tmp_path: Path, name: str) -> None:
+    r, out = _gate(tmp_path, **{name: "k"})
+    assert r.returncode == 0 and "have_provider_keys=true" in out
+    aws = {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "s", "KHARNESS_ADMIN_TOKEN_SHA256": "h"}
+    r, called_log = _dispatch(tmp_path, "plan", **aws, **{name: "k"})
+    assert r.returncode == 0 and called_log.exists()
+    # and every step that starts a model or a deploy is handed the secret of that name
+    users = [step_with("ci.yml", "gate", "have_provider_keys"), step_with("ci.yml", "live-smoke", "kharness")]
+    users += [s for wf, j in deploy_jobs() for s in steps(wf, j) if "./scripts/deploy_aws.sh" in str(s.get("run", ""))]
+    assert len(users) >= 4
+    assert all(s["env"].get(name) == f"${{{{ secrets.{name} }}}}" for s in users)
 
 
 def _dispatch(tmp_path: Path, mode: str, **env: str) -> tuple[subprocess.CompletedProcess, Path]:

@@ -514,6 +514,7 @@ def build_router(cfg: HarnessConfig, client: httpx.Client | None = None) -> Mode
             api_key_env=p.api_key_env,
             timeout=p.timeout,
             extra_headers=dict(p.extra_headers),
+            reasoning_field=p.reasoning_field,
         )
         for p in cfg.providers
     ]

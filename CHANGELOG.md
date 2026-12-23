@@ -5,6 +5,7 @@
 ### Providers
 - DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
 - `models[].request_fields` adds what one model needs to its requests.
+- `providers[].reasoning_field` names the reasoning field a provider demands on every earlier turn; DeepSeek's is set.
 
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.

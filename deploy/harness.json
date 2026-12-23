@@ -7,7 +7,8 @@
       "name": "anthropic",
       "kind": "anthropic",
       "base_url": "https://api.anthropic.com",
-      "api_key_env": "ANTHROPIC_API_KEY"
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "timeout": 240
     },
     {
       "name": "openai",
@@ -19,14 +20,16 @@
       "name": "gemini",
       "kind": "gemini",
       "base_url": "https://generativelanguage.googleapis.com",
-      "api_key_env": "GEMINI_API_KEY"
+      "api_key_env": "GEMINI_API_KEY",
+      "timeout": 240
     },
     {
       "name": "deepseek",
       "kind": "openai_compat",
       "base_url": "https://api.deepseek.com",
       "api_key_env": "DEEPSEEK_API_KEY",
-      "timeout": 240
+      "timeout": 240,
+      "reasoning_field": "reasoning_content"
     }
   ],
   "allowed_providers": [

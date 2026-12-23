@@ -21,7 +21,23 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 ROLES = ("orchestrator", "worker")
 # request fields that carry the conversation, the tools or the reply's form: a model profile may not replace them
 HARNESS_FIELDS = frozenset(
-    {"model", "messages", "contents", "system", "systemInstruction", "tools", "tool_choice", "toolConfig", "stream"}
+    {
+        "model",
+        "messages",
+        "contents",
+        "system",
+        "systemInstruction",
+        "system_instruction",
+        "cachedContent",
+        "cached_content",
+        "tools",
+        "tool_choice",
+        "toolConfig",
+        "tool_config",
+        "functions",
+        "function_call",
+        "stream",
+    }
 )
 
 
@@ -61,6 +77,13 @@ class ProviderSpec(_Strict):
     api_key_env: EnvVar | None = None
     timeout: Annotated[float, Field(gt=0, le=600)] = 120.0
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    reasoning_field: Literal["reasoning_content", "reasoning", "reasoning_details"] | None = None
+
+    @model_validator(mode="after")
+    def _reasoning_field_is_openai_format(self) -> ProviderSpec:
+        if self.reasoning_field and self.kind != "openai_compat":
+            raise ValueError(f"provider {self.name}: reasoning_field is only for kind openai_compat")
+        return self
 
     @model_validator(mode="after")
     def _no_key_over_plain_http(self) -> ProviderSpec:

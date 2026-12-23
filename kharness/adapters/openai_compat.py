@@ -27,9 +27,10 @@ from .base import ModelAdapter, ProviderConfig, as_arguments, token_count
 class OpenAICompatAdapter(ModelAdapter):
     FINISH_REASONS: ClassVar[dict[str, str]] = {"length": FINISH_TRUNCATED, "content_filter": FINISH_REFUSED}
     # the server gave up part-way: what came back is not an answer, so the call failed and may be tried again
-    FAILED_REASONS: ClassVar[frozenset[str]] = frozenset({"insufficient_system_resource", "aborted", "error"})
+    FAILED_REASONS: ClassVar[frozenset[str]] = frozenset({"insufficient_system_resource", "abort", "aborted", "error"})
     # Reasoning a server returns beside `content`. A server that thinks may refuse (400) a request whose earlier
-    # assistant turns come back without it, so it is replayed to the provider that sent it.
+    # assistant turns come back without it, so it is replayed to the provider that sent it. A server that asks for it
+    # on every turn, other models' too, is told apart by the provider's `reasoning_field`, or once it has sent some.
     REPLAY_FIELDS: ClassVar[tuple[str, ...]] = ("reasoning_content", "reasoning", "reasoning_details")
 
     def __init__(self, config: ProviderConfig, client: httpx.Client | None = None) -> None:
@@ -58,7 +59,8 @@ class OpenAICompatAdapter(ModelAdapter):
 
     def _messages(self, model: str, messages: list[Message]) -> list[dict]:
         own = [m.replay for m in messages if m.replay and m.provider == self.config.name]
-        fields = self._reasons.get(model, set()).union(*own)
+        declared = {self.config.reasoning_field} if self.config.reasoning_field else set()
+        fields = declared.union(self._reasons.get(model, ()), *own)
         out = []
         for m in messages:
             d = self._message(m)

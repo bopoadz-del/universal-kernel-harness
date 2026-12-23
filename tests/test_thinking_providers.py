@@ -1,12 +1,13 @@
 """Servers in the OpenAI format that think: their reasoning goes back to them, and only to them, with every turn."""
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
 
 from kharness.adapters.base import ProviderConfig, build_adapter, merge_fields
-from kharness.config import ConfigError, parse_config, read_config
+from kharness.config import HARNESS_FIELDS, ConfigError, parse_config, read_config
 from kharness.harness import build_router, load_config
 from kharness.router import ModelProfile, ModelRouter, estimate_tokens
 from kharness.types import FINISH_COMPLETE, Message, ProviderError
@@ -43,9 +44,11 @@ class ThinkingServer:
         return httpx.Response(200, json={"choices": [{"message": msg, "finish_reason": stop}], "usage": {}})
 
 
-def adapter(server, name="thinker"):
+def adapter(server, name="thinker", **config):
     client = httpx.Client(transport=httpx.MockTransport(server))
-    return build_adapter(ProviderConfig(name=name, kind="openai_compat", base_url="https://t.example"), client)
+    return build_adapter(
+        ProviderConfig(name=name, kind="openai_compat", base_url="https://t.example", **config), client
+    )
 
 
 def router(**servers):
@@ -103,16 +106,25 @@ def test_reasoning_goes_back_even_when_the_adapter_is_new(field):
     assert second.bodies[0]["messages"][1] == {"role": "assistant", "content": "hello", field: "thought 1"}
 
 
-def test_a_turn_the_thinking_provider_did_not_write_goes_with_empty_reasoning():
-    server = ThinkingServer(["one", "two"])
-    a = adapter(server)
-    a.complete("m", [Message("user", "q")])  # now the adapter knows this model sends reasoning
+@pytest.mark.parametrize(("field", "empty"), [("reasoning_content", ""), ("reasoning", ""), ("reasoning_details", [])])
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_turn_the_thinking_provider_did_not_write_goes_with_empty_reasoning(field, empty, declared):
+    server = ThinkingServer(["one", "two"], field)
+    a = adapter(server, reasoning_field=field if declared else None)
+    if not declared:
+        a.complete("m", [Message("user", "q")])  # from its reply the adapter learns that this model sends reasoning
     a.complete("m", [Message("user", "q"), Message("assistant", "from another model"), Message("user", "r")], TOOLS)
-    assert server.bodies[1]["messages"][1] == {
-        "role": "assistant",
-        "content": "from another model",
-        "reasoning_content": "",
-    }
+    want = {"role": "assistant", "content": "from another model", field: empty}
+    assert server.bodies[-1]["messages"][1] == want
+
+
+def test_a_reasoning_field_is_only_for_a_provider_in_the_openai_format():
+    cfg = _config()
+    cfg["providers"][0]["reasoning_field"] = "reasoning"
+    assert build_router(parse_config(cfg)).adapters["p"].config.reasoning_field == "reasoning"
+    cfg["providers"][0]["kind"] = "gemini"
+    with pytest.raises(ConfigError, match="reasoning_field is only for kind openai_compat"):
+        parse_config(cfg)
 
 
 def test_a_server_that_does_not_think_gets_no_reasoning_field():
@@ -145,7 +157,7 @@ def test_a_cut_off_reply_keeps_its_reasoning_when_the_model_is_asked_to_finish(d
     assert [m["reasoning_content"] for m in server.bodies[2]["messages"] if m["role"] == "assistant"] == ["thought 2"]
 
 
-@pytest.mark.parametrize("reason", ["insufficient_system_resource", "aborted", "error"])
+@pytest.mark.parametrize("reason", ["insufficient_system_resource", "abort", "aborted", "error"])
 def test_a_reply_the_server_gave_up_on_is_a_failure_and_the_next_model_answers(reason):
     def gives_up(request):
         msg = {"content": "The total is 5"}
@@ -208,7 +220,7 @@ CONFIG = {
 }
 
 
-@pytest.mark.parametrize("name", ["messages", "contents", "system", "tools", "tool_choice", "stream", "model"])
+@pytest.mark.parametrize("name", sorted(HARNESS_FIELDS))
 def test_a_profile_may_not_replace_what_the_harness_writes(name):
     with pytest.raises(ConfigError, match=name):
         parse_config(_config(**{name: []}))
@@ -219,15 +231,75 @@ def test_request_fields_reach_the_profile_from_the_config(fields):
     assert build_router(parse_config(_config(**fields))).profiles["m"].request_fields == fields
 
 
-def test_the_shipped_deploy_config_answers_with_a_deepseek_key_alone(monkeypatch, tmp_path):
-    from pathlib import Path
+@pytest.mark.parametrize("name", ["systemInstruction", "system_instruction", "toolConfig", "functions", "messages"])
+def test_no_way_to_write_the_conversation_or_the_tools_is_missing_from_the_refused_fields(name):
+    assert name in HARNESS_FIELDS
 
-    path = Path(__file__).parent.parent / "deploy" / "harness.json"
-    for p in read_config(path).providers:
+
+DEPLOY = Path(__file__).parent.parent / "deploy" / "harness.json"
+
+
+@pytest.fixture
+def deploy_env(monkeypatch, tmp_path):
+    for p in read_config(DEPLOY).providers:
         monkeypatch.delenv(p.api_key_env, raising=False)
     monkeypatch.setenv("KHARNESS_ADMIN_TOKEN_SHA256", "0" * 64)
     monkeypatch.setenv("KHARNESS_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "not-a-real-key")
+    return monkeypatch
+
+
+def _claude(block):
+    stop = "tool_use" if block["type"] == "tool_use" else "end_turn"
+    return httpx.Response(200, json={"content": [block], "stop_reason": stop, "usage": {}})
+
+
+def test_deepseek_finishes_a_question_another_model_began_on_a_server_just_started(deploy_env):
+    deploy_env.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    claude = [
+        _claude({"type": "text", "text": SCOPE}),
+        _claude({"type": "tool_use", "id": "t1", "name": "list_files", "input": {}}),
+    ]
+    deepseek = ThinkingServer(["Done by the second model."])
+
+    def respond(request):
+        if request.url.host == "api.deepseek.com":
+            return deepseek(request)
+        return claude.pop(0) if claude else httpx.Response(529, json={"error": "overloaded"})
+
+    h = load_config(DEPLOY, httpx.Client(transport=httpx.MockTransport(respond)))
+    h.router.sleep = lambda s: None
+    r = h.ask(next(iter(h.settings.users.values())), "What do you hold?", "c")
+    assert r.answer == "Done by the second model."
+    assert r.models == ["scope:claude", "orchestrator:claude", "orchestrator:deepseek-pro"]
+    turn = next(m for m in deepseek.bodies[0]["messages"] if m["role"] == "assistant")
+    assert turn["reasoning_content"] == "" and turn["tool_calls"][0]["function"]["name"] == "list_files"
+
+
+def test_a_worker_asked_to_finish_a_cut_off_reply_keeps_its_reasoning(deployment):
+    h, _, _ = make_harness(deployment, [])
+    server = ThinkingServer(['{"values": [', '{"values": [], "missing": ["none held"]}'])
+
+    def cut_first(request):
+        data = server(request).json()
+        if len(server.bodies) == 1:
+            data["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, json=data)
+
+    h.router = router(thinker=cut_first)
+    got = h.session(h.settings.users["sara"], "c1")._worker({"task": "find it", "file_ids": []})
+    assert got["missing"] == ["none held"]
+    assert [m["reasoning_content"] for m in server.bodies[1]["messages"] if m["role"] == "assistant"] == ["thought 1"]
+
+
+def test_a_shipped_model_that_thinks_has_room_and_time_to_think():
+    cfg = read_config(DEPLOY)
+    slow = {p.name for p in cfg.providers if p.timeout >= 240}
+    roomy = {m.provider for m in cfg.models if m.max_output_tokens >= 16000}
+    assert roomy == slow == {"anthropic", "gemini", "deepseek"}
+
+
+def test_the_shipped_deploy_config_answers_with_a_deepseek_key_alone(deploy_env):
     server = ThinkingServer([SCOPE, "No figures here."])
     seen = []
 
@@ -235,7 +307,7 @@ def test_the_shipped_deploy_config_answers_with_a_deepseek_key_alone(monkeypatch
         seen.append((str(request.url), request.headers["authorization"]))
         return server(request)
 
-    h = load_config(path, httpx.Client(transport=httpx.MockTransport(record)))
+    h = load_config(DEPLOY, httpx.Client(transport=httpx.MockTransport(record)))
     r = h.ask(next(iter(h.settings.users.values())), "What do you hold?", "c")
     assert r.answer == "No figures here." and r.models == ["scope:deepseek-pro", "orchestrator:deepseek-pro"]
     assert set(seen) == {("https://api.deepseek.com/chat/completions", "Bearer not-a-real-key")}
