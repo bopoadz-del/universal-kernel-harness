@@ -18,7 +18,7 @@
 - `kharness eval` takes a figure written with more digits than the expected one for what it is: 21.22% is 21.2%.
 - The live smoke runs by hand and before a deploy only, scores the whole question set also when its first question fails,
   and keeps the report. `kharness eval` prints what it spent and the answer to each question that failed.
-- The model is told to tag a number inside a name it quotes, and to write each value once.
+- The model is told to tag a number inside a name it quotes, and to write each value once, a ratio as a percent.
 
 ### Set-up
 - `kharness init` starts a new, empty company: config, data folder and first admin.
