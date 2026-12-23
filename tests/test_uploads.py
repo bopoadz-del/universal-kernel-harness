@@ -47,13 +47,17 @@ def xlsx(value):
     return buf.getvalue()
 
 
-def _empty_book():
+def _book(*cells):
+    wb = openpyxl.Workbook()
+    if cells:
+        wb.active.append(list(cells))
     buf = io.BytesIO()
-    openpyxl.Workbook().save(buf)
+    wb.save(buf)
     return buf.getvalue()
 
 
-EMPTY_BOOK = _empty_book()
+EMPTY_BOOK, BLANK_BOOK = _book(), _book(" ", "  ")
+ASCII_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\ntrailer << /Root 1 0 R >>\n%%EOF\n"
 
 
 @pytest.mark.parametrize(
@@ -70,6 +74,22 @@ EMPTY_BOOK = _empty_book()
         ("note.txt", b"Pay 1,200 by May", b" \n\n ", None),
         ("note.md", b"Pay 1,200 by May", b"\x89PNG\0\0", None),
         ("note.md", b"Pay 1,200 by May", b"%PDF-1.7\n\xe2\xe3\xcf\xd3\n\x02\x13stream", None),  # no zero byte in it
+        # other kinds of file whose bytes are all ordinary characters
+        ("note.txt", b"Pay 1,200 by May", ASCII_PDF, None),
+        ("note.md", b"Pay 1,200 by May", b"junk before it\r" + ASCII_PDF.replace(b"\n", b"\r"), None),
+        ("plan.csv", V1, ASCII_PDF, [["North", 1200]]),
+        ("plan.tsv", b"a\tb\n1\t2\n", b"\xef\xbb\xbf" + ASCII_PDF, [[1, 2]]),
+        ("note.txt", b"Pay 1,200 by May", b"{\\rtf1\\ansi Pay 9,900 by June}", None),
+        ("note.txt", b"Pay 1,200 by May", b"%!PS-Adobe-3.0\n(9,900) show\n", None),
+        ("plan.csv", V1, b"<!DOCTYPE html>\n<html><body>Please sign in</body></html>", [["North", 1200]]),
+        ("plan.csv", V1, b'<?xml version="1.0"?>\n<Workbook></Workbook>', [["North", 1200]]),
+        # nothing in it, at any depth
+        ("plan.json", b'[{"a": 7}]', b"[{}]", [[7]]),
+        ("plan.json", b'[{"a": 7}]', b'[[], [null, " "]]', [[7]]),
+        ("plan.xlsx", xlsx(4500), BLANK_BOOK, [["steel", 4500]]),
+        # text that can only be read in part
+        ("plan.csv", V1, "name,amount\nStück,9\n".encode("cp850"), [["North", 1200]]),
+        ("note.txt", b"Pay 1,200 by May", "Café “900” ".encode() + b"caf\xe9", None),
     ],
 )
 def test_a_file_that_cannot_be_read_never_replaces_the_good_one(deployment, name, good, bad, kept):
@@ -205,6 +225,9 @@ def test_sharing_is_changed_after_the_upload_and_survives_a_restart(deployment, 
     for x in (h, make_harness(deployment, [])[0]):
         assert x.catalogue.can_read(fid, "kim", {"finance"}) is sees
         assert x.catalogue.entry(fid).data_class == "confidential"
+    last = h.audit.tail(1)[0]
+    assert last["kind"] == "file_access_changed" and last["record"]["data_class"] == "confidential"
+    assert last["record"]["before"]["readers"] == (["sara"] if groups else ["sara", "group:finance"])
     mine = next(f for f in c.get("/api/files", headers=SARA).json() if f["file_id"] == fid)
     assert mine["can_change"] is True and mine["share_groups"] == groups
 
@@ -366,6 +389,65 @@ def test_text_saved_by_other_programs_is_read_as_written(deployment, data, warns
     assert bool(r["warnings"]) is warns and all("Windows-1252" in w for w in r["warnings"])
 
 
+@pytest.mark.parametrize("end", ["\r", "\r\n", "\n"])
+def test_every_kind_of_line_end_is_read_the_same(deployment, end):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    table = f'item,amount{end}"steel{end}bar",4500{end}sand,300{end}'.encode()
+    fid = h.upload(sara, "plan.csv", table, [], "internal")[0].file_id
+    assert rows(h, fid) == [["steel\nbar", 4500], ["sand", 300]]
+    text = f"Rent is 900,{end}paid monthly.{end}{end}Term is 5 years.{end}".encode()
+    fid = h.upload(sara, "lease.txt", text, [], "internal")[0].file_id
+    assert [p.text for p in h.catalogue.parsed[fid].paragraphs] == ["Rent is 900,\npaid monthly.", "Term is 5 years."]
+    assert h.catalogue.parsed[fid].paragraphs[1].pointer.endswith(":p:28-45#2")
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("note.txt", b"A PDF opens with %PDF-1.7 and an RTF file with {\\rtf1."),
+        ("page.md", b"<html> is the first tag of a web page."),
+        ("log.txt", b"\x1b[32mpassed\x1b[0m"),
+        ("tags.csv", b"tag,use\n<html>,page\nthe %PDF-1.7 mark,header\n"),
+    ],
+)
+def test_text_about_other_kinds_of_file_is_still_text(deployment, name, data):
+    h, _, _ = make_harness(deployment, [])
+    entry, failure = h.upload(h.settings.users["sara"], name, data, [], "internal")
+    assert failure is None and entry.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "reads", "warns"),
+    [
+        ("mac.csv", b"item,amount\rsteel,4500\r", [["steel", 4500]], ""),
+        ("dos.csv", "Stück,Preis\nGröße,900\n".encode("cp850"), None, "could not be read"),
+        ("one-bad-byte.txt", "Café “900” ".encode() + b"caf\xe9", ["Café “900” caf\ufffd"], "could not be read"),
+        ("west.txt", "Café à 900".encode("cp1252"), ["Café à 900"], "Windows-1252"),
+        ("no-mark.csv", "a,b\n1,2\n".encode("utf-16-le"), None, ""),
+        ("cut.txt", "Rent 900".encode("utf-16") + b"x", ["Rent 900\ufffd"], "could not be read"),
+        ("picture.md", b"\x89PNG\0\0", None, ""),
+        ("really-a-pdf.txt", ASCII_PDF, None, ""),
+        ("blank.txt", b" \n\n ", [], ""),
+        ("blank.csv", b"\n , \n", None, ""),
+        ("blank.json", b"[]", ["[]"], ""),
+        ("blank.xlsx", EMPTY_BOOK, [], ""),
+    ],
+)
+def test_a_file_stored_by_an_earlier_release_stays_listed(deployment, name, data, reads, warns):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, name, xlsx(1) if name.endswith("xlsx") else b"[1]", ["finance"], "internal")[0].file_id
+    (h.uploads_dir / "sara" / name).write_bytes(data)
+    h, _, _ = make_harness(deployment, [])
+    entry, pf = h.catalogue.entry(fid), h.catalogue.parsed[fid]
+    assert entry.readers == ["sara", "group:finance"] and h.catalogue.failure_list() == {}
+    if reads is not None:
+        got = [[c.value for c in r] for t in pf.tables for r in t.rows] or [p.text for p in pf.paragraphs]
+        assert got == reads
+    assert warns in " ".join(entry.warnings) and (not warns or len(entry.warnings) == 1)
+
+
 @pytest.mark.parametrize("groups", [[], ["finance"]])
 def test_sharing_changed_at_the_moment_of_a_replace_is_never_undone(deployment, monkeypatch, groups):
     c, h, _ = client(deployment)
@@ -412,8 +494,8 @@ class DiskFull(OSError):
 
 
 def _fail_saves(monkeypatch, h, after):
-    """Let `after` saves of the state through, then fail, as a full disk does."""
-    real, seen = h.save_state, []
+    """Let `after` saves of the access rules through, then fail, as a full disk does."""
+    real, seen = h._save_permissions, []
 
     def save():
         seen.append(1)
@@ -421,26 +503,141 @@ def _fail_saves(monkeypatch, h, after):
             raise DiskFull("no space left on device")
         real()
 
-    monkeypatch.setattr(h, "save_state", save)
+    monkeypatch.setattr(h, "_save_permissions", save)
 
 
-@pytest.mark.parametrize(
-    ("old", "new", "finance_reads"),
-    [(["finance"], [], False), ([], ["finance"], False), (["finance"], ["finance"], True)],
-)
-def test_new_content_is_never_left_under_a_wider_rule_when_the_save_fails(
-    deployment, monkeypatch, old, new, finance_reads
-):
+@pytest.mark.parametrize(("old", "new"), [(["finance"], []), ([], ["finance"])])
+def test_new_content_is_never_left_under_a_wider_rule_when_the_save_fails(deployment, monkeypatch, old, new):
     h, _, _ = make_harness(deployment, [])
     sara = h.settings.users["sara"]
     fid = h.upload(sara, "plan.csv", V1, old, "internal")[0].file_id
-    _fail_saves(monkeypatch, h, after=1 if old != new else 0)
+    _fail_saves(monkeypatch, h, after=1)
+    if new:  # wider than before: a second save widens the rule once the new content is in place
+        with pytest.raises(DiskFull):
+            h.upload(sara, "plan.csv", V2, new, "internal")
+    else:  # narrower: the one save before the content changes is all it takes
+        h.upload(sara, "plan.csv", V2, new, "internal")
+    for x in (h, make_harness(deployment, [])[0]):  # what is listed now is what is listed after a restart
+        assert rows(x, fid) == [["North", 1500], ["South", 300]]
+        assert x.catalogue.entry(fid).readers == ["sara"]
+
+
+def test_a_replace_whose_rule_cannot_be_saved_changes_nothing(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "plan.csv", V1, ["finance"], "internal")[0].file_id
+    _fail_saves(monkeypatch, h, after=0)
+    with pytest.raises(DiskFull):
+        h.upload(sara, "plan.csv", V2, ["finance"], "internal")
+    with pytest.raises(DiskFull):
+        h.replace_file(sara, fid, V2)
+    with pytest.raises(DiskFull):
+        h.upload(sara, "new.csv", V2, [], "internal")
+    for x in (h, make_harness(deployment, [])[0]):
+        assert rows(x, fid) == [["North", 1200]] and x.catalogue.can_read(fid, "kim", {"finance"})
+        assert [e.path for e in x.catalogue.snapshot() if e.owner == "sara"] == ["uploads/sara/plan.csv"]
+
+
+def _unlisted(h, sara, fid, monkeypatch):
+    (h.uploads_dir / "sara" / "plan.csv").write_bytes(b"")  # damaged on disk: not listed after the restart
+
+
+def _failed_delete(h, sara, fid, monkeypatch):
+    with monkeypatch.context() as m:
+        _fail_saves(m, h, after=0)
+        with pytest.raises(DiskFull):
+            h.delete_file(sara, fid)
+
+
+def _failed_unshare(h, sara, fid, monkeypatch):
+    with monkeypatch.context() as m:
+        _fail_saves(m, h, after=0)
+        with pytest.raises(DiskFull):
+            h.set_file_access(sara, fid, [], "restricted")
+
+
+@pytest.mark.parametrize("earlier", [_unlisted, _failed_delete, _failed_unshare])
+@pytest.mark.parametrize("saves", [0, 1])
+def test_a_rule_left_from_before_never_opens_new_content(deployment, monkeypatch, earlier, saves):
+    h, _, _ = make_harness(deployment, [])
+    fid = h.upload(h.settings.users["sara"], "plan.csv", V1, ["finance"], "internal")[0].file_id
+    earlier(h, h.settings.users["sara"], fid, monkeypatch)
+    if earlier is _unlisted:
+        h, _, _ = make_harness(deployment, [])
+        assert fid not in h.catalogue.entries
+    _fail_saves(monkeypatch, h, after=saves)
+    try:
+        h.upload(h.settings.users["sara"], "plan.csv", V2, [], "restricted")
+    except DiskFull:
+        assert saves == 0
+    after = make_harness(deployment, [])[0]
+    new = fid in after.catalogue.entries and len(rows(after, fid)) == 2
+    assert new is (saves == 1)
+    if new:
+        e = after.catalogue.entry(fid)
+        assert (e.readers, e.data_class) == (["sara"], "restricted")
+
+
+@pytest.mark.parametrize("change", [_failed_delete, _failed_unshare])
+def test_a_delete_or_a_new_access_that_cannot_be_saved_changes_nothing(deployment, monkeypatch, change):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "plan.csv", V1, ["finance"], "internal")[0].file_id
+    change(h, sara, fid, monkeypatch)
+    for x in (h, make_harness(deployment, [])[0]):
+        e = x.catalogue.entry(fid)
+        assert rows(x, fid) == [["North", 1200]]
+        assert (e.readers, e.data_class) == (["sara", "group:finance"], "internal")
+    assert h.delete_file(sara, fid).path == "uploads/sara/plan.csv"  # and it works once there is space
+
+
+def test_a_file_that_cannot_be_removed_keeps_its_rule(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "plan.csv", V1, ["finance"], "internal")[0].file_id
+
+    def refuse(*a):
+        raise DiskFull("read-only")
+
+    monkeypatch.setattr(h.catalogue, "remove", refuse)
+    with pytest.raises(DiskFull):
+        h.delete_file(sara, fid)
+    for x in (h, make_harness(deployment, [])[0]):
+        assert x.catalogue.entry(fid).readers == ["sara", "group:finance"]
+
+
+@pytest.mark.parametrize(("old", "new"), [(["finance"], []), ([], ["finance"])])
+def test_a_stop_right_after_the_content_changed_leaves_the_narrower_rule(deployment, monkeypatch, old, new):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "plan.csv", V1, old, "internal")[0].file_id
+
+    def stop(folder):
+        raise DiskFull("the disk is gone")
+
+    monkeypatch.setattr(catalogue_module, "_sync_folder", stop)  # runs just after the file took its place
     with pytest.raises(DiskFull):
         h.upload(sara, "plan.csv", V2, new, "internal")
-    after = make_harness(deployment, [])[0]
-    assert rows(after, fid) == [["North", 1500], ["South", 300]]
-    assert after.catalogue.can_read(fid, "kim", {"finance"}) is finance_reads
-    assert after.catalogue.can_read(fid, "sara", set())
+    for x in (h, make_harness(deployment, [])[0]):
+        assert len(rows(x, fid)) == 2 and x.catalogue.entry(fid).readers == ["sara"]
+
+
+def test_a_delete_waits_for_a_replace_that_is_under_way(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    sara, real, deletes = h.settings.users["sara"], h.catalogue.place, []
+    fid = h.upload(sara, "plan.csv", V1, [], "internal")[0].file_id
+
+    def place_while_deleting(*a):
+        deletes.append(threading.Thread(target=lambda: h.delete_file(sara, fid)))
+        deletes[0].start()
+        deletes[0].join(0.3)
+        return real(*a)
+
+    monkeypatch.setattr(h.catalogue, "place", place_while_deleting)
+    assert h.replace_file(sara, fid, V2)[1] is None
+    deletes[0].join(5)
+    assert fid not in h.catalogue.entries and h.manifest.overlay == {}
+    assert not (h.uploads_dir / "sara" / "plan.csv").exists()
 
 
 def test_when_the_narrower_rule_cannot_be_saved_nothing_is_replaced(deployment, monkeypatch):

@@ -12,7 +12,7 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 
 | Module | Job |
 | --- | --- |
-| `kharness/adapters/` | One contract for every provider: OpenAI chat-completions compatible endpoints with bearer-token auth (OpenAI, vLLM, Ollama, llama.cpp, Together, Mistral), Anthropic, Gemini. Tool calls are translated per provider; a malformed provider response is a `bad_response` error the router falls back from. |
+| `kharness/adapters/` | One contract for every provider: OpenAI chat-completions compatible endpoints with bearer-token auth (OpenAI, DeepSeek, vLLM, Ollama, llama.cpp, Together, Mistral), Anthropic, Gemini. Tool calls are translated per provider; a malformed provider response is a `bad_response` error the router falls back from. |
 | `kharness/router.py` | Model profiles, roles (orchestrator, worker), provider allowlist, data residency by data class, retry and fallback, cost per call. |
 | `kharness/formulas.py` | Formula registry: pure-arithmetic expressions run by a restricted interpreter (exponent cap 64, every intermediate value bounded to 1e18, `round()` digits limited to ±18, expressions up to 2000 characters and 100 levels of nesting, rejected with a 400 rather than evaluated), units and ranges, required tests, enterprise and user namespaces, collision tiers 1 (name), 2 (quantity) and 3 (near-duplicate, held for review). |
 | `kharness/kernels.py` | Domain, enterprise and user kernels: plain data, worked examples re-run by code, approval hash, layer precedence, merge and retirement candidates. A kernel whose examples stop passing after a formula changes is flagged (un-approved). |
@@ -37,7 +37,7 @@ pip install --no-deps --no-build-isolation -e .
 pytest
 kharness token                                   # prints a user token and its hash
 export KHARNESS_ADMIN_TOKEN_SHA256=<the hash>
-export ANTHROPIC_API_KEY=...                     # and/or OPENAI_API_KEY, GEMINI_API_KEY
+export ANTHROPIC_API_KEY=...                     # and/or OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY
 kharness check-config --config deploy/harness.json --require-provider
 kharness smoke --config deploy/harness.json --question "What is the BOQ's total after adjustments?"
 kharness serve --config deploy/harness.json --port 8080
@@ -93,6 +93,8 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 | `data_dir` | required, relative to the config file: shipped files, `permissions.json`, seed `formulas.json` and `kernels/`. Read-only to the harness |
 | `state_dir` | optional, relative to the config file; must not be blank and must not be inside `data_dir` (see [Shipped files vs runtime state](#shipped-files-vs-runtime-state)) |
 | `providers`, `allowed_providers`, `models`, `roles` | providers (kind `openai_compat`, `anthropic` or `gemini`, `base_url`, `api_key_env`), model profiles with the data classes (`public`, `internal`, `confidential`, `restricted`) each may receive, and the `orchestrator` and `worker` roles. A provider with an `api_key_env` or `extra_headers` must use `https`, unless its host is loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`): a key is never sent in clear text to another machine |
+| `providers[].reasoning_field` | optional, for an `openai_compat` provider that refuses a request when an earlier assistant turn lacks its reasoning (DeepSeek): the message field it wants, `reasoning_content`, `reasoning` or `reasoning_details`. Its own turns carry the reasoning it sent, turns another model wrote carry an empty value |
+| `models[].request_fields` | optional fields for one model, added to every request it gets: an object is merged into, `null` removes a field, anything else is set. Examples: `{"thinking": {"type": "disabled"}}`, `{"reasoning_effort": "low"}`, or, for a model that rejects `max_tokens`, `{"max_tokens": null, "max_completion_tokens": 16000}`. The conversation, the tools and `stream` are the harness's own and are refused here. A model that thinks counts its thinking in `max_output_tokens`: give it room (16000 or more) |
 | `users` | id, name, admin flag, and exactly one of `token_sha256` or `token_sha256_env`; optional `token_expires` (ISO 8601 with a time zone, such as `2027-06-30T00:00:00+00:00`; after it the token is refused) and `tokens`, extra `{"sha256", "expires"}` entries that are accepted too, so a new token can be issued before the old one is retired. Tokens are compared in constant time |
 | `budgets` | per question: `max_rounds`, `max_tokens`, `max_seconds`, `worker_rounds`, `max_workers` |
 | `limits` | `max_question_chars` (4000), `rate_limit_per_minute` per user (30), `max_upload_bytes` (50 MB), `max_history_turns` per conversation (5), `max_conversations_per_user` (50; the least recently used is dropped), `conversation_ttl_seconds` (86400; idle conversations expire), `notebook_max_records` (200 live notes per notebook) and `notebook_max_bytes` (32 KiB per notebook), and caps on what one file may expand to when it is read: `max_cells` (2,000,000 spreadsheet cells), `max_pdf_pages` (2000) and `max_unzipped_bytes` (512 MiB for an XLSX's unpacked parts); a file over a cap is refused, not read in part |
@@ -251,7 +253,7 @@ Zones are `x0,y0,x1,y1` in PDF points from the top-left corner of the page as di
 | `GET /api/health` | liveness: 200 while the process serves, with `ok` and `ready`; a signed-in caller also gets the file count, the models and which providers have a key |
 | `GET /api/ready` | readiness: 200 when an orchestrator model has a key and an allowed provider, else 503; the body is `{"ready": ...}`, and only a signed-in caller gets the reason and the providers |
 | `GET /api/me` | the signed-in user |
-| `GET /api/files`, `POST /api/files` | list files; upload (413 over the size cap, 400 for an unknown data class, a bad name or a group you are not in, 422 for a file that cannot be read or holds no text or data). Text files are read as UTF-8, UTF-16 with a byte-order mark, or else Windows-1252 (with a warning). A file of the same name is replaced only after the new one has been read in full |
+| `GET /api/files`, `POST /api/files` | list files; upload (413 over the size cap, 400 for an unknown data class, a bad name or a group you are not in, 422 for a file that cannot be read in full, is another kind of file than its name says, or holds no text or data). Text files are read as UTF-8, UTF-16 with a byte-order mark, or else Windows-1252 (with a warning). A file of the same name is replaced only after the new one has been read in full |
 | `PUT /api/files/{id}` | new content for an uploaded file; its name, sharing and data class stay (422 and nothing changes when it cannot be read) |
 | `PATCH /api/files/{id}`, `DELETE /api/files/{id}` | `{"data_class", "share_groups"}`: the file's whole new access; delete it for everyone. Only an upload's owner or an admin may (403); shipped files never change |
 | `GET /api/kernels`, `POST /api/kernels/{name}/approve`, `.../retire` | kernels |
@@ -364,7 +366,7 @@ Not tested against a real AWS account in this repository's CI unless the AWS sec
 | --- | --- |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | an IAM principal allowed CloudFormation, ECR, ECS, EC2 (describe, security groups), ELB, EFS, IAM role creation for the stack's roles, CloudWatch Logs and SSM |
 | `KHARNESS_ADMIN_TOKEN_SHA256` | from `kharness token` |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | any you use |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` | any you use |
 
 Optional repository variables: `AWS_REGION` (default `eu-central-1`), `KHARNESS_CERTIFICATE_ARN` and `KHARNESS_DOMAIN_NAME` (HTTPS), `KHARNESS_ALLOW_HTTP` (`1` to deploy a trial without a certificate), `KHARNESS_ALLOWED_CIDR` and `KHARNESS_LOG_RETENTION_DAYS`.
 
@@ -376,7 +378,7 @@ Optional repository variables: `AWS_REGION` (default `eu-central-1`), `KHARNESS_
 
 ### Egress
 
-The hosts each CI job reaches are listed at the top of each workflow file. The deployed task reaches: ECR (`api.ecr.<region>.amazonaws.com`, `<account>.dkr.ecr.<region>.amazonaws.com` and its S3 layer storage) and SSM to start, CloudWatch Logs (`logs.<region>.amazonaws.com`), EFS through the mount targets inside the VPC, and the model providers in the config (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com` in `deploy/harness.json`). It needs nothing else.
+The hosts each CI job reaches are listed at the top of each workflow file. The deployed task reaches: ECR (`api.ecr.<region>.amazonaws.com`, `<account>.dkr.ecr.<region>.amazonaws.com` and its S3 layer storage) and SSM to start, CloudWatch Logs (`logs.<region>.amazonaws.com`), EFS through the mount targets inside the VPC, and the model providers in the config (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, `api.deepseek.com` in `deploy/harness.json`). It needs nothing else.
 
 ### Model prices
 
@@ -387,6 +389,8 @@ The shipped configs price each cloud model per million tokens, for the cost figu
 | `claude-sonnet-5-5` | 2.0 | 10.0 | `deploy/harness.json` |
 | `gpt-4.1` | 2.0 | 8.0 | `deploy/harness.json`, `example/harness.json` |
 | `gemini-2.5-pro` | 1.25 | 10.0 | `deploy/harness.json` (prompts up to 200K tokens) |
+| `deepseek-v4-pro` | 1.32 | 3.96 | `deploy/harness.json` (peak-hour price; half of it off-peak) |
+| `deepseek-flash` | 0.3 | 1.2 | `deploy/harness.json` (peak-hour price; half of it off-peak) |
 
 ## Deploying for an enterprise
 

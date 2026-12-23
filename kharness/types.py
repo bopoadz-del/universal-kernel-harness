@@ -31,6 +31,10 @@ class Message:
     # kind that produced it. The same kind of adapter replays it unchanged; any other kind uses content/tool_calls.
     provider_blocks: list[dict[str, Any]] | None = None
     provider_kind: str | None = None
+    # Fields the named provider wants back with this turn whenever it is replayed (its reasoning text): sent only to
+    # that provider, never shown to a user and never sent to another one.
+    provider: str | None = None
+    replay: dict[str, Any] | None = None
 
 
 FINISH_COMPLETE = "complete"
@@ -68,6 +72,11 @@ class ModelResponse:
     finish: str = FINISH_COMPLETE  # that word mapped onto FINISHES by the adapter
     provider_blocks: list[dict[str, Any]] | None = None
     provider_kind: str | None = None
+    replay: dict[str, Any] | None = None  # see Message.replay
+
+    def as_text(self) -> Message:
+        """The assistant turn without its tool calls: what is kept of a reply that was cut off."""
+        return Message("assistant", self.text, provider=self.provider, replay=self.replay)
 
     def as_message(self) -> Message:
         """The assistant turn to put back into the conversation, keeping the provider's own blocks for replay."""
@@ -77,6 +86,8 @@ class ModelResponse:
             list(self.tool_calls),
             provider_blocks=self.provider_blocks,
             provider_kind=self.provider_kind,
+            provider=self.provider,
+            replay=self.replay,
         )
 
 

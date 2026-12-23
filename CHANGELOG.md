@@ -6,6 +6,11 @@
 - An uploaded file can be replaced (`PUT`), shared or reclassified (`PATCH`) and deleted (`DELETE /api/files/{id}`) by
   its owner, from the page or the API, or by an admin through the API.
 
+### Providers
+- DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
+- `models[].request_fields` adds what one model needs to its requests.
+- `providers[].reasoning_field` names the reasoning field a provider demands on every earlier turn; DeepSeek's is set.
+
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.
 - Provider keys and extra headers are refused over plain `http` to a non-loopback host.
@@ -16,10 +21,16 @@
 
 ### Fixed
 - An upload that cannot be read no longer destroys the stored file of the same name: the new file is read in full first.
-- A file that holds no text or no data (another kind of file under a `.csv` or `.txt` name, an empty document) is
-  refused; it used to be stored and read as gibberish. A Windows-1252 or UTF-16 text file is read properly.
+- An upload that is another kind of file under a `.csv`, `.tsv`, `.txt` or `.md` name, or that holds no text or data, is
+  refused; it used to be stored and read as gibberish. Files stored earlier stay listed as they were. A Windows-1252 or
+  UTF-16 text file is read properly.
+- A change to an upload's access is saved before the content changes, so a failed save or a crash never leaves new
+  content readable by someone only the old content was shared with.
 - Sharing an upload with a group you are not in is refused; it used to be dropped without a word.
 - Reading a large upload no longer stops the server from answering other requests.
+- An OpenAI-compatible model that thinks (DeepSeek and others) gets its reasoning back with the turns it wrote; without
+  it the provider refuses the second request of any question that uses a tool.
+- A reply the provider aborted part-way is a failed call, retried or passed to the next model, never an answer.
 - A reply cut off at the token limit, or a refusal, is no longer taken as the final answer.
 - The Anthropic adapter keeps thinking blocks and never sends an empty text block.
 - Shared state is locked against concurrent requests; the per-question time budget reaches provider calls.

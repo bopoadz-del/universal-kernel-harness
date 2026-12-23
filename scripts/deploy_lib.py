@@ -58,9 +58,20 @@ import sys
 import tomllib
 from typing import Any
 
-SECRET_NAMES = ("KHARNESS_ADMIN_TOKEN_SHA256", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY")
+SECRET_NAMES = (
+    "KHARNESS_ADMIN_TOKEN_SHA256",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+)
 # stack parameter that says whether the optional provider key secret is injected
-KEY_FLAGS = {"ANTHROPIC_API_KEY": "AnthropicKey", "OPENAI_API_KEY": "OpenAIKey", "GEMINI_API_KEY": "GeminiKey"}
+KEY_FLAGS = {
+    "ANTHROPIC_API_KEY": "AnthropicKey",
+    "OPENAI_API_KEY": "OpenAIKey",
+    "GEMINI_API_KEY": "GeminiKey",
+    "DEEPSEEK_API_KEY": "DeepSeekKey",
+}
 # resources whose replacement or removal loses data: the state file system and the log history
 STATEFUL_TYPES = frozenset({"AWS::EFS::FileSystem", "AWS::Logs::LogGroup"})
 NO_CHANGES = ("didn't contain changes", "No updates are to be performed")

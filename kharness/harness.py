@@ -28,6 +28,7 @@ from .catalogue import (
     Catalogue,
     CatalogueEntry,
     FileAccess,
+    ParsedFile,
     ParseLimits,
     PermissionsManifest,
     UnreadableFile,
@@ -245,9 +246,12 @@ class Harness:
         with self._lock:
             write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
             write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
-            # a copy, taken in one step: an upload on another thread may add a rule while the file is written
-            write_state(self.state_dir / "permissions.json", "permissions", dict(self.manifest.overlay))
+            self._save_permissions()
             self._save_drafts()
+
+    def _save_permissions(self) -> None:
+        # a copy, taken in one step: an upload on another thread may add a rule while the file is written
+        write_state(self.state_dir / "permissions.json", "permissions", dict(self.manifest.overlay))
 
     def _save_drafts(self) -> None:
         with self._lock:
@@ -339,7 +343,9 @@ class Harness:
         history, classes = self.conversations.context(user.id, conversation_id)
         session = self.session(user, conversation_id)
         result = session.ask(question, history, classes)
-        self.conversations.record(user.id, conversation_id, question, result.answer, session.data_classes())
+        self.conversations.record(
+            user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
+        )
         return result
 
     # ---------- uploads ----------
@@ -367,9 +373,14 @@ class Harness:
     def delete_file(self, user: User, file_id: str) -> CatalogueEntry:
         """Delete an uploaded file for everyone. Only its owner or an admin may; shipped files are never deleted."""
         with self._lock:
-            self._own_upload(user, file_id)
-            e = self.catalogue.remove(file_id)
-            self.save_state()
+            path = self._own_upload(user, file_id).path
+            rule = self.manifest.access_for(path)
+            self._save_rule(path, None)
+            try:
+                e = self.catalogue.remove(file_id)
+            except BaseException:
+                self._save_rule(path, rule)
+                raise
         self.audit.append("file_deleted", {"user": user.id, "path": e.path, "version": e.version, "owner": e.owner})
         return e
 
@@ -384,8 +395,8 @@ class Harness:
                 groups = groups.union(*(u.groups for u in self.settings.users.values()))
             before = {"readers": list(e.readers), "data_class": e.data_class}
             access = FileAccess(e.owner, self._readers(e.owner, groups, share_groups), data_class)
-            e = self.catalogue.set_access(file_id, access)
-            self.save_state()
+            self._save_rule(e.path, access)
+            e = self.catalogue.apply_rule(file_id)
         self.audit.append(
             "file_access_changed",
             {"user": user.id, "path": e.path, "before": before, "readers": e.readers, "data_class": e.data_class},
@@ -423,20 +434,13 @@ class Harness:
     ) -> tuple[CatalogueEntry | None, str | None]:
         """Read an upload, then put it in place of whatever is there; `access` None keeps the current access."""
         record: dict[str, Any] = {"user": user.id, "path": rel}
-        fid = self.catalogue.file_id_for(rel)
         try:
             with self.catalogue.receive(rel, data) as (pf, incoming), self._lock:
-                previous = next(iter(self.catalogue.entries_for([fid])), None)
+                previous = next(iter(self.catalogue.entries_for([pf.file_id])), None)
+                if access is None and previous is None:
+                    raise LookupError("no such file")  # deleted while its replacement was read
                 record["replaces"] = previous.version if previous else None
-                before = self._narrow(previous, access) if previous and access else None
-                try:
-                    entry = self.catalogue.place(rel, pf, incoming, access)
-                except BaseException:
-                    if before:
-                        self.catalogue.set_access(fid, before)
-                        self.save_state()
-                    raise
-                self.save_state()
+                entry = self._swap(rel, pf, incoming, access)
         except UnreadableFile as exc:
             self.catalogue.note_refused(rel, str(exc))
             self.audit.append("file_ingested", {**record, "ok": False, "failure": str(exc)})
@@ -444,22 +448,40 @@ class Harness:
         self.audit.append("file_ingested", {**record, "ok": True, "failure": None, "version": entry.version})
         return entry, None
 
-    def _narrow(self, previous: CatalogueEntry, access: FileAccess) -> FileAccess:
-        """Before new content takes a file's place, save a rule no wider than both its old access and its new one.
+    def _swap(self, rel: str, pf: ParsedFile, incoming: Path, access: FileAccess | None) -> CatalogueEntry:
+        """Put new content in place under `access` (None: the rule it has).
 
-        The file and its rule are two writes: if the second never happens (a crash, a full disk), the new content is
-        then never readable by someone only the old content was shared with. Returns the old access.
+        The content and its rule are two writes, and a crash or a full disk can come between them. So the rule saved
+        first is one that suits the old content and the new: no wider than either access. Only then does the content
+        change, and only then is the rule widened to `access`.
         """
-        old = FileAccess(previous.owner, list(previous.readers), previous.data_class)
-        if old == access:
-            return old
-        self.catalogue.set_access(previous.file_id, strictest([old, access]))
+        old = self.manifest.access_for(rel)
+        access = access or old
+        if old and access:
+            first: FileAccess | None = strictest([old, access])
+        else:  # a stored file without a rule is for admins only, and stays so until the new content is in place
+            first = None if self.catalogue.is_stored(rel) else access
+        self._save_rule(rel, first)
         try:
-            self.save_state()
+            entry = self.catalogue.place(rel, pf, incoming)
         except BaseException:
-            self.catalogue.set_access(previous.file_id, old)
+            if incoming.exists():  # the old content is still in place, so its own rule is the right one
+                self._save_rule(rel, old)
             raise
-        return old
+        if first != access:
+            self._save_rule(rel, access)
+            entry = self.catalogue.apply_rule(entry.file_id)
+        return entry
+
+    def _save_rule(self, rel: str, access: FileAccess | None) -> None:
+        """Change an upload's access rule (None: no rule) on disk and in memory; when it cannot be saved, in neither."""
+        before = self.manifest.access_for(rel)
+        self.manifest.set(rel, access)
+        try:
+            self._save_permissions()
+        except BaseException:
+            self.manifest.set(rel, before)
+            raise
 
     # ---------- formulas ----------
     def stage_formula(self, user_id: str, f: Formula) -> str:
@@ -637,6 +659,7 @@ def build_router(cfg: HarnessConfig, client: httpx.Client | None = None) -> Mode
             api_key_env=p.api_key_env,
             timeout=p.timeout,
             extra_headers=dict(p.extra_headers),
+            reasoning_field=p.reasoning_field,
         )
         for p in cfg.providers
     ]
@@ -652,6 +675,7 @@ def build_router(cfg: HarnessConfig, client: httpx.Client | None = None) -> Mode
             input_cost_per_mtok=m.input_cost_per_mtok,
             output_cost_per_mtok=m.output_cost_per_mtok,
             max_output_tokens=m.max_output_tokens,
+            request_fields=dict(m.request_fields),
         )
         for m in cfg.models
     ]

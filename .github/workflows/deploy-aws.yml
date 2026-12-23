@@ -76,6 +76,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           KHARNESS_STATE_DIR: ${{ runner.temp }}/kstate
           KHARNESS_CERTIFICATE_ARN: ${{ vars.KHARNESS_CERTIFICATE_ARN }}
           KHARNESS_DOMAIN_NAME: ${{ vars.KHARNESS_DOMAIN_NAME }}
@@ -97,7 +98,7 @@ jobs:
           # rollback reuses the secrets already in SSM; plan and apply write them
           if [ "$MODE" != rollback ]; then
             [ -n "$KHARNESS_ADMIN_TOKEN_SHA256" ] || missing="$missing KHARNESS_ADMIN_TOKEN_SHA256"
-            [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY" ] || missing="$missing (a provider key)"
+            [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$GEMINI_API_KEY$DEEPSEEK_API_KEY" ] || missing="$missing (a provider key)"
           fi
           if [ -n "$missing" ]; then echo "::error::missing secrets:$missing"; exit 1; fi
           case "$MODE" in
