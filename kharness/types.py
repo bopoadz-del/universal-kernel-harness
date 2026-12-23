@@ -115,5 +115,9 @@ class ProviderError(Exception):
         return self.kind in {"rate_limit", "timeout", "server", "network"}
 
 
+class NotAllowedError(Exception):
+    """This user may see the thing but not change it."""
+
+
 class PolicyError(Exception):
     """Raised when a request would break an enterprise policy (residency, permissions, scope)."""

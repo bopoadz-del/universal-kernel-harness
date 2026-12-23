@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import fnmatch
 import hashlib
@@ -11,7 +12,8 @@ import os
 import re
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -265,7 +267,7 @@ class PermissionsManifest:
             return None
         if len(winners) == 1:
             return FileAccess(**winners[0])
-        return _strictest([FileAccess(**w) for w in winners])
+        return strictest([FileAccess(**w) for w in winners])
 
     def set(self, rel_path: str, access: FileAccess) -> None:
         """Record a run-time rule (an upload). It goes to the overlay; shipped rules are never rewritten."""
@@ -276,7 +278,7 @@ class PermissionsManifest:
         self.overlay.pop(rel_path, None)
 
 
-def _strictest(rules: list[FileAccess]) -> FileAccess:
+def strictest(rules: list[FileAccess]) -> FileAccess:
     """Tied rules combined: readers every rule allows ("*" allows everyone), the highest data class, and the owner
     of the most restrictive rule (highest data class, then fewest readers)."""
     limited = [set(r.readers) for r in rules if "*" not in r.readers]
@@ -319,8 +321,9 @@ def parse_file(path: Path, file_id: str, version: str, limits: ParseLimits | Non
     pf = ParsedFile(file_id=file_id, path=str(path), version=version, kind=ext.lstrip("."))
     base = f"{file_id}@{version[:8]}"
     if ext in (".csv", ".tsv"):
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
-        rows = list(csv.reader(io.StringIO(text), delimiter="\t" if ext == ".tsv" else ","))
+        rows = list(csv.reader(io.StringIO(_text(path, pf)), delimiter="\t" if ext == ".tsv" else ","))
+        if not any(cell.strip() for row in rows for cell in row):
+            raise ValueError("the file is empty")
         pf.tables.append(_table("Sheet1", rows, base))
     elif ext in (".xlsx", ".xlsm"):
         import openpyxl
@@ -344,9 +347,11 @@ def parse_file(path: Path, file_id: str, version: str, limits: ParseLimits | Non
                 pf.tables.append(_table(ws.title, sheet_rows, base, formats))
         wb.close()
     elif ext in (".txt", ".md"):
-        _paragraphs(pf, path.read_text(encoding="utf-8", errors="replace"), base, "p")
+        _paragraphs(pf, _text(path, pf), base, "p")
     elif ext == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if data in (None, [], {}, ""):
+            raise ValueError("the file is empty")
         if isinstance(data, list) and data and all(isinstance(r, dict) for r in data):
             cols = list(dict.fromkeys(k for r in data for k in r))
             pf.tables.append(_table("records", [cols] + [[r.get(c) for c in cols] for r in data], base))
@@ -369,7 +374,30 @@ def parse_file(path: Path, file_id: str, version: str, limits: ParseLimits | Non
             pf.warnings.append(f"no text layer on page(s) {pages}: scanned pages are not read, so they hold no sources")
     else:
         raise ValueError(f"unsupported file type {ext}")
+    if not pf.tables and not pf.paragraphs and not pf.warnings:
+        raise ValueError("the file is empty")
     return pf
+
+
+def _text(path: Path, pf: ParsedFile) -> str:
+    """The text of a CSV, TSV, TXT or MD file: UTF-8, or UTF-16 with its byte-order mark, or Windows-1252.
+
+    Bytes that are no text at all (another kind of file under this name) are refused, never read as gibberish.
+    """
+    data = path.read_bytes()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = data.decode("utf-16")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("cp1252")
+            if re.search(r"[\x00-\x08\x0e-\x19\x1b-\x1f]", text):  # a picture or a compressed file, not a sentence
+                raise ValueError("the file is not text") from None
+            pf.warnings.append("not saved as UTF-8: read as Windows-1252, so check names with accents or other scripts")
+    if "\0" in text:
+        raise ValueError("the file is not text")
+    return text
 
 
 def _check_archive(path: Path, limits: ParseLimits) -> None:
@@ -395,8 +423,6 @@ def is_percent_format(number_format: object) -> bool:
 
 
 def _table(sheet: str, rows: list[list], base: str, formats: list[list[bool]] | None = None) -> Table:
-    if not rows:
-        raise ValueError("the file is empty")
     header = [str(c) if c is not None else _col_letter(i) for i, c in enumerate(rows[0])]
     out = []
     for r_i, row in enumerate(rows[1:], start=2):
@@ -517,15 +543,14 @@ class Catalogue:
         self.entries[fid] = entry
         return entry
 
-    def store(self, rel: str, data: bytes, access: FileAccess | None) -> CatalogueEntry:
-        """Store an upload at `rel`: read in full first, and only then put in place of whatever is there.
+    @contextmanager
+    def receive(self, rel: str, data: bytes) -> Iterator[tuple[ParsedFile, Path]]:
+        """Read an upload for `rel` in full, beside the stored files and before anything there changes.
 
-        The bytes go to a hidden file beside the target and are parsed there, so a file that cannot be read raises
-        and leaves the stored file, its entry and its access rule exactly as they were. With no `access`, the file
-        there keeps its own (as it is when the new content goes in); LookupError when it has gone by then.
+        Yields what was parsed and the hidden file holding the bytes, for `place` to put in position. A file that
+        cannot be read raises UnreadableFile, with the stored file, its entry and its access rule as they were.
         """
-        prefix, _, below = rel.partition("/")
-        dest = self.extra_roots[prefix] / below
+        dest = self._upload_path(rel)
         if dest.suffix.lower() not in SUPPORTED:
             raise UnreadableFile(f"unsupported file type {dest.suffix or '(none)'}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -540,23 +565,37 @@ class Catalogue:
             except Exception as exc:  # any parser failure: the upload is refused, and the reason given
                 raise UnreadableFile(f"parse failed: {exc}") from exc
             pf.path = str(dest)
-            with self.lock:  # the file, its rule and its entry change together for every reader
-                if access is None:
-                    access = self.manifest.access_for(rel)
-                    if access is None:
-                        raise LookupError("no such file")
-                os.replace(incoming, dest)
-                self.manifest.set(rel, access)
-                self.unmatched.discard(rel)
-                return self._admit(rel, pf, access)
+            yield pf, incoming
         finally:
             incoming.unlink(missing_ok=True)
+
+    def place(self, rel: str, pf: ParsedFile, incoming: Path, access: FileAccess | None) -> CatalogueEntry:
+        """Put a received file in position, under `access`, or under the rule the file there has now when None.
+
+        The file, its rule and its entry change together for every reader. LookupError when there is no `access` and
+        the file has been deleted meanwhile.
+        """
+        with self.lock:
+            if access is None and pf.file_id not in self.entries:
+                raise LookupError("no such file")
+            os.replace(incoming, self._upload_path(rel))
+            if access is not None:
+                self.manifest.set(rel, access)
+            else:  # the access it is listed with, which a file whose rule was lost has too (admins only)
+                now = self.entries[pf.file_id]
+                access = FileAccess(now.owner, list(now.readers), now.data_class)
+            return self._admit(rel, pf, access)
+
+    def _upload_path(self, rel: str) -> Path:
+        prefix, _, below = rel.partition("/")
+        return self.extra_roots[prefix] / below
 
     def set_access(self, file_id: str, access: FileAccess) -> CatalogueEntry:
         """Change who may read an uploaded file, and its data class."""
         with self.lock:
             entry = self.entries[file_id]
             self.manifest.set(entry.path, access)
+            self.unmatched.discard(entry.path)
             self._apply_access(file_id, access)
             return entry
 
@@ -564,9 +603,9 @@ class Catalogue:
         """Delete an uploaded file: the file itself, its parsed copy, its entry and its access rule."""
         with self.lock:
             entry = self.entries[file_id]
-            prefix, _, below = entry.path.partition("/")
-            (self.extra_roots[prefix] / below).unlink(missing_ok=True)
+            self._upload_path(entry.path).unlink(missing_ok=True)
             self.manifest.drop(entry.path)
+            self.unmatched.discard(entry.path)
             self.parsed.pop(file_id, None)
             return self.entries.pop(file_id)
 

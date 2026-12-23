@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import threading
+import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -30,6 +31,7 @@ from .catalogue import (
     ParseLimits,
     PermissionsManifest,
     UnreadableFile,
+    strictest,
 )
 from .config import (
     ConfigError,
@@ -48,10 +50,25 @@ from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .router import ModelProfile, ModelRouter
 from .state import read_state, write_state
-from .types import PolicyError
+from .types import NotAllowedError, PolicyError
 
 log = logging.getLogger("kharness")
 MAX_FILENAME_BYTES = 200  # leaves room under the usual 255-byte limit of a file system
+
+
+def _unprintable(char: str) -> bool:
+    """A character no file name should hold: control characters, line breaks, and marks that reorder what is shown."""
+    return unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or unicodedata.bidirectional(char) in (
+        "LRE",
+        "RLE",
+        "LRO",
+        "RLO",
+        "PDF",
+        "LRI",
+        "RLI",
+        "FSI",
+        "PDI",
+    )
 
 
 @dataclass
@@ -228,9 +245,8 @@ class Harness:
         with self._lock:
             write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
             write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
-            with self.catalogue.lock:  # an upload on another thread may be changing the rules
-                overlay = dict(self.manifest.overlay)
-            write_state(self.state_dir / "permissions.json", "permissions", overlay)
+            # a copy, taken in one step: an upload on another thread may add a rule while the file is written
+            write_state(self.state_dir / "permissions.json", "permissions", dict(self.manifest.overlay))
             self._save_drafts()
 
     def _save_drafts(self) -> None:
@@ -336,7 +352,7 @@ class Harness:
         """
         self._check_size(data)
         safe = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
-        if not safe or safe.startswith(".") or not safe.isprintable():
+        if not safe or safe.startswith(".") or any(_unprintable(c) for c in safe):
             raise ValueError("bad file name")
         if len(safe.encode()) > MAX_FILENAME_BYTES:
             raise ValueError(f"the file name is longer than {MAX_FILENAME_BYTES} bytes")
@@ -388,7 +404,7 @@ class Harness:
         ):
             raise LookupError("no such file")
         if not self.may_change(user, entry):
-            raise PermissionError("only the owner of an uploaded file, or an admin, can change it")
+            raise NotAllowedError("only the owner of an uploaded file, or an admin, can change it")
         return entry
 
     @staticmethod
@@ -405,17 +421,45 @@ class Harness:
     def _store(
         self, user: User, rel: str, data: bytes, access: FileAccess | None
     ) -> tuple[CatalogueEntry | None, str | None]:
-        previous = next(iter(self.catalogue.entries_for([self.catalogue.file_id_for(rel)])), None)
-        record = {"user": user.id, "path": rel, "replaces": previous.version if previous else None}
+        """Read an upload, then put it in place of whatever is there; `access` None keeps the current access."""
+        record: dict[str, Any] = {"user": user.id, "path": rel}
+        fid = self.catalogue.file_id_for(rel)
         try:
-            entry = self.catalogue.store(rel, data, access)
+            with self.catalogue.receive(rel, data) as (pf, incoming), self._lock:
+                previous = next(iter(self.catalogue.entries_for([fid])), None)
+                record["replaces"] = previous.version if previous else None
+                before = self._narrow(previous, access) if previous and access else None
+                try:
+                    entry = self.catalogue.place(rel, pf, incoming, access)
+                except BaseException:
+                    if before:
+                        self.catalogue.set_access(fid, before)
+                        self.save_state()
+                    raise
+                self.save_state()
         except UnreadableFile as exc:
             self.catalogue.note_refused(rel, str(exc))
             self.audit.append("file_ingested", {**record, "ok": False, "failure": str(exc)})
             return None, str(exc)
-        self.save_state()
         self.audit.append("file_ingested", {**record, "ok": True, "failure": None, "version": entry.version})
         return entry, None
+
+    def _narrow(self, previous: CatalogueEntry, access: FileAccess) -> FileAccess:
+        """Before new content takes a file's place, save a rule no wider than both its old access and its new one.
+
+        The file and its rule are two writes: if the second never happens (a crash, a full disk), the new content is
+        then never readable by someone only the old content was shared with. Returns the old access.
+        """
+        old = FileAccess(previous.owner, list(previous.readers), previous.data_class)
+        if old == access:
+            return old
+        self.catalogue.set_access(previous.file_id, strictest([old, access]))
+        try:
+            self.save_state()
+        except BaseException:
+            self.catalogue.set_access(previous.file_id, old)
+            raise
+        return old
 
     # ---------- formulas ----------
     def stage_formula(self, user_id: str, f: Formula) -> str:

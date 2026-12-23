@@ -4,7 +4,7 @@
 
 ### Added
 - An uploaded file can be replaced (`PUT`), shared or reclassified (`PATCH`) and deleted (`DELETE /api/files/{id}`) by
-  its owner or an admin, from the API and the page.
+  its owner, from the page or the API, or by an admin through the API.
 
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.
@@ -16,6 +16,8 @@
 
 ### Fixed
 - An upload that cannot be read no longer destroys the stored file of the same name: the new file is read in full first.
+- A file that holds no text or no data (another kind of file under a `.csv` or `.txt` name, an empty document) is
+  refused; it used to be stored and read as gibberish. A Windows-1252 or UTF-16 text file is read properly.
 - Sharing an upload with a group you are not in is refused; it used to be dropped without a word.
 - Reading a large upload no longer stops the server from answering other requests.
 - A reply cut off at the token limit, or a refusal, is no longer taken as the final answer.

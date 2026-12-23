@@ -27,7 +27,7 @@ from .drawings import DrawingError, VisionNotConfigured, read_catalogue_drawing
 from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
-from .types import PolicyError, ProviderError
+from .types import NotAllowedError, PolicyError, ProviderError
 
 UI = Path(__file__).parent / "ui" / "index.html"
 log = logging.getLogger("kharness.api")
@@ -97,7 +97,7 @@ def file_errors() -> Iterator[None]:
         yield
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from None
-    except PermissionError as exc:
+    except NotAllowedError as exc:
         raise HTTPException(403, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
