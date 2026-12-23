@@ -20,13 +20,15 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .catalogue import CatalogueEntry
+from .config import Name
 from .drawings import DrawingError, VisionNotConfigured, read_catalogue_drawing
 from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
+from .people import PeopleError
 from .types import NotAllowedError, PolicyError, ProviderError
 
 UI = Path(__file__).parent / "ui" / "index.html"
@@ -101,6 +103,28 @@ def file_errors() -> Iterator[None]:
         raise HTTPException(403, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+
+
+class NewUserBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Name
+    name: Annotated[str, Field(max_length=200)] = ""
+    groups: list[Name] = Field(default_factory=list)
+    admin: bool = False
+    expires: str | None = None  # when the first token stops working (ISO 8601 with an offset)
+
+
+class UserChangeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Annotated[str, Field(max_length=200)] | None = None
+    groups: list[Name] | None = None
+    admin: bool | None = None
+    disabled: bool | None = None
+
+
+class TokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expires: str | None = None
 
 
 class ReviewBody(BaseModel):
@@ -452,6 +476,49 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.get("/api/audit")
     def audit(u: User = Depends(user)) -> list[dict]:
         return harness.audit.tail(30, None if u.admin else u.id)
+
+    @contextmanager
+    def people_errors() -> Iterator[None]:
+        try:
+            yield
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(404, f"no such person or token: {exc.args[0]}") from None
+        except PeopleError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/admin/users")
+    def users(_: User = Depends(admin)) -> list[dict]:
+        return harness.people.view()
+
+    @app.post("/api/admin/users")
+    def add_user(body: NewUserBody, u: User = Depends(admin)) -> dict:
+        """Add a person. The answer holds their first token, which is shown here once and cannot be read again."""
+        with people_errors():
+            token, token_id = harness.people.add(u, body.id, body.name, body.groups, body.admin, body.expires)
+        return {"id": body.id, "token": token, "token_id": token_id}
+
+    @app.patch("/api/admin/users/{person}")
+    def change_user(person: str, body: UserChangeBody, u: User = Depends(admin)) -> dict:
+        changes = body.model_dump(exclude_none=True)
+        with people_errors():
+            harness.people.change(u, person, **changes)
+        return {"id": person, "changed": sorted(changes)}
+
+    @app.post("/api/admin/users/{person}/tokens")
+    def issue_token(person: str, body: TokenBody, u: User = Depends(admin)) -> dict:
+        with people_errors():
+            token, token_id = harness.people.issue_token(u, person, body.expires)
+        return {"id": person, "token": token, "token_id": token_id}
+
+    @app.delete("/api/admin/users/{person}/tokens/{token_id}")
+    def revoke_token(person: str, token_id: str, u: User = Depends(admin)) -> dict:
+        with people_errors():
+            harness.people.revoke_token(u, person, token_id)
+        return {"id": person, "revoked": token_id}
 
     @app.get("/api/admin/status")
     def admin_status(u: User = Depends(admin)) -> dict:

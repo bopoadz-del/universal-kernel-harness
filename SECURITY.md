@@ -24,14 +24,15 @@ suspected vulnerability privately to the repository owner, not in a public issue
 | A signed-in user without rights to a file | per-file readers in `permissions.json`, checked when a tool reads and again at the exit check |
 | A model provider not cleared for a data class | router filters models by data class, including classes from earlier turns of the conversation |
 | A prompt-injected or misbehaving model | tool arguments are schema-validated; formulas run in a restricted AST interpreter with magnitude, exponent, depth and time caps; grep has a regex time budget; a reply cut off at the token limit is never acted on |
-| An anonymous caller | bearer tokens (SHA-256 hashes in config, compared in constant time, optional expiry); health and readiness give details only to a signed-in caller |
+| An anonymous caller | bearer tokens (only their SHA-256 hashes are kept, compared in constant time, optional expiry); health and readiness give details only to a signed-in caller |
 | A hostile upload | size cap, and caps on spreadsheet cells, PDF pages and unzipped bytes; a file over a cap is refused, not read in part |
 | A browser attacker | Content-Security-Policy with hashed inline blocks, no framing, `nosniff`, `no-referrer`, HSTS over HTTPS |
 | A network observer | provider keys are sent only over `https` (or to a loopback host); the AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; the load balancer accepts traffic only from `KHARNESS_ALLOWED_CIDR` |
 
 ## Known limits
 
-- Users and tokens live in the config file; there is no single sign-on.
+- Sign-in is by bearer token; there is no single sign-on. Users come from the config and from an admin's changes in
+  `users.json` in the state directory. Whoever can write to that directory can let themselves in.
 - One task serves the deployment; state is on one EFS file system.
 - The deploy uses AWS access keys held as repository secrets. Scope them to the deploy role and rotate them.
 - Nothing in CI runs against a real AWS account or real model keys unless those secrets are set.

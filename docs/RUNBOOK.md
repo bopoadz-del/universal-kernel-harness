@@ -34,6 +34,8 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
 
 ## Tokens
 
-- Issue: `kharness token` prints a token and its hash. Add the hash under the user's `tokens` with an `expires`,
-  deploy, hand over the token, then remove the old hash.
-- Revoke: remove the hash from the config and deploy.
+- Issue, revoke, disable a person: in the page's People block as an admin, or `/api/admin/users` (README, People and
+  tokens). It counts at once.
+- The first admin's token comes from the config: `kharness token` prints a token and its hash. To rotate it there, add
+  the new hash under the user's `tokens` with an `expires`, deploy, hand over the token, then remove the old hash.
+- Unreadable `users.json`: the process refuses to start. Restore it from backup; it is never reset by itself.
