@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
@@ -308,33 +309,64 @@ class Harness:
         return None
 
     def ask(self, user: User, question: str, conversation_id: str) -> TurnResult:
+        """Answer the next question of a chat, and keep the turn unless its user ends the chat meanwhile."""
+        self._check_question(question)
+        with self.conversations.asking(user.id, conversation_id) as asking:
+            permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+            history, classes, files = self.conversations.context(user.id, conversation_id, permitted)
+            session = self.session(user, conversation_id)
+            result = session.ask(question, history, classes, files)
+            shown = {k: v for k, v in asdict(result).items() if k != "answer"}
+            # the tools' own replies are the files' content at length: the page does not show them, so they are not kept
+            shown["trace"] = [{k: t[k] for k in ("tool", "arguments", "ok")} for t in result.trace]
+            self.conversations.record(
+                user.id,
+                conversation_id,
+                question,
+                result.answer,
+                session.data_classes(),
+                session.reply,
+                session.files(),
+                shown,
+                asking,
+            )
+        return result
+
+    def ask_once(self, user: User, question: str) -> TurnResult:
+        """Answer one question on its own: no earlier turn is shown to the model, and no chat is kept."""
+        self._check_question(question)
+        conversation_id = f"once-{secrets.token_hex(8)}"
+        try:
+            return self.session(user, conversation_id).ask(question)
+        finally:
+            self._conversation_dropped(user.id, conversation_id)
+
+    def _check_question(self, question: str) -> None:
         if not question.strip():
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
-        history, classes, files = self.conversations.context(user.id, conversation_id, permitted)
-        session = self.session(user, conversation_id)
-        result = session.ask(question, history, classes, files)
-        shown = {k: v for k, v in asdict(result).items() if k != "answer"}
-        # the tools' own replies are the files' content at length: the page does not show them, so they are not kept
-        shown["trace"] = [{k: t[k] for k in ("tool", "arguments", "ok")} for t in result.trace]
-        self.conversations.record(
-            user.id,
-            conversation_id,
-            question,
-            result.answer,
-            session.data_classes(),
-            session.reply,
-            session.files(),
-            shown,
-        )
-        return result
 
     def transcript(self, user: User, conversation_id: str) -> dict[str, Any] | None:
         """One of the user's conversations as they saw it, without the answers whose files they may no longer read."""
         permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
         return self.conversations.transcript(user.id, conversation_id, permitted)
+
+    def audit_view(self, user: User, n: int = 30) -> list[dict]:
+        """The newest audit entries: everyone's for an admin, a user's own otherwise.
+
+        A user who may no longer read a file behind an answer sees that they asked, not what the files said.
+        """
+        if user.admin:
+            return self.audit.tail(n)
+        permitted = self.catalogue.permitted(user.id, user.groups)
+        out = []
+        for e in self.audit.tail(n, user.id):
+            r = e["record"]
+            if e["kind"] == "answer" and not set(r.get("files_behind", r["files_read"])) <= permitted:
+                e = e | {"record": {"user": r["user"], "question": r["question"], "hidden": True}}
+            out.append(e)
+        return out
 
     # ---------- uploads ----------
     def upload(

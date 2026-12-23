@@ -713,6 +713,7 @@ class Session:
             "tool_calls": self.trace,
             "formula_calls": [asdict(self.call_records[c]) for c in sorted(self.call_records)],
             "files_read": sorted(self.sandbox.evidence.files),
+            "files_behind": sorted(self.files()),
             "sources": checked.sources,
             "removed": checked.removed,
             "models": self.models,

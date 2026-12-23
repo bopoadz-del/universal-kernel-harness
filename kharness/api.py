@@ -407,7 +407,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
 
     @app.get("/api/audit")
     def audit(u: User = Depends(user)) -> list[dict]:
-        return harness.audit.tail(30, None if u.admin else u.id)
+        return harness.audit_view(u)
 
     @app.get("/api/admin/status")
     def admin_status(u: User = Depends(admin)) -> dict:

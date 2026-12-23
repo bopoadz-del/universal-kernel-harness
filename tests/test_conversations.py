@@ -5,7 +5,9 @@ import os
 import stat
 
 import pytest
+from pydantic import ValidationError
 
+from kharness.config import LimitsSpec
 from kharness.harness import Limits
 from kharness.history import ConversationStore
 from kharness.types import Message
@@ -177,7 +179,15 @@ def test_a_line_cut_short_by_a_crash_costs_that_turn_only(tmp_path, cut, caplog)
 
 
 @pytest.mark.parametrize(
-    "header", [b"", b"{broken\n", b"[]\n", b'{"user": "v", "conversation": "c", "title": "t"}\n', b"\xff\n"]
+    "header",
+    [
+        b"",
+        b"{broken\n",
+        b"[]\n",
+        b'{"user": "v", "conversation": "c", "title": "t"}\n',
+        b"\xff\n",
+        b'{"schema_version": 2, "user": "u", "conversation": "d", "title": "t"}\n',
+    ],
 )
 def test_a_file_that_is_no_conversation_is_moved_aside_and_the_rest_load(tmp_path, header):
     s, _ = store(tmp_path)
@@ -241,3 +251,149 @@ def test_a_reply_keeps_its_provider(tmp_path):
     s.record("u", "c", "q", "a", set(), Message("assistant", "raw", provider="p", replay={"reasoning": "r"}))
     got = store(tmp_path)[0].history("u", "c")[1]
     assert (got.content, got.provider, got.replay) == ("a", "p", {"reasoning": "r"})
+
+
+# ---------- which files stand behind an answer ----------
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("read_rows", {"where": {"region": "Mars"}}),
+        ("read_rows", {"limit": 0}),
+        ("read_rows", {"columns": ["no such column"]}),
+        ("grep", {"pattern": "Mars"}),
+        ("grep", {"pattern": "North"}),
+    ],
+)
+def test_a_file_the_model_opened_counts_even_when_it_gave_no_cell(deployment, tool, arguments):
+    c, h, _ = client(deployment)
+    fid = h.catalogue.file_id_for("finance/sales.csv")
+    named = {"file_ids": [fid]} if tool == "grep" else {"file_id": fid}
+    c, h, main = client(deployment, [SCOPE, [(tool, arguments | named)], "It has no such thing.", SCOPE, "Yes."])
+    ask(c, "What is in the sales sheet?")
+    h.settings.users["sara"].groups.clear()
+    assert [t["hidden"] for t in turns(c)] == [True] and "answer" not in turns(c)[0]
+    ask(c, "And?")
+    assert sent(main) == ["And?"]
+
+
+@pytest.mark.parametrize(("pattern", "hidden"), [("Mars", False), ("North", True)])
+def test_a_search_over_everything_rests_on_the_files_it_found_something_in(deployment, pattern, hidden):
+    c, h, _ = client(deployment, [SCOPE, [("grep", {"pattern": pattern})], "Searched."])
+    ask(c, "Search.")
+    h.settings.users["sara"].groups.clear()
+    assert [t["hidden"] for t in turns(c)] == [hidden]
+
+
+@pytest.mark.parametrize("older_record", [False, True])
+def test_the_users_own_audit_view_hides_what_the_chat_hides(deployment, monkeypatch, older_record):
+    c, h, _ = client(deployment, margin_script())
+    answered = ask(c, QUESTION)
+
+    def answers(who):
+        return [e["record"] for e in c.get("/api/audit", headers=who).json() if e["kind"] == "answer"]
+
+    if older_record:  # written before the files behind an answer were in the log
+        tail = h.audit.tail
+        monkeypatch.setattr(
+            h.audit,
+            "tail",
+            lambda *a: [
+                e | {"record": {k: v for k, v in e["record"].items() if k != "files_behind"}} for e in tail(*a)
+            ],
+        )
+    assert [r["answer"] for r in answers(SARA)] == [answered["answer"]]
+    h.settings.users["sara"].groups.clear()
+    assert answers(SARA) == [{"user": "sara", "question": QUESTION, "hidden": True}]
+    assert [r["answer"] for r in answers(OMAR)] == [answered["answer"]]  # the admin's log is whole
+
+
+def test_the_audit_names_the_files_behind_the_turns_an_answer_was_written_from(deployment):
+    c, h, _ = client(deployment, [*margin_script(), SCOPE, "As above."])
+    ask(c, QUESTION)
+    ask(c, "Say it again.")
+    fid = h.catalogue.file_id_for("finance/sales.csv")
+    first, second = [e["record"] for e in h.audit.tail(10) if e["kind"] == "answer"]
+    assert fid in first["files_read"] and fid in first["files_behind"]
+    assert second["files_read"] == [] and fid in second["files_behind"]
+    h.settings.users["sara"].groups.clear()
+    assert [r["hidden"] for r in (e["record"] for e in c.get("/api/audit", headers=SARA).json())] == [True, True]
+
+
+# ---------- ending a chat while an answer is on its way ----------
+NOTE = ("save_note", {"scope": "chat", "type": "user_correction", "content": {"correction": "North is a region"}})
+
+
+@pytest.mark.parametrize(("earlier", "fails"), [(0, False), (1, False), (1, True)])
+def test_a_chat_deleted_during_an_answer_stays_deleted(deployment, monkeypatch, earlier, fails):
+    c, h, _ = client(deployment, [*[SCOPE, "One."] * earlier, SCOPE, [NOTE], "Noted.", SCOPE, "Three."])
+    for _ in range(earlier):
+        ask(c, "first")
+    sara, session = h.settings.users["sara"], h.session
+
+    def ended_meanwhile(user, chat):
+        s = session(user, chat)
+        h.end_conversation(user, chat)
+        if fails:
+            finish = s._finish
+            monkeypatch.setattr(s, "_finish", lambda *a, **k: (finish(*a, **k), 1 / 0))
+        return s
+
+    monkeypatch.setattr(h, "session", ended_meanwhile)
+    if fails:
+        with pytest.raises(ZeroDivisionError):
+            h.ask(sara, "second", "c1")
+    else:
+        assert h.ask(sara, "second", "c1").answer == "Noted."
+    assert h.conversations.listing("sara") == [] and not list(h.conversations.folder.glob("*"))
+    assert h.notes("sara", "c1", ("chat",)) == [] and h.conversations._asking == {}
+    monkeypatch.setattr(h, "session", session)
+    if not fails:
+        h.ask(sara, "third", "c1")  # the same id starts anew
+        assert [t["question"] for t in h.transcript(sara, "c1")["turns"]] == ["third"]
+
+
+def test_a_chat_begun_again_during_an_older_answer_keeps_its_own_turn(tmp_path):
+    dropped = []
+    s, _ = store(tmp_path, on_drop=lambda *who: dropped.append(who))
+    with s.asking("u", "c") as old:
+        s.end("u", "c")
+        with s.asking("u", "c") as new:
+            s.record("u", "c", "new", "a", (), asking=new)
+        s.record("u", "c", "old", "a", (), asking=old)
+    assert [t["question"] for t in s.transcript("u", "c", set())["turns"]] == ["new"] and dropped == [("u", "c")]
+
+
+# ---------- what a restart and the config do ----------
+def test_chats_keep_their_order_and_the_oldest_still_goes_first_after_a_restart(tmp_path):
+    s, now = store(tmp_path, max_conversations=3)
+    for at, chat in enumerate(["b", "c", "a", "b"]):
+        now[0] = 1000.0 + at
+        s.record("u", chat, "q", "a", ())
+    s, now = store(tmp_path, max_conversations=3)
+    assert [x["id"] for x in s.listing("u")] == ["b", "a", "c"]
+    s.record("u", "d", "q", "a", ())
+    assert {x["id"] for x in s.listing("u")} == {"d", "b", "a"}
+
+
+def test_a_chat_that_ran_out_while_the_server_was_down_takes_its_notes_along(deployment):
+    c, h, _ = client(deployment, [SCOPE, [NOTE], "Noted."])
+    ask(c, "Note it.")
+    assert len(h.notes("sara", "c1", ("chat",))) == 1
+    os.utime(next(h.conversations.folder.iterdir()), (1000, 1000))
+    _, h, _ = client(deployment)
+    assert not list(h.conversations.folder.iterdir()) and h.notebook.notes("sara", "c1", ("chat",)) == []
+
+
+def test_fewer_saved_turns_after_a_restart_show_the_newest(tmp_path):
+    s, _ = store(tmp_path, max_turns=1)
+    for q in ("one", "two", "three"):
+        s.record("u", "c", q, "a", ())
+    s, _ = store(tmp_path, max_turns=1, max_saved_turns=2)
+    assert [t["question"] for t in s.transcript("u", "c", set())["turns"]] == ["two", "three"]
+
+
+@pytest.mark.parametrize(("field", "most"), [("max_saved_turns", 2000), ("conversation_ttl_seconds", 365 * 86_400)])
+def test_the_chat_limits_have_a_ceiling(field, most):
+    assert getattr(LimitsSpec(**{field: most}), field) == most
+    with pytest.raises(ValidationError):
+        LimitsSpec(**{field: most + 1})

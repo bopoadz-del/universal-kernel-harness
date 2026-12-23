@@ -251,11 +251,16 @@ def test_config_budgets_reach_the_harness(tmp_path, deployment):
         write_cfg(
             tmp_path,
             deployment,
-            limits={"max_history_turns": 2, "max_conversations_per_user": 3, "conversation_ttl_seconds": 60},
+            limits={
+                "max_history_turns": 2,
+                "max_conversations_per_user": 3,
+                "conversation_ttl_seconds": 60,
+                "max_saved_turns": 7,
+            },
         )
     )
     store = h.conversations
-    assert (store.max_turns, store.max_conversations, store.ttl_seconds) == (2, 3, 60)
+    assert (store.max_turns, store.max_conversations, store.ttl_seconds, store.max_saved_turns) == (2, 3, 60, 7)
 
 
 # ---------------------------------------------------------------- provider failures

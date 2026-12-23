@@ -18,7 +18,8 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Set
+from collections.abc import Callable, Iterable, Iterator, Set
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,8 +60,16 @@ class Turn:
     @staticmethod
     def from_line(line: str) -> Turn:
         d = json.loads(line)
-        known = {k: d[k] for k in Turn.__dataclass_fields__ if k in d}
-        return Turn(**(known | {"data_classes": frozenset(d["data_classes"]), "files": frozenset(d["files"])}))
+        known: dict[str, Any] = {k: d[k] for k in Turn.__dataclass_fields__ if k in d}
+        known |= {"data_classes": frozenset(d["data_classes"]), "files": frozenset(d["files"])}
+        return Turn(**known)
+
+
+@dataclass(eq=False)
+class Asking:
+    """A question being answered, from before its history is read until its turn is recorded."""
+
+    ended: bool = False  # its user ended the conversation meanwhile
 
 
 @dataclass
@@ -78,7 +87,7 @@ class ConversationStore:
     - its user can read back the last ``max_saved_turns``; older turns drop,
     - each user keeps at most ``max_conversations`` conversations (the least recently used one is evicted),
     - a conversation idle for longer than ``ttl_seconds`` is dropped the next time the store is touched,
-    - ``end`` drops a conversation when its user ends it.
+    - ``end`` drops a conversation when its user ends it, and a turn still being answered then is not kept.
 
     ``on_drop(user_id, conversation_id)`` is called for every conversation that ends (expired, evicted or ended), so
     what lives only as long as the conversation (its chat notebook) goes with it.
@@ -106,6 +115,7 @@ class ConversationStore:
         self.clock = clock
         self.on_drop = on_drop
         self._users: dict[str, OrderedDict[str, _Chat]] = {}
+        self._asking: dict[tuple[str, str], list[Asking]] = {}
         self._lock = threading.Lock()
         self._load_index()
 
@@ -122,6 +132,8 @@ class ConversationStore:
                 with path.open("rb") as fh:
                     head = json.loads(fh.readline())
                     user, conversation, title = head["user"], head["conversation"], str(head["title"])
+                    if head["schema_version"] != SCHEMA_VERSION:
+                        raise ValueError(f"written by another release (schema {head['schema_version']!r})")
                     turns = sum(1 for _ in fh)
                 if path != self._path(user, conversation):
                     raise ValueError("the header does not belong to this file")
@@ -220,6 +232,23 @@ class ConversationStore:
             )
         return {"id": conversation_id, "title": chat.title, "turns": out}
 
+    @contextmanager
+    def asking(self, user_id: str, conversation_id: str) -> Iterator[Asking]:
+        """Held while a question is answered, so that `end` can tell the turn not to be kept (see `record`), and what
+        the turn left behind after that goes too."""
+        key, asking = (user_id, conversation_id), Asking()
+        with self._lock:
+            self._asking.setdefault(key, []).append(asking)
+        try:
+            yield asking
+        finally:
+            with self._lock:
+                self._asking[key].remove(asking)
+                if not self._asking[key]:
+                    del self._asking[key]
+                    if asking.ended and conversation_id not in self._users.get(user_id, ()):
+                        self._dropped(user_id, conversation_id, None)
+
     def record(
         self,
         user_id: str,
@@ -230,11 +259,17 @@ class ConversationStore:
         reply: Message | None = None,
         files: Iterable[str] = (),
         shown: dict[str, Any] | None = None,
+        asking: Asking | None = None,
     ) -> None:
-        """Keep one turn with the data classes and files of everything it read (and inherited)."""
+        """Keep one turn with the data classes and files of everything it read (and inherited).
+
+        A turn whose conversation was ended while it was answered (`asking`) is not kept.
+        """
         with self._lock:
             now = self.clock()
             chat = self._find(user_id, conversation_id)
+            if asking is not None and asking.ended:
+                return
             turn = Turn(
                 question.encode("utf-8", errors="replace").decode("utf-8"),
                 answer,
@@ -284,6 +319,8 @@ class ConversationStore:
             chat = convs.pop(conversation_id, None)
             if not convs:
                 self._users.pop(user_id, None)
+            for asking in self._asking.get((user_id, conversation_id), ()):
+                asking.ended = True
             self._dropped(user_id, conversation_id, chat)
             return chat is not None
 

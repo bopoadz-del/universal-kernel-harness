@@ -53,25 +53,31 @@ class Sandbox:
         self.permitted = catalogue.permitted(user_id, groups, admin)
         self.evidence = Evidence()
         self.data_classes: set[str] = set()
-        self.summarised: set[str] = set()  # files the model was shown a summary of
+        self.opened: set[str] = set()  # files the model opened by id, or was shown a summary of
 
     def files(self) -> set[str]:
-        """Every file some of whose content the model was shown."""
-        return self.evidence.files | self.summarised
+        """Every file whose content stands behind what the model was shown.
 
-    def _file(self, file_id: str) -> ParsedFile:
+        A file the model named counts even when it gave no cell: that it has no such row, or its column names, is its
+        content too. A search over everything counts the files it found something in.
+        """
+        return self.evidence.files | self.opened
+
+    def _file(self, file_id: str, named: bool = True) -> ParsedFile:
         # a file the user may not read does not exist from the model's point of view
         if file_id not in self.permitted:
             raise SandboxError(f"no such file {file_id!r}")
         with self.catalogue.lock:  # the entry and its parse must come from the same ingest
             entry, pf = self.catalogue.entries[file_id], self.catalogue.parsed[file_id]
         self.data_classes.add(entry.data_class)
+        if named:
+            self.opened.add(file_id)
         return pf
 
     def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
         hits = self.catalogue.query(text, self.permitted, limit)
         for h in hits:
-            self.summarised.add(h["file_id"])
+            self.opened.add(h["file_id"])
             self.data_classes.add(self.catalogue.entry(h["file_id"]).data_class)
         return hits
 
@@ -111,7 +117,7 @@ class Sandbox:
 
         out: list[dict] = []
         for fid in file_ids or sorted(self.permitted):
-            pf = self._file(fid)
+            pf = self._file(fid, named=bool(file_ids))
             for t in pf.tables:
                 for row in t.rows:
                     for col, c in zip(t.columns, row, strict=True):

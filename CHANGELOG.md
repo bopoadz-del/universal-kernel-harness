@@ -6,6 +6,7 @@
 - Chats are kept through a page refresh and a restart. The page lists them, opens one with its sources, starts a new
   one and deletes one. An answer is hidden, and not replayed to a model, once its user may no longer read a file
   behind it.
+- `kharness eval` and `kharness smoke` ask each question on its own and keep no chat.
 
 ### Changed
 - An idle chat is kept for 30 days by default (`conversation_ttl_seconds`), not one, with up to `max_saved_turns` turns.
