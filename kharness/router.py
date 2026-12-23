@@ -89,6 +89,17 @@ class ModelRouter:
                 if self.profiles[n].provider not in adapters:
                     raise ValueError(f"model {n!r} uses provider {self.profiles[n].provider!r} which has no adapter")
 
+    def may_receive(self, role: str, data_classes: set[str]) -> bool:
+        """Whether some model of this role that can use tools and be called now is allowed all of these data classes."""
+        profiles = [self.profiles[name] for name in self.roles.get(role, [])]
+        return any(
+            p.provider in self.allowed_providers
+            and data_classes <= p.data_classes
+            and p.supports_tools
+            and self.adapters[p.provider].available()
+            for p in profiles
+        )
+
     def candidates(
         self, role: str, data_classes: set[str], needs_tools: bool = True, request_tokens: int = 0
     ) -> list[ModelProfile]:
@@ -134,11 +145,15 @@ class ModelRouter:
         data_classes: set[str],
         max_tokens: int | None = None,
         deadline: float | None = None,
+        classes_now: Callable[[], set[str]] | None = None,
     ) -> tuple[ModelResponse, ModelProfile]:
         """Call the first approved model that answers, retrying and falling back on provider failures.
 
         deadline is a time on the router's clock. No call starts after it, each call's timeout is cut to the time
         left, and no back-off sleeps past it: a turn's time budget holds inside a single model call.
+
+        classes_now, when given, is asked before every retry and fallback: a file can become more restricted while an
+        earlier attempt is running, and the text then goes to no model that is not allowed its new class.
         """
         failures: list[dict[str, Any]] = []
         candidates = self.candidates(
@@ -147,6 +162,17 @@ class ModelRouter:
         for n, profile in enumerate(candidates):
             adapter = self.adapters[profile.provider]
             for attempt in range(self.max_retries + 1):
+                if failures and classes_now is not None and not classes_now() <= profile.data_classes:
+                    failures.append(
+                        {
+                            "provider": profile.provider,
+                            "model": profile.name,
+                            "kind": "policy",
+                            "status": None,
+                            "reason": "a file behind the request now has a data class this model may not receive",
+                        }
+                    )
+                    break
                 remaining = None if deadline is None else deadline - self.clock()
                 if remaining is not None and remaining <= 0:
                     failures.append(

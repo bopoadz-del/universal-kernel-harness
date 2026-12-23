@@ -111,6 +111,25 @@ def test_eval_scores_a_question_set(tmp_path, deployment, monkeypatch, capsys):
     assert [r["passed"] for r in data["results"]] == [True, False, True]
 
 
+@pytest.mark.parametrize("cmd", ["eval", "smoke"])
+def test_each_question_is_asked_on_its_own_and_no_chat_is_kept(tmp_path, deployment, monkeypatch, capsys, cmd):
+    note = ("save_note", {"scope": "chat", "type": "user_correction", "content": {"correction": "Be brief"}})
+    h, main, _ = make_harness(deployment, [SCOPE_OK, "A real chat.", *[SCOPE_OK, [note], "The first answer."] * 2])
+    monkeypatch.setattr(cli, "load_config", lambda path: h)
+    h.ask(h.settings.users["sara"], "Mine", "real")
+    qs = write_questions(tmp_path, [{"id": "same", "question": "Asked twice"}])
+    args = {"eval": ["--questions", str(qs)], "smoke": ["--question", "Asked twice", "--allow-no-sources"]}[cmd]
+    code = {"eval": 1, "smoke": 0}[cmd]  # an eval counts an answer without a source as wrong
+    for _ in range(2):
+        with pytest.raises(SystemExit) as e:
+            cli.main([cmd, "--user", "sara", *args])
+        assert e.value.code == code
+        said = [m.content for m in main.seen[-1]["messages"] if m.role in ("user", "assistant") and m.content]
+        assert said == ["Asked twice"]
+    assert [x["id"] for x in h.conversations.listing("sara")] == ["real"]
+    assert h.notebook.end_other_chats([]) == 0  # no chat notebook was left behind
+
+
 def test_eval_fails_below_pass_mark_and_restricts_to_one_model(tmp_path, deployment, monkeypatch, capsys):
     h, main, _ = make_harness(deployment, [SCOPE_OK, "I cannot find that."])
     monkeypatch.setattr(cli, "load_config", lambda path: h)

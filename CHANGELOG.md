@@ -3,12 +3,19 @@
 ## Unreleased
 
 ### Added
+- Chats are kept through a page refresh and a restart. The page lists them, opens one with its sources, starts a new
+  one and deletes one. An answer is hidden, and not replayed to a model, once its user may no longer read a file
+  behind it.
+- `kharness eval` and `kharness smoke` ask each question on its own and keep no chat.
 - An uploaded file can be replaced (`PUT`), shared or reclassified (`PATCH`) and deleted (`DELETE /api/files/{id}`) by
   its owner, from the page or the API, or by an admin through the API.
 
 ### People
 - An admin adds and disables people, sets their groups and admin flag, and issues and revokes tokens while the server
   runs, in the page or through `/api/admin/users`. Saved in `users.json`; only token hashes are kept.
+
+### Changed
+- An idle chat is kept for 30 days by default (`conversation_ttl_seconds`), not one, with up to `max_saved_turns` turns.
 
 ### Providers
 - DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
@@ -17,6 +24,8 @@
 
 ### Security
 - A conversation remembers the data classes each turn read; later turns go only to models allowed all of them.
+- A file that becomes more restricted takes what was written from it along: old answers and notes go only to models
+  allowed the class the file has now, checked before every model call, retry and fallback.
 - Provider keys and extra headers are refused over plain `http` to a non-loopback host.
 - Tokens can expire and can be rotated (`token_expires`, `tokens`); comparison is constant time.
 - Health and readiness give details only to a signed-in caller; every response carries security headers.

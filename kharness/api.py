@@ -447,6 +447,20 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             scope: [n.view() for n in harness.notes(u.id, conversation_id, (scope,))] for scope in ("permanent", "chat")
         }
 
+    @app.get("/api/conversations")
+    def conversations(u: User = Depends(user)) -> list[dict]:
+        """The signed-in user's own chats, last used first."""
+        return harness.conversations.listing(u.id)
+
+    @app.get("/api/conversations/{conversation_id}")
+    def conversation(conversation_id: Annotated[str, PathParam(**CONVERSATION_ID)], u: User = Depends(user)) -> dict:
+        """One of the user's own chats, every turn as they saw it. An answer that rests on a file they may no longer
+        read comes back as `"hidden": true` with its question only."""
+        chat = harness.transcript(u, conversation_id)
+        if chat is None:
+            raise HTTPException(404, "no such chat")
+        return chat
+
     @app.delete("/api/conversations/{conversation_id}")
     def end_conversation(
         conversation_id: Annotated[str, PathParam(**CONVERSATION_ID)], u: User = Depends(user)
@@ -475,7 +489,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
 
     @app.get("/api/audit")
     def audit(u: User = Depends(user)) -> list[dict]:
-        return harness.audit.tail(30, None if u.admin else u.id)
+        return harness.audit_view(u)
 
     @contextmanager
     def people_errors() -> Iterator[None]:

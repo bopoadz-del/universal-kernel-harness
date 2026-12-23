@@ -9,12 +9,14 @@ import hashlib
 import json
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .exitchecks import CheckedAnswer, check_answer
 from .formulas import CallRecord, FormulaError, formula_from_draft
+from .history import Context
 from .kernels import KernelError, kernel_from_draft
 from .notebook import CHAT, NOTE_FIELDS, PERMANENT, SCOPES, USER_CHOICE, Note, NotebookError, render
 from .sandbox import Sandbox, SandboxError
@@ -314,6 +316,10 @@ class Session:
         self.models: list[str] = []
         # Classes of the earlier turns whose text this session replays to a model (see history.ConversationStore).
         self.inherited_classes: set[str] = set()
+        self.inherited_files: set[str] = set()  # and the files those turns rest on
+        # The files behind the notes this session, or an earlier turn it replays, was shown. Their data class counts
+        # like the others'; an answer is not hidden with them, as every note is shown to every turn.
+        self.noted_files: set[str] = set()
         # what this chat has shown so far: the user's messages and the answers it showed after their exit check (the
         # replayed history and this turn's question). A user_choice may record only figures stated here.
         self.shown: list[str] = []
@@ -328,15 +334,27 @@ class Session:
 
     # ---------- model calls ----------
     def _classes(self) -> set[str]:
-        """Every data class a model call of this session may carry: what it read, plus what replayed history read."""
-        return {"internal"} | self.inherited_classes | self.sandbox.data_classes
+        """Every data class a model call of this session may carry: what it read, plus what replayed history and the
+        notes read. A file counts with the class it had then and the class it has now, whichever is stricter: stored
+        text outlives a change of class, so this is asked again for every call."""
+        then = {"internal"} | self.inherited_classes | self.sandbox.data_classes
+        return then | self.h.current_classes(self.files() | self.noted_files)
 
     def data_classes(self) -> set[str]:
         return self._classes()
 
+    def files(self) -> set[str]:
+        """Every file behind this turn's answer: what it was shown, plus what stands behind replayed history."""
+        return self.inherited_files | self.sandbox.files()
+
     def _complete(self, role: str, messages: list[Message], tools: list[str]) -> ModelResponse:
         resp, profile = self.h.router.complete(
-            role, messages, [TOOL_SPECS[t] for t in tools], self._classes(), deadline=self.deadline
+            role,
+            messages,
+            [TOOL_SPECS[t] for t in tools],
+            self._classes(),
+            deadline=self.deadline,
+            classes_now=self._classes,
         )
         self.usage.add(resp.usage)
         self.models.append(f"{role}:{profile.name}")
@@ -465,17 +483,17 @@ class Session:
             record["reason"] = reason
         self.h.audit.append("notebook", record)
 
-    def _note_write(self, action: str, scope: str, write: Any) -> dict:
+    def _note_write(self, action: str, scope: str, write: Callable[[], Note]) -> Note:
         try:
             note = write()
         except NotebookError as exc:
             self._note_audit(f"{action}_refused", scope, None, str(exc))
             raise
         self._note_audit(action, scope, note)
-        return {"status": f"note {action}", "note": note.view()}
+        return note
 
     def _t_save_note(self, scope: str, type: str, content: dict) -> dict:
-        return self._note_write(
+        note = self._note_write(
             "saved",
             scope,
             lambda: self.h.notebook.save(
@@ -488,11 +506,13 @@ class Session:
                 self._classes(),
                 self._resolve_document,
                 self.shown,
+                self.files() | self.noted_files,
             ),
         )
+        return {"status": "note saved", "note": note.view()}
 
     def _t_update_note(self, scope: str, id: str, type: str, content: dict) -> dict:
-        return self._note_write(
+        note = self._note_write(
             "updated",
             scope,
             lambda: self.h.notebook.update(
@@ -506,33 +526,54 @@ class Session:
                 self._classes(),
                 self._resolve_document,
                 self.shown,
+                self.files() | self.noted_files,
             ),
         )
+        return {"status": "note updated", "note": note.view()}
 
     def _t_delete_note(self, scope: str, id: str) -> dict:
-        return self._note_write(
+        note = self._note_write(
             "deleted",
             scope,
             lambda: self.h.notebook.delete(self.user_id, self.conversation_id, scope, id, self.turn_id),
         )
+        # never its text: the note can be one left out of this turn, or changed since, that this model may not receive
+        return {"status": "note deleted", "id": note.id}
 
     def _t_list_notes(self, scope: str) -> dict:
         scopes = SCOPES if scope == "both" else (scope,)
         if scope != "both" and scope not in SCOPES:
             raise NotebookError(f"scope must be {PERMANENT}, {CHAT} or both; got {scope!r}")
-        notes = self.h.notes(self.user_id, self.conversation_id, scopes)
-        self.inherited_classes.update(c for n in notes for c in n.data_classes)
-        return {"notes": [n.view() for n in notes]}
+        notes, withheld = self._readable_notes(scopes)
+        listed: dict[str, Any] = {"notes": [n.view() for n in notes]}
+        return listed | ({"left_out": f"{withheld}: no model here may receive them"} if withheld else {})
+
+    def _readable_notes(self, scopes: tuple[str, ...] = SCOPES) -> tuple[list[Note], int]:
+        """The live notes this session shows its model, and how many it leaves out.
+
+        A note counts with the data classes it was saved under and the class each file behind it has now, and every
+        later call of the session goes only to a model allowed them. A note no model here may receive is left out: a
+        permanent note is shown to every turn, so it would otherwise stop every chat of its user.
+        """
+        shown, withheld = [], 0
+        for n in self.h.notes(self.user_id, self.conversation_id, scopes):
+            files = self.h.files_behind(n)
+            classes = set(n.data_classes) | self.h.current_classes(files)
+            before = self._classes()
+            if classes <= before or self.h.router.may_receive("orchestrator", before | classes):
+                self.inherited_classes |= classes
+                self.noted_files |= files
+                shown.append(n)
+            else:
+                withheld += 1
+        return shown, withheld
 
     def notebook_message(self) -> Message:
         """The live notes of both scopes, as a system message placed after the fixed instructions.
 
-        The notes carry the data classes of the turns that wrote them, so a model that sees them must be allowed
-        those classes (the same rule as replayed history).
+        A model that sees them must be allowed their data classes (the same rule as replayed history).
         """
-        notes = self.h.notes(self.user_id, self.conversation_id)
-        self.inherited_classes.update(c for n in notes for c in n.data_classes)
-        return Message("system", render(notes))
+        return Message("system", render(*self._readable_notes()))
 
     def user_choices(self) -> dict[str, dict]:
         """The live user_choice notes this turn may cite as the user's own figures, by id."""
@@ -617,11 +658,14 @@ class Session:
         return None, "scope check unreadable"
 
     def ask(
-        self, question: str, history: list[Message] | None = None, history_classes: set[str] | None = None
+        self,
+        question: str,
+        earlier: Context | None = None,
     ) -> TurnResult:
         b = self.h.budgets
-        self.inherited_classes = set(history_classes or ())
-        self.shown = [m.content for m in history or () if m.role in ("user", "assistant")] + [question]
+        history, classes, files, noted = earlier or Context([], set(), set(), set())
+        self.inherited_classes, self.inherited_files, self.noted_files = set(classes), set(files), set(noted)
+        self.shown = [m.content for m in history if m.role in ("user", "assistant")] + [question]
         started = time.monotonic()
         self.started = self.clock()
         self.deadline = self.h.router.clock() + b.max_seconds
@@ -635,7 +679,7 @@ class Session:
         messages = [
             Message("system", self.system_prompt()),
             self.notebook_message(),
-            *(history or []),
+            *history,
             Message("user", question),
         ]
         final_text = None
@@ -703,6 +747,7 @@ class Session:
             "tool_calls": self.trace,
             "formula_calls": [asdict(self.call_records[c]) for c in sorted(self.call_records)],
             "files_read": sorted(self.sandbox.evidence.files),
+            "files_behind": sorted(self.files()),
             "sources": checked.sources,
             "removed": checked.removed,
             "models": self.models,

@@ -53,8 +53,17 @@ class Sandbox:
         self.permitted = catalogue.permitted(user_id, groups, admin)
         self.evidence = Evidence()
         self.data_classes: set[str] = set()
+        self.opened: set[str] = set()  # files the model opened by id, or was shown a summary of
 
-    def _file(self, file_id: str) -> ParsedFile:
+    def files(self) -> set[str]:
+        """Every file whose content stands behind what the model was shown.
+
+        A file the model named counts even when it gave no cell: that it has no such row, or its column names, is its
+        content too. A search over everything counts the files it found something in.
+        """
+        return self.evidence.files | self.opened
+
+    def _file(self, file_id: str, named: bool = True) -> ParsedFile:
         # a file the user may not read does not exist from the model's point of view
         if file_id not in self.permitted:
             raise SandboxError(f"no such file {file_id!r}")
@@ -63,12 +72,15 @@ class Sandbox:
         if entry is None or pf is None:  # deleted while this question was being answered
             raise SandboxError(f"no such file {file_id!r}")
         self.data_classes.add(entry.data_class)
+        if named:
+            self.opened.add(file_id)
         return pf
 
     def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
         with self.catalogue.lock:  # no file is deleted between a hit and the record of its data class
             hits = self.catalogue.query(text, self.permitted, limit)
             for e in self.catalogue.entries_for(h["file_id"] for h in hits):
+                self.opened.add(e.file_id)
                 self.data_classes.add(e.data_class)
         return hits
 
@@ -109,7 +121,7 @@ class Sandbox:
         out: list[dict] = []
         for fid in file_ids or sorted(self.permitted):
             try:
-                pf = self._file(fid)
+                pf = self._file(fid, named=bool(file_ids))
             except SandboxError:
                 if file_ids:
                     raise

@@ -9,10 +9,11 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import secrets
 import threading
 import unicodedata
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -84,7 +85,8 @@ class Limits:
     max_upload_bytes: int = 50 * 1024 * 1024
     max_history_turns: int = 5
     max_conversations_per_user: int = 50
-    conversation_ttl_seconds: float = 86_400.0
+    conversation_ttl_seconds: float = 30 * 86_400.0
+    max_saved_turns: int = 200
     notebook_max_records: int = 200  # live records per notebook scope (permanent, chat)
     notebook_max_bytes: int = 32 * 1024  # serialised size of one scope's live records
     max_cells: int = ParseLimits.max_cells
@@ -173,16 +175,19 @@ class Harness:
                 old,
             )
             self.audit.append("notebooks_under_other_project", {"project": old, "count": count})
-        # conversations live in memory, so none survives a restart: neither does any chat notebook
-        cleared = self.notebook.end_all_chats()
-        if cleared:
-            self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
         self.conversations = ConversationStore(
+            self.state_dir / "conversations",
             lim.max_history_turns,
             lim.max_conversations_per_user,
             lim.conversation_ttl_seconds,
+            max(lim.max_saved_turns, lim.max_history_turns),
             on_drop=self._conversation_dropped,
         )
+        self.conversations.sweep()
+        # a chat notebook lives as long as its conversation: one that has none (a crash in its first turn) goes
+        cleared = self.notebook.end_other_chats(self.conversations.everyone())
+        if cleared:
+            self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
         self._load_formulas()
         self._load_kernels()
         # seeds or formulas may have changed since kernels were approved: re-run every worked example on boot
@@ -292,8 +297,7 @@ class Harness:
         self.settings = replace(self.settings, users=users)
         for u in before.values():
             if _lost_rights(u, users.get(u.id)):
-                for conversation_id in self.conversations.conversations(u.id):
-                    self.conversations.end(u.id, conversation_id)
+                self.conversations.end_all(u.id)
 
     def authenticate(self, token: str) -> User | None:
         """The user this token belongs to, or None. Hashes are compared in constant time; an expired token fails."""
@@ -323,6 +327,17 @@ class Harness:
         self.conversations.sweep()
         return self.notebook.notes(user_id, conversation_id, scopes)
 
+    def current_classes(self, file_ids: Iterable[str]) -> set[str]:
+        """The data class each of these files has now; a file that is gone has none."""
+        with self.catalogue.lock:
+            entries = [self.catalogue.entries.get(i) for i in file_ids]
+        return {e.data_class for e in entries if e is not None}
+
+    def files_behind(self, note: Note) -> set[str]:
+        """The files behind a note: what its writing turn had been shown, and the document it names."""
+        document = note.content.get("document")
+        return {*note.files} | ({self.catalogue.file_id_for(document)} if isinstance(document, str) else set())
+
     def resolve_document(self, user_id: str, groups: set[str], admin: bool, ref: str) -> str | None:
         """The path of the file a note names (by file id or path), when this user may read it; else None."""
         with self.catalogue.lock:
@@ -333,24 +348,66 @@ class Harness:
         return None
 
     def ask(self, user: User, question: str, conversation_id: str) -> TurnResult:
+        """Answer the next question of a chat, and keep the turn unless its user ends the chat meanwhile."""
+        self._check_question(question)
+        with self.conversations.asking(user.id, conversation_id) as asking:
+            permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+            session = self.session(user, conversation_id)
+            result = session.ask(question, self.conversations.context(user.id, conversation_id, permitted))
+            shown = {k: v for k, v in asdict(result).items() if k != "answer"}
+            # the tools' own replies are the files' content at length: the page does not show them, so they are not kept
+            shown["trace"] = [{k: t[k] for k in ("tool", "arguments", "ok")} for t in result.trace]
+            self.conversations.record(
+                user.id,
+                conversation_id,
+                question,
+                result.answer,
+                session.data_classes(),
+                session.reply,
+                session.files(),
+                shown,
+                asking,
+                session.noted_files,
+            )
+        if _lost_rights(user, self.settings.users.get(user.id)):  # while the answer was on its way
+            self.conversations.end(user.id, conversation_id)
+        return result
+
+    def ask_once(self, user: User, question: str) -> TurnResult:
+        """Answer one question on its own: no earlier turn is shown to the model, and no chat is kept."""
+        self._check_question(question)
+        conversation_id = f"once-{secrets.token_hex(8)}"
+        try:
+            return self.session(user, conversation_id).ask(question)
+        finally:
+            self._conversation_dropped(user.id, conversation_id)
+
+    def _check_question(self, question: str) -> None:
         if not question.strip():
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        try:
-            history, classes = self.conversations.context(user.id, conversation_id)
-            session = self.session(user, conversation_id)
-            result = session.ask(question, history, classes)
-            self.conversations.record(
-                user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
-            )
-        finally:
-            if _lost_rights(user, self.settings.users.get(user.id)):  # while the answer was on its way
-                self.conversations.end(user.id, conversation_id)
-            elif conversation_id not in self.conversations.conversations(user.id):
-                # a chat whose first question failed is no chat yet: its notes would outlive every rule on chats
-                self._conversation_dropped(user.id, conversation_id)
-        return result
+
+    def transcript(self, user: User, conversation_id: str) -> dict[str, Any] | None:
+        """One of the user's conversations as they saw it, without the answers whose files they may no longer read."""
+        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+        return self.conversations.transcript(user.id, conversation_id, permitted)
+
+    def audit_view(self, user: User, n: int = 30) -> list[dict]:
+        """The newest audit entries: everyone's for an admin, a user's own otherwise.
+
+        A user who may no longer read a file behind an answer sees that they asked, not what the files said.
+        """
+        if user.admin:
+            return self.audit.tail(n)
+        permitted = self.catalogue.permitted(user.id, user.groups)
+        out = []
+        for e in self.audit.tail(n, user.id):
+            r = e["record"]
+            if e["kind"] == "answer" and not set(r.get("files_behind", r["files_read"])) <= permitted:
+                e = e | {"record": {"user": r["user"], "question": r["question"], "hidden": True}}
+            out.append(e)
+        return out
 
     # ---------- uploads ----------
     def upload(
@@ -749,6 +806,7 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             max_history_turns=lim.max_history_turns,
             max_conversations_per_user=lim.max_conversations_per_user,
             conversation_ttl_seconds=lim.conversation_ttl_seconds,
+            max_saved_turns=lim.max_saved_turns,
             notebook_max_records=lim.notebook_max_records,
             notebook_max_bytes=lim.notebook_max_bytes,
             max_cells=lim.max_cells,
