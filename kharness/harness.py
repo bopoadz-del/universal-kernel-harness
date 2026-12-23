@@ -9,9 +9,11 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import secrets
 import threading
+import unicodedata
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,10 +21,21 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from . import knowledge
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
 from .backup import STAGE
-from .catalogue import Catalogue, CatalogueEntry, FileAccess, ParseLimits, PermissionsManifest
+from .catalogue import (
+    UPLOADS,
+    Catalogue,
+    CatalogueEntry,
+    FileAccess,
+    ParsedFile,
+    ParseLimits,
+    PermissionsManifest,
+    UnreadableFile,
+    strictest,
+)
 from .config import (
     ConfigError,
     HarnessConfig,
@@ -34,16 +47,32 @@ from .config import (
     resolve_token_hash,
 )
 from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
-from .history import ConversationStore
+from .history import CHATS, ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
 from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .people import People, User, hash_token, read_saved
 from .router import ModelProfile, ModelRouter
-from .state import atomic_write_bytes, read_state, state_lock, write_state
-from .types import PolicyError, check_data_class
+from .state import read_state, state_lock, write_states
+from .types import NotAllowedError, PolicyError
 
 log = logging.getLogger("kharness")
+MAX_FILENAME_BYTES = 200  # leaves room under the usual 255-byte limit of a file system
+
+
+def _unprintable(char: str) -> bool:
+    """A character no file name should hold: control characters, line breaks, and marks that reorder what is shown."""
+    return unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or unicodedata.bidirectional(char) in (
+        "LRE",
+        "RLE",
+        "LRO",
+        "RLO",
+        "PDF",
+        "LRI",
+        "RLI",
+        "FSI",
+        "PDI",
+    )
 
 
 def _lost_rights(before: User, now: User | None) -> bool:
@@ -58,7 +87,8 @@ class Limits:
     max_upload_bytes: int = 50 * 1024 * 1024
     max_history_turns: int = 5
     max_conversations_per_user: int = 50
-    conversation_ttl_seconds: float = 86_400.0
+    conversation_ttl_seconds: float = 30 * 86_400.0
+    max_saved_turns: int = 200
     notebook_max_records: int = 200  # live records per notebook scope (permanent, chat)
     notebook_max_bytes: int = 32 * 1024  # serialised size of one scope's live records
     max_cells: int = ParseLimits.max_cells
@@ -125,7 +155,7 @@ class Harness:
         self.manifest = PermissionsManifest(rules, overlay)
         lim = self.limits
         parse_limits = ParseLimits(lim.max_cells, lim.max_pdf_pages, lim.max_unzipped_bytes)
-        self.catalogue = Catalogue(self.files_dir, self.manifest, {"uploads": self.uploads_dir}, parse_limits)
+        self.catalogue = Catalogue(self.files_dir, self.manifest, {UPLOADS: self.uploads_dir}, parse_limits)
         self.registry = FormulaRegistry()
         self.kernels = KernelStore(self.registry)
         self.kernels.on_flagged.append(self._kernels_flagged)
@@ -152,21 +182,25 @@ class Harness:
                 old,
             )
             self.audit.append("notebooks_under_other_project", {"project": old, "count": count})
-        # conversations live in memory, so none survives a restart: neither does any chat notebook
-        cleared = self.notebook.end_all_chats()
-        if cleared:
-            self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
         self.conversations = ConversationStore(
+            self.state_dir / CHATS,
             lim.max_history_turns,
             lim.max_conversations_per_user,
             lim.conversation_ttl_seconds,
+            max(lim.max_saved_turns, lim.max_history_turns),
             on_drop=self._conversation_dropped,
         )
+        self.conversations.sweep()
+        # a chat notebook lives as long as its conversation: one that has none (a crash in its first turn) goes
+        cleared = self.notebook.end_other_chats(self.conversations.everyone())
+        if cleared:
+            self.audit.append("chat_notebooks_cleared", {"cause": "boot", "count": cleared})
         self._load_formulas()
         self._load_kernels()
         # seeds or formulas may have changed since kernels were approved: re-run every worked example on boot
         self.kernels.reverify_all(cause="boot")
         self.save_state()
+        self.catalogue.clear_incoming()
         self.catalogue.ingest_all()
         self.people.save()
         # the drawing reader's declared vision model (None: not configured) and the HTTP client it is called with
@@ -189,7 +223,7 @@ class Harness:
         seed = self.data_dir / "formulas.json"
         if seed.exists():
             try:
-                self.registry.load(_seed_formulas(seed))
+                self.registry.load(_seed_formulas(seed), seed=True)
             except FormulaError as exc:
                 raise SeedError(f"seed formulas {seed}: {exc}") from None
 
@@ -209,16 +243,31 @@ class Harness:
                     raise SeedError(f"seed kernel {p}: {exc}") from None
 
     def save_state(self) -> None:
+        """Save the formulas, kernels, permission rules and drafts together: all of them, or on an error none."""
         with self._lock, state_lock(self.state_dir):
-            write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
-            write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
-            write_state(self.state_dir / "permissions.json", "permissions", self.manifest.overlay)
-            self._save_drafts()
+            write_states(
+                [
+                    (self.state_dir / "formulas.json", "formulas", self.registry.dump()),
+                    (self.state_dir / "kernels.json", "kernels", self.kernels.dump()),
+                    self._permissions_state(),
+                    self._drafts_state(),
+                ]
+            )
+
+    def _permissions_state(self) -> tuple[Path, str, Any]:
+        # a copy, taken in one step: an upload on another thread may add a rule while the file is written
+        return self.state_dir / "permissions.json", "permissions", dict(self.manifest.overlay)
+
+    def _drafts_state(self) -> tuple[Path, str, list[dict]]:
+        items = [{"draft_id": d, "owner": owner, "formula": f.to_dict()} for d, (owner, f) in self.drafts.items()]
+        return self.state_dir / "drafts.json", "drafts", items
+
+    def _save_permissions(self) -> None:
+        write_states([self._permissions_state()])
 
     def _save_drafts(self) -> None:
         with self._lock:
-            items = [{"draft_id": d, "owner": owner, "formula": f.to_dict()} for d, (owner, f) in self.drafts.items()]
-            write_state(self.state_dir / "drafts.json", "drafts", items)
+            write_states([self._drafts_state()])
 
     def _kernels_flagged(self, kernels: list[Kernel], cause: str) -> None:
         self.audit.append(
@@ -267,8 +316,7 @@ class Harness:
         self.settings = replace(self.settings, users=users)
         for u in before.values():
             if _lost_rights(u, users.get(u.id)):
-                for conversation_id in self.conversations.conversations(u.id):
-                    self.conversations.end(u.id, conversation_id)
+                self.conversations.end_all(u.id)
 
     def authenticate(self, token: str) -> User | None:
         """The user this token belongs to, or None. Hashes are compared in constant time; an expired token fails."""
@@ -298,6 +346,17 @@ class Harness:
         self.conversations.sweep()
         return self.notebook.notes(user_id, conversation_id, scopes)
 
+    def current_classes(self, file_ids: Iterable[str]) -> set[str]:
+        """The data class each of these files has now; a file that is gone has none."""
+        with self.catalogue.lock:
+            entries = [self.catalogue.entries.get(i) for i in file_ids]
+        return {e.data_class for e in entries if e is not None}
+
+    def files_behind(self, note: Note) -> set[str]:
+        """The files behind a note: what its writing turn had been shown, and the document it names."""
+        document = note.content.get("document")
+        return {*note.files} | ({self.catalogue.file_id_for(document)} if isinstance(document, str) else set())
+
     def resolve_document(self, user_id: str, groups: set[str], admin: bool, ref: str) -> str | None:
         """The path of the file a note names (by file id or path), when this user may read it; else None."""
         with self.catalogue.lock:
@@ -308,65 +367,231 @@ class Harness:
         return None
 
     def ask(self, user: User, question: str, conversation_id: str) -> TurnResult:
+        """Answer the next question of a chat, and keep the turn unless its user ends the chat meanwhile."""
+        self._check_question(question)
+        with self.conversations.asking(user.id, conversation_id) as asking:
+            permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+            session = self.session(user, conversation_id)
+            result = session.ask(question, self.conversations.context(user.id, conversation_id, permitted))
+            shown = {k: v for k, v in asdict(result).items() if k != "answer"}
+            # the tools' own replies are the files' content at length: the page does not show them, so they are not kept
+            shown["trace"] = [{k: t[k] for k in ("tool", "arguments", "ok")} for t in result.trace]
+            self.conversations.record(
+                user.id,
+                conversation_id,
+                question,
+                result.answer,
+                session.data_classes(),
+                session.reply,
+                session.files(),
+                shown,
+                asking,
+                session.noted_files,
+            )
+        if _lost_rights(user, self.settings.users.get(user.id)):  # while the answer was on its way
+            self.conversations.end(user.id, conversation_id)
+        return result
+
+    def ask_once(self, user: User, question: str) -> TurnResult:
+        """Answer one question on its own: no earlier turn is shown to the model, and no chat is kept."""
+        self._check_question(question)
+        conversation_id = f"once-{secrets.token_hex(8)}"
+        try:
+            return self.session(user, conversation_id).ask(question)
+        finally:
+            self._conversation_dropped(user.id, conversation_id)
+
+    def _check_question(self, question: str) -> None:
         if not question.strip():
             raise ValueError("the question is empty")
         if len(question) > self.limits.max_question_chars:
             raise ValueError(f"the question is longer than {self.limits.max_question_chars} characters")
-        try:
-            history, classes = self.conversations.context(user.id, conversation_id)
-            session = self.session(user, conversation_id)
-            result = session.ask(question, history, classes)
-            self.conversations.record(
-                user.id, conversation_id, question, result.answer, session.data_classes(), session.reply
-            )
-        finally:
-            if _lost_rights(user, self.settings.users.get(user.id)):  # while the answer was on its way
-                self.conversations.end(user.id, conversation_id)
-            elif conversation_id not in self.conversations.conversations(user.id):
-                # a chat whose first question failed is no chat yet: its notes would outlive every rule on chats
-                self._conversation_dropped(user.id, conversation_id)
-        return result
+
+    def transcript(self, user: User, conversation_id: str) -> dict[str, Any] | None:
+        """One of the user's conversations as they saw it, without the answers whose files they may no longer read."""
+        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+        return self.conversations.transcript(user.id, conversation_id, permitted)
+
+    def audit_view(self, user: User, n: int = 30) -> list[dict]:
+        """The newest audit entries: everyone's for an admin, a user's own otherwise.
+
+        A user who may no longer read a file behind an answer sees that they asked, not what the files said.
+        """
+        if user.admin:
+            return self.audit.tail(n)
+        permitted = self.catalogue.permitted(user.id, user.groups)
+        out = []
+        for e in self.audit.tail(n, user.id):
+            r = e["record"]
+            if e["kind"] == "answer" and not set(r.get("files_behind", r["files_read"])) <= permitted:
+                e = e | {"record": {"user": r["user"], "question": r["question"], "hidden": True}}
+            out.append(e)
+        return out
 
     # ---------- uploads ----------
     def upload(
         self, user: User, filename: str, data: bytes, share_groups: list[str], data_class: str
     ) -> tuple[CatalogueEntry | None, str | None]:
-        check_data_class(data_class)
+        """Store a file under the user's uploads. (entry, None), or (None, why) when it cannot be read.
+
+        A file of the same name is replaced only once the new one has been read in full.
+        """
+        self._check_size(data)
+        safe = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not safe or safe.startswith(".") or any(_unprintable(c) for c in safe):
+            raise ValueError("bad file name")
+        if len(safe.encode()) > MAX_FILENAME_BYTES:
+            raise ValueError(f"the file name is longer than {MAX_FILENAME_BYTES} bytes")
+        access = FileAccess(user.id, self._readers(user.id, user.groups, share_groups), data_class)
+        return self._store(user, f"{UPLOADS}/{user.id}/{safe}", data, access)
+
+    def replace_file(self, user: User, file_id: str, data: bytes) -> tuple[CatalogueEntry | None, str | None]:
+        """Put new content in an uploaded file, keeping its name, its readers and its data class."""
+        self._check_size(data)
+        return self._store(user, self._own_upload(user, file_id).path, data, None)
+
+    def delete_file(self, user: User, file_id: str) -> CatalogueEntry:
+        """Delete an uploaded file for everyone. Only its owner or an admin may; shipped files are never deleted."""
+        with self._lock, state_lock(self.state_dir):
+            path = self._own_upload(user, file_id).path
+            rule = self.manifest.access_for(path)
+            self._save_rule(path, None)
+            try:
+                e = self.catalogue.remove(file_id)
+            except BaseException:
+                self._save_rule(path, rule)
+                raise
+        self.audit.append("file_deleted", {"user": user.id, "path": e.path, "version": e.version, "owner": e.owner})
+        return e
+
+    def set_file_access(self, user: User, file_id: str, share_groups: list[str], data_class: str) -> CatalogueEntry:
+        """Change an uploaded file's data class and the groups it is shared with (all of them: the list replaces)."""
+        with self._lock:
+            e = self._own_upload(user, file_id)
+            # an owner shares with their own groups; an admin may keep or add any group a user of this config has
+            owner = self.settings.users.get(e.owner)
+            groups = user.groups | (owner.groups if owner else set())
+            if user.admin:
+                groups = groups.union(*(u.groups for u in self.settings.users.values()))
+            before = {"readers": list(e.readers), "data_class": e.data_class}
+            access = FileAccess(e.owner, self._readers(e.owner, groups, share_groups), data_class)
+            self._save_rule(e.path, access)
+            e = self.catalogue.apply_rule(file_id)
+        self.audit.append(
+            "file_access_changed",
+            {"user": user.id, "path": e.path, "before": before, "readers": e.readers, "data_class": e.data_class},
+        )
+        return e
+
+    def may_change(self, user: User, entry: CatalogueEntry) -> bool:
+        """An upload is changed or deleted by its owner or an admin; the company's shipped files by nobody."""
+        return self.catalogue.is_upload(entry.path) and (user.admin or entry.owner == user.id)
+
+    def _own_upload(self, user: User, file_id: str) -> CatalogueEntry:
+        """The upload, when this user may change it. A file they cannot even read does not exist for them."""
+        entry = next(iter(self.catalogue.entries_for([file_id])), None)
+        if entry is None or not (
+            self.catalogue.can_read(file_id, user.id, user.groups, user.admin) or self.may_change(user, entry)
+        ):
+            raise LookupError("no such file")
+        if not self.may_change(user, entry):
+            raise NotAllowedError("only the owner of an uploaded file, or an admin, can change it")
+        return entry
+
+    @staticmethod
+    def _readers(owner: str, groups: set[str], share_groups: list[str]) -> list[str]:
+        unknown = sorted(set(share_groups) - groups)
+        if unknown:
+            raise ValueError(f"cannot share with group(s) you are not in: {', '.join(unknown)}")
+        return [owner, *(f"group:{g}" for g in dict.fromkeys(share_groups))]
+
+    def _check_size(self, data: bytes) -> None:
         if len(data) > self.limits.max_upload_bytes:
             raise ValueError(f"file is larger than {self.limits.max_upload_bytes} bytes")
-        safe = Path(filename).name
-        if not safe or safe.startswith("."):
-            raise ValueError("bad file name")
-        dest = self.uploads_dir / user.id / safe
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with state_lock(self.state_dir):  # a backup gets the file and its rule together, or neither
-            atomic_write_bytes(dest, data)
-            rel = self.catalogue.rel_path(dest)
-            readers = [user.id] + [f"group:{g}" for g in share_groups if g in user.groups]
-            self.manifest.set(rel, FileAccess(owner=user.id, readers=readers, data_class=data_class))
-            entry = self.catalogue.ingest(dest)
-            self.save_state()
-        failure = self.catalogue.failures.get(rel)
-        self.audit.append("file_ingested", {"user": user.id, "path": rel, "ok": entry is not None, "failure": failure})
-        return entry, failure
+
+    def _store(
+        self, user: User, rel: str, data: bytes, access: FileAccess | None
+    ) -> tuple[CatalogueEntry | None, str | None]:
+        """Read an upload, then put it in place of whatever is there; `access` None keeps the current access."""
+        record: dict[str, Any] = {"user": user.id, "path": rel}
+        try:
+            # a backup gets the file and its rule together, or neither
+            with self.catalogue.receive(rel, data) as (pf, incoming), self._lock, state_lock(self.state_dir):
+                previous = next(iter(self.catalogue.entries_for([pf.file_id])), None)
+                if access is None and previous is None:
+                    raise LookupError("no such file")  # deleted while its replacement was read
+                record["replaces"] = previous.version if previous else None
+                entry = self._swap(rel, pf, incoming, access)
+        except UnreadableFile as exc:
+            self.catalogue.note_refused(rel, str(exc))
+            self.audit.append("file_ingested", {**record, "ok": False, "failure": str(exc)})
+            return None, str(exc)
+        self.audit.append("file_ingested", {**record, "ok": True, "failure": None, "version": entry.version})
+        return entry, None
+
+    def _swap(self, rel: str, pf: ParsedFile, incoming: Path, access: FileAccess | None) -> CatalogueEntry:
+        """Put new content in place under `access` (None: the rule it has).
+
+        The content and its rule are two writes, and a crash or a full disk can come between them. So the rule saved
+        first is one that suits the old content and the new: no wider than either access. Only then does the content
+        change, and only then is the rule widened to `access`.
+        """
+        old = self.manifest.access_for(rel)
+        access = access or old
+        if old and access:
+            first: FileAccess | None = strictest([old, access])
+            if first == FileAccess(access.owner, sorted(access.readers), access.data_class):
+                first = access  # the same rule with its readers in another order: one save is enough
+        else:  # a stored file without a rule is for admins only, and stays so until the new content is in place
+            first = None if self.catalogue.is_stored(rel) else access
+        self._save_rule(rel, first)
+        try:
+            entry = self.catalogue.place(rel, pf, incoming)
+        except BaseException:
+            if incoming.exists():  # the old content is still in place, so its own rule is the right one
+                self._save_rule(rel, old)
+            raise
+        if first != access:
+            self._save_rule(rel, access)
+            entry = self.catalogue.apply_rule(entry.file_id)
+        return entry
+
+    def _save_rule(self, rel: str, access: FileAccess | None) -> None:
+        """Change an upload's access rule (None: no rule) on disk and in memory; when it cannot be saved, in neither."""
+        before = self.manifest.access_for(rel)
+        self.manifest.set(rel, access)
+        try:
+            self._save_permissions()
+        except BaseException:
+            self.manifest.set(rel, before)
+            raise
 
     # ---------- formulas ----------
     def stage_formula(self, user_id: str, f: Formula) -> str:
         did = new_draft_id()
         with self._lock:
             self.drafts[did] = (user_id, f)
-            self._save_drafts()
+            try:
+                self._save_drafts()
+            except BaseException:
+                del self.drafts[did]
+                raise
         return did
 
     def approve_formula_draft(self, user: User, draft_id: str) -> Formula:
-        if draft_id not in self.drafts:
-            raise KeyError(draft_id)
-        owner, f = self.drafts[draft_id]
-        if owner != user.id:
-            raise PermissionError("only the owner can approve this draft")
-        saved = self.registry.save(f)
-        del self.drafts[draft_id]
-        self.save_state()
+        with self._lock:
+            if draft_id not in self.drafts:
+                raise KeyError(draft_id)
+            owner, draft = self.drafts[draft_id]
+            if owner != user.id:
+                raise PermissionError("only the owner can approve this draft")
+            before = self.drafts
+            self.drafts = {d: kept for d, kept in before.items() if d != draft_id}
+            try:
+                saved = self._change(lambda f, _: f.save(Formula.from_dict(draft.to_dict())))
+            except BaseException:
+                self.drafts = before
+                raise
         self.audit.append(
             "formula_saved",
             {"user": user.id, "formula": saved.qualified, "version": saved.version, "status": saved.status},
@@ -379,23 +604,115 @@ class Harness:
             raise PermissionError("admins only")
         if f.namespace != ENTERPRISE:
             raise FormulaError("an enterprise formula must use the enterprise namespace")
-        before = {(k.layer, k.owner, k.name) for k in self.kernels.all() if k.status == "flagged"}
-        saved = self.registry.save(f)
-        flagged = [
-            k.name for k in self.kernels.all() if k.status == "flagged" and (k.layer, k.owner, k.name) not in before
-        ]
-        self.save_state()
+        out = self._publish(admin, knowledge.Load([("", f)], [], []))
+        if out.errors:
+            raise FormulaError("; ".join(i.error if i.name == f.name else f"{i.name}: {i.error}" for i in out.errors))
+        saved, flagged = self.registry.get(f.qualified), [k["name"] for k in out.effects["kernels_flagged"]]
         self.audit.append(
             "formula_published",
             {"user": admin.id, "formula": saved.qualified, "version": saved.version, "kernels_flagged": flagged},
         )
         return saved, flagged
 
+    def load_knowledge(self, admin: User, files: list[tuple[str, bytes]], publish: bool) -> dict[str, Any]:
+        """Check an admin's files of formulas and kernels, and publish them when asked and nothing is wrong.
+
+        Whole or not at all: with one error nothing is published, and the result names every error.
+        """
+        if not admin.admin:
+            raise PermissionError("admins only")
+        load = knowledge.read(files, admin.id)
+        if not publish:
+            return knowledge.plan(load, self.registry, self.kernels, admin.id).view(False)
+        out = self._publish(admin, load)
+        if not out.errors:
+            done = [f"{i.kind} {i.name}@{i.version}" for i in out.items if i.change != "unchanged"]
+            self.audit.append(
+                "knowledge_published",
+                {
+                    "user": admin.id,
+                    "files": [name for name, _ in files],
+                    "published": done,
+                    "kernels_flagged": [k["name"] for k in out.effects["kernels_flagged"]],
+                    "user_formulas_stopped": out.effects["user_formulas_stopped"],
+                },
+            )
+        return out.view(not out.errors)
+
+    def _publish(self, admin: User, load: knowledge.Load) -> knowledge.Outcome:
+        """Try a load on a copy and, when it has no error, put that copy in place at once and save it."""
+        with self._lock, self.registry.lock:  # nothing else changes between the trial and the change
+            out = knowledge.plan(load, self.registry, self.kernels, admin.id)
+            if out.errors:
+                return out
+            before = {self.kernels.key(k) for k in self.kernels.all() if k.status == "flagged"}
+            self._replace(out.registry, out.kernels)
+        flagged = [k for k in self.kernels.all() if k.status == "flagged" and self.kernels.key(k) not in before]
+        if flagged:
+            self._kernels_flagged(flagged, f"published by {admin.id}")
+        return out
+
+    def _change[T](self, change: Callable[[FormulaRegistry, KernelStore], T]) -> T:
+        """Make a change on copies of the formulas and kernels and put them in place saved, or not at all."""
+        flagged: list[tuple[list[Kernel], str]] = []
+        with self._lock, self.registry.lock:
+            trial = self.registry.copy()
+            store = self.kernels.copy(trial)
+            store.on_flagged.append(lambda kernels, cause: flagged.append((kernels, cause)))
+            result = change(trial, store)
+            self._replace(trial, store)
+        for kernels, cause in flagged:
+            self._kernels_flagged(kernels, cause)
+        return result
+
+    def _replace(self, registry: FormulaRegistry, kernels: KernelStore) -> None:
+        """Put changed copies of the formulas and kernels in place and save them; not saved, nothing changes."""
+        old_formulas, old_kernels = self.registry.adopt(registry), self.kernels.adopt(kernels)
+        try:
+            self.save_state()
+        except BaseException:
+            self.registry.put_back(old_formulas)
+            self.kernels.put_back(old_kernels)
+            raise
+
+    def withdraw_formula(self, admin: User, name: str) -> dict[str, Any]:
+        """Take an enterprise formula out of use; kernels and user formulas that need it stop too."""
+        return self._withdraw(admin, "formula", name, lambda f, _: f.withdraw(f"{ENTERPRISE}.{name}", admin.id))
+
+    def withdraw_kernel(self, admin: User, layer: str, name: str) -> dict[str, Any]:
+        return self._withdraw(admin, "kernel", name, lambda _, k: k.withdraw(layer, name, admin.id))
+
+    def _withdraw(
+        self, admin: User, kind: str, name: str, withdraw: Callable[[FormulaRegistry, KernelStore], object]
+    ) -> dict[str, Any]:
+        if not admin.admin:
+            raise PermissionError("admins only")
+        with self._lock, self.registry.lock:
+            trial = self.registry.copy()
+            store = self.kernels.copy(trial)
+            withdraw(trial, store)
+            effects = knowledge.effects(self.registry, self.kernels, trial, store)
+            self._replace(trial, store)
+        result = {"withdrawn": name, **effects}
+        self.audit.append(f"{kind}_withdrawn", {"user": admin.id, **result})
+        return result
+
     def review_formula(self, admin: User, qualified: str, approved: bool) -> Formula:
-        f = self.registry.clear_review(qualified, approved, admin.id)
-        self.save_state()
+        f = self._change(lambda formulas, _: formulas.clear_review(qualified, approved, admin.id))
         self.audit.append("formula_reviewed", {"user": admin.id, "formula": f.qualified, "status": f.status})
         return f
+
+    # ---------- a user's own kernels ----------
+    def approve_kernel(self, user: User, name: str) -> Kernel:
+        k = self._change(lambda _, kernels: kernels.approve("user", name, user.id, user.id))
+        record = {"user": user.id, "kernel": name, "version": k.version, "hash": k.approval_hash}
+        self.audit.append("kernel_approved", record)
+        return k
+
+    def retire_kernel(self, user: User, name: str) -> Kernel:
+        k = self._change(lambda _, kernels: kernels.retire(name, user.id))
+        self.audit.append("kernel_retired", {"user": user.id, "kernel": name})
+        return k
 
 
 class SeedError(ConfigError):
@@ -411,23 +728,16 @@ def _read_seed_json(path: Path) -> object:
         raise SeedError(f"seed file {path} is not valid JSON: {exc}") from None
 
 
-def _pydantic_reasons(exc: ValidationError) -> str:
-    return "; ".join(f"field {'.'.join(str(x) for x in e['loc']) or '(top level)'}: {e['msg']}" for e in exc.errors())
-
-
-_SEED_KERNEL_META = {"layer", "author", "owner", "version", "status", "approval_hash", "flag_note", "uses"}
-
-
 def _seed_kernel(path: Path, layer: str) -> Kernel:
     """Validate one seed kernel file; any problem is a SeedError naming the file and the field."""
     data = _read_seed_json(path)
     if not isinstance(data, dict):
         raise SeedError(f"seed kernel {path}: expected a JSON object, got {type(data).__name__}")
-    body = {k: v for k, v in data.items() if k not in _SEED_KERNEL_META}
+    body = {k: v for k, v in data.items() if k not in knowledge.KERNEL_META}
     try:
         spec = KernelSpec.model_validate(body)
     except ValidationError as exc:
-        raise SeedError(f"seed kernel {path}: {_pydantic_reasons(exc)}") from None
+        raise SeedError(f"seed kernel {path}: {knowledge.reasons(exc)}") from None
     author = data.get("author", "deployment")
     if not isinstance(author, str) or not author:
         raise SeedError(f"seed kernel {path}: field author: must be a non-empty string")
@@ -441,9 +751,6 @@ def _seed_kernel(path: Path, layer: str) -> Kernel:
         author=author,
         source=spec.source.strip(),
     )
-
-
-_SEED_FORMULA_META = {"namespace", "author", "version", "status", "review_note"}
 
 
 def _seed_formulas(path: Path) -> list[dict]:
@@ -460,9 +767,9 @@ def _seed_formulas(path: Path) -> list[dict]:
         if namespace != ENTERPRISE and not (isinstance(namespace, str) and namespace.startswith("user.")):
             raise SeedError(f"{where}: field namespace: must be 'enterprise' or 'user.<id>'")
         try:
-            spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in _SEED_FORMULA_META})
+            spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in knowledge.FORMULA_META})
         except ValidationError as exc:
-            raise SeedError(f"{where} ({d.get('name', '?')}): {_pydantic_reasons(exc)}") from None
+            raise SeedError(f"{where} ({d.get('name', '?')}): {knowledge.reasons(exc)}") from None
         author = d.get("author", "deployment")
         if not isinstance(author, str) or not author:
             raise SeedError(f"{where}: field author: must be a non-empty string")
@@ -610,6 +917,7 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             max_history_turns=lim.max_history_turns,
             max_conversations_per_user=lim.max_conversations_per_user,
             conversation_ttl_seconds=lim.conversation_ttl_seconds,
+            max_saved_turns=lim.max_saved_turns,
             notebook_max_records=lim.notebook_max_records,
             notebook_max_bytes=lim.notebook_max_bytes,
             max_cells=lim.max_cells,

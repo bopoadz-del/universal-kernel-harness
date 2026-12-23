@@ -237,7 +237,7 @@ def smoke(config: Path, user_id: str | None, question: str, allow_no_sources: bo
     ready = h.versions()["providers_ready"]
     print("providers ready:", json.dumps(ready))
     try:
-        r = h.ask(u, question, "smoke")
+        r = h.ask_once(u, question)
     except (ProviderError, PolicyError) as exc:
         print(f"FAIL: {type(exc).__name__}: {exc}")
         return 1
@@ -347,7 +347,7 @@ def evaluate(
     results = []
     for q in items:
         try:
-            r = h.ask(u, q["question"], f"eval-{q['id']}")
+            r = h.ask_once(u, q["question"])
             misses = score_answer(q, r.answer, r.declined, r.removed, r.sources)
             row = {"id": q["id"], "passed": not misses, "misses": misses, "answer": r.answer, "models": r.models}
         except (ProviderError, PolicyError, ValueError) as exc:

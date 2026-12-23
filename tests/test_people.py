@@ -342,7 +342,7 @@ def test_losing_a_right_ends_the_open_chats(deployment, monkeypatch, change, mea
     monkeypatch.undo()
     if not meanwhile:
         lose()
-    assert (h.conversations.conversations("lea") == []) is ends
+    assert (h.conversations.listing("lea") == []) is ends
     assert (h.notebook.notes("lea", "c1", ("chat",)) == []) is ends
     patch(c, "lea", disabled=False)
     c.post("/api/ask", headers=lea, json=ask | {"question": "And?"})
@@ -355,7 +355,7 @@ def test_a_change_leaves_everyone_elses_chats_alone(deployment):
     c.post("/api/ask", headers=SARA, json={"question": "q", "conversation_id": "c1"})
     add(c, groups=["finance"])
     patch(c, "lea", disabled=True)
-    assert h.conversations.conversations("sara") == ["c1"]
+    assert [c["id"] for c in h.conversations.listing("sara")] == ["c1"]
 
 
 def test_a_user_taken_out_of_the_config_owns_nothing_there_whatever_was_changed_about_them(tmp_path, deployment):
@@ -470,6 +470,6 @@ def test_every_open_chat_ends_with_the_right(deployment, chats):
     lea = add(c, groups=["finance"])
     for n in range(chats):
         c.post("/api/ask", headers=lea, json={"question": "q", "conversation_id": f"c{n}"})
-    assert len(h.conversations.conversations("lea")) == chats
+    assert len(h.conversations.listing("lea")) == chats
     patch(c, "lea", groups=[])
-    assert h.conversations.conversations("lea") == []
+    assert h.conversations.listing("lea") == []

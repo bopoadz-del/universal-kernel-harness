@@ -20,7 +20,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Name, TokenSpec, parse_expiry
-from .state import CorruptStateError, read_state, write_state
+from .state import CorruptStateError, read_state, state_lock, write_state
 
 MAX_TOKENS = 20  # working tokens issued to one person
 TOKEN_ID_CHARS = 12
@@ -188,9 +188,10 @@ class People:
         now = self.now()
         if not any(u.admin and u.token_hashes(now) for u in users.values()):
             raise PeopleError("no admin could sign in after this; give another admin a token first")
-        self._save(saved)
-        self._saved, self._users = saved, users
-        self._apply(users)
+        with state_lock(self.path.parent):  # a backup gets the change with the chats it ends, or neither
+            self._save(saved)
+            self._saved, self._users = saved, users
+            self._apply(users)
 
     def _checked(self, by: User) -> None:
         """The caller must be an admin still: another admin may have changed that since the request came in."""

@@ -96,6 +96,12 @@ def test_publishing_a_changed_formula_reverifies_and_unapproves_kernels(store):
     )
     assert store.visible("u1") == [other] and seen == [(["job"], "enterprise.double v2 saved")]
     assert "expected 6" in store._kernels[("user", "u1", "job")].flag_note
+    store.registry.save(
+        Formula(
+            "double", "enterprise", "double", "n", [FormulaInput("a", "n")], "a * 2", [FormulaTest({"a": 2}, 4)], "x"
+        )
+    )
+    assert store.approve("user", "job", "u1", "u1").flag_note == ""  # right again: the old note goes
 
 
 def test_kernel_using_a_formula_through_another_formula_is_reverified(store):
