@@ -909,7 +909,7 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
     h = Harness(
         settings,
         build_router(cfg, client),
-        Budgets(b.max_rounds, b.max_tokens, b.max_seconds, b.worker_rounds, b.max_workers),
+        Budgets(b.max_rounds, b.max_tokens, b.max_seconds, b.worker_rounds, b.max_workers, b.correction_rounds),
         Limits(  # by keyword, so a field added to Limits can never shift another's value
             max_question_chars=lim.max_question_chars,
             rate_limit_per_minute=lim.rate_limit_per_minute,

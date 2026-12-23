@@ -186,6 +186,7 @@ class BudgetSpec(_Strict):
     max_seconds: Annotated[float, Field(gt=0, le=3600)] = 300.0
     worker_rounds: Annotated[int, Field(ge=1, le=100)] = 6
     max_workers: Annotated[int, Field(ge=1, le=32)] = 4
+    correction_rounds: Annotated[int, Field(ge=0, le=5)] = 1
 
 
 class LimitsSpec(_Strict):

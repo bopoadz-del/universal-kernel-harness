@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 import uuid
 from collections.abc import Callable
@@ -20,10 +21,22 @@ from .history import Context
 from .kernels import KernelError, kernel_from_draft
 from .notebook import CHAT, NOTE_FIELDS, PERMANENT, SCOPES, USER_CHOICE, Note, NotebookError, render
 from .sandbox import Sandbox, SandboxError
-from .types import FINISH_REFUSED, FINISH_TRUNCATED, Message, ModelResponse, PolicyError, ToolCall, ToolSpec, Usage
+from .types import (
+    FINISH_REFUSED,
+    FINISH_TRUNCATED,
+    Message,
+    ModelResponse,
+    PolicyError,
+    ProviderError,
+    ToolCall,
+    ToolSpec,
+    Usage,
+)
 
 if TYPE_CHECKING:
     from .harness import Harness
+
+log = logging.getLogger("kharness.orchestrator")
 
 STANDING_RULES = """You answer work questions for {enterprise} using ONLY the company's files and registered formulas.
 Rules that never change:
@@ -85,6 +98,11 @@ TRUNCATED_NUDGE = (
     "Your last reply was cut off at the output-token limit, so it was discarded. "
     "Reply again more briefly: fewer tool calls at once, or a shorter answer."
 )
+# what the model is told when the exit check would remove figures from its answer, and it may write it once more
+CORRECTION = """These figures in your answer have no verified source and would be removed from it:
+{wrong}
+Write the whole answer again, with everything the question asks for. For each of these figures: tag it with the source
+it was read from or call the formula that gives it, or leave it out where the question does not need it."""
 TRUNCATED_NOTE = "The answer was cut off at the model's output-token limit, so part of it may be missing."
 MODEL_REFUSED = "This question was not answered: the model declined to answer it."
 
@@ -96,6 +114,7 @@ class Budgets:
     max_seconds: float = 300.0
     worker_rounds: int = 6
     max_workers: int = 4
+    correction_rounds: int = 1  # how often the model may correct an answer that has figures without a verified source
 
 
 @dataclass
@@ -316,6 +335,7 @@ class Session:
         # the model's own final turn, when it wrote the answer: its provider may want its reasoning back next turn
         self.reply: Message | None = None
         self.trace: list[dict] = []
+        self.corrected: list[dict] = []  # what the exit check found in answers the model was asked to correct
         self.usage = Usage()
         self.models: list[str] = []
         # Classes of the earlier turns whose text this session replays to a model (see history.ConversationStore).
@@ -686,13 +706,23 @@ class Session:
             *history,
             Message("user", question),
         ]
-        final_text = None
+        best: ModelResponse | None = None  # the answer with the fewest figures to remove, and how many those are
+        fewest = 0
+        corrections = b.correction_rounds
         tool_rounds = 0
         for _ in range(b.max_rounds):
             if self.over_budget():
                 break
-            resp = self._complete("orchestrator", messages, ORCHESTRATOR_TOOLS)
+            try:
+                resp = self._complete("orchestrator", messages, ORCHESTRATOR_TOOLS)
+            except (ProviderError, PolicyError) as exc:
+                if best is None:
+                    raise
+                log.warning("an answer could not be corrected; the first one stands", extra={"reason": str(exc)})
+                break
             if resp.finish == FINISH_REFUSED:
+                if best is not None:
+                    break
                 return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
             if resp.finish == FINISH_TRUNCATED:
                 # never run half a tool call or present half an answer as final: ask again, shorter
@@ -700,24 +730,38 @@ class Session:
                 continue
             messages.append(resp.as_message())
             if not resp.tool_calls:
-                final_text = resp.text
-                break
+                checked = self._check(resp.text, question)
+                if best is None or len(checked.removed) < fewest:
+                    best, fewest = resp, len(checked.removed)
+                if not checked.removed or not corrections:
+                    break
+                corrections -= 1
+                self.corrected += checked.removed
+                wrong = "\n".join(f"- {r['figure']}: {r['reason']}" for r in checked.removed)
+                messages.append(Message("user", CORRECTION.format(wrong=wrong)))
+                continue
             tool_rounds += 1
             for c in resp.tool_calls:
                 messages.append(
                     Message("tool", self.run_tool(c, ORCHESTRATOR_TOOLS), tool_call_id=c.id, tool_name=c.name)
                 )
         note = ""
-        if final_text is None:
+        if best is None:
             messages.append(Message("user", FINAL_NUDGE))
             resp = self._complete("orchestrator", messages, [])
             if resp.finish == FINISH_REFUSED:
                 return self._finish(question, CheckedAnswer(text=MODEL_REFUSED), declined=True, started=started)
-            final_text = resp.text
+            best = resp
             note = TRUNCATED_NOTE if resp.finish == FINISH_TRUNCATED else ""
-        self.reply = resp.as_text()
-        checked = check_answer(
-            final_text,
+        self.reply = best.as_text()
+        checked = self._check(best.text, question)  # as everything stands at the exit
+        suggest = tool_rounds >= 2 and not any(k["layer"] == "user" for k in self.loaded_kernels)
+        return self._finish(question, checked, declined=False, started=started, suggest=suggest, note=note)
+
+    def _check(self, text: str, question: str) -> CheckedAnswer:
+        """The exit check over a text of this session. `question`: whose own figures need no source in it."""
+        return check_answer(
+            text,
             question,
             self.sandbox.evidence,
             self.h.registry,
@@ -728,8 +772,6 @@ class Session:
             admin=self.admin,
             user_choices=self.user_choices(),
         )
-        suggest = tool_rounds >= 2 and not any(k["layer"] == "user" for k in self.loaded_kernels)
-        return self._finish(question, checked, declined=False, started=started, suggest=suggest, note=note)
 
     def _finish(
         self,
@@ -754,6 +796,7 @@ class Session:
             "files_behind": sorted(self.files()),
             "sources": checked.sources,
             "removed": checked.removed,
+            "corrected": self.corrected,
             "models": self.models,
             "cost": {
                 "tokens_in": self.usage.input_tokens,
