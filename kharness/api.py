@@ -25,9 +25,11 @@ from .drawings import DrawingError, VisionNotConfigured, read_catalogue_drawing
 from .formulas import ENTERPRISE, FormulaError, FormulaSpec
 from .harness import Harness, User, load_config
 from .kernels import KernelError
+from .knowledge import KERNEL_LAYERS, export
 from .types import PolicyError, ProviderError
 
 UI = Path(__file__).parent / "ui" / "index.html"
+ADMIN_UI = UI.with_name("admin.html")
 log = logging.getLogger("kharness.api")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _INLINE = re.compile(r"<(script|style)>(.*?)</\1>", re.S)
@@ -112,6 +114,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     app = FastAPI(title="Universal Kernel Harness")
     limiter = limiter or RateLimiter(harness.limits.rate_limit_per_minute)
     csp = content_security_policy(UI.read_text(encoding="utf-8"))
+    admin_csp = content_security_policy(ADMIN_UI.read_text(encoding="utf-8"))
 
     @app.middleware("http")
     async def access_log(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -143,7 +146,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             level = logging.WARNING  # 502/503: a provider or readiness problem, not a crash
         log.log(level, "request", extra=fields)
         response.headers["X-Request-ID"] = rid
-        response.headers.update(security_headers(request, csp))
+        response.headers.update(security_headers(request, admin_csp if request.url.path == "/admin" else csp))
         return response
 
     def user(request: Request, authorization: str = Header(default="")) -> User:
@@ -172,6 +175,11 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(UI)
+
+    @app.get("/admin")
+    def admin_page() -> FileResponse:
+        """The admin's page. It holds no data: every call it makes needs an admin's token."""
+        return FileResponse(ADMIN_UI)
 
     def signed_in(authorization: str = Header(default="")) -> User | None:
         """The caller when a valid token came with the request, else None (no error: the route is public)."""
@@ -340,6 +348,51 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from None
         return {"name": f.qualified, "version": f.version, "status": f.status, "kernels_flagged": flagged}
 
+    @app.get("/api/admin/knowledge")
+    def knowledge_list(u: User = Depends(admin)) -> dict:
+        """Every enterprise formula, and every domain and enterprise kernel, in full and in any status."""
+        return {
+            "formulas": [f.to_dict() for f in harness.registry.enterprise()],
+            "kernels": [k.to_dict() for k in harness.kernels.all() if k.layer in KERNEL_LAYERS],
+        }
+
+    @app.get("/api/admin/knowledge/export")
+    def knowledge_export(u: User = Depends(admin)) -> JSONResponse:
+        """What is published now, as one file that `POST /api/admin/knowledge` takes."""
+        name = 'attachment; filename="formulas-and-kernels.json"'
+        return JSONResponse(export(harness.registry, harness.kernels), headers={"Content-Disposition": name})
+
+    @app.post("/api/admin/knowledge")
+    def load_knowledge(
+        files: Annotated[list[UploadFile], File()],
+        publish: Annotated[bool, Form()] = False,
+        u: User = Depends(admin),
+    ) -> dict:
+        """Check files of formulas and kernels; with `publish`, put them in use when nothing in them is wrong."""
+        left = harness.limits.max_upload_bytes
+        given = []
+        for f in files:
+            data = f.file.read(left + 1)
+            left -= len(data)
+            if left < 0:
+                raise HTTPException(413, f"the files are larger than {harness.limits.max_upload_bytes} bytes together")
+            given.append((f.filename or "file", data))
+        return harness.load_knowledge(u, given, publish)
+
+    @app.post("/api/admin/formulas/{name}/withdraw")
+    def withdraw_formula(name: str, u: User = Depends(admin)) -> dict:
+        try:
+            return harness.withdraw_formula(u, name)
+        except FormulaError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post("/api/admin/kernels/{layer}/{name}/withdraw")
+    def withdraw_kernel(layer: str, name: str, u: User = Depends(admin)) -> dict:
+        try:
+            return harness.withdraw_kernel(u, layer, name)
+        except KernelError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.post("/api/ask")
     def ask(body: AskBody, u: User = Depends(rate_limited)) -> dict:
         if len(body.question) > harness.limits.max_question_chars:
@@ -415,6 +468,9 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             "parse_failures": harness.catalogue.failure_list(),
             "files_without_permission_rule": sorted(harness.catalogue.unmatched),
             "pending_formula_reviews": pending,
+            "suspended_formulas": [
+                {"name": f.qualified, "note": f.review_note} for f in harness.registry.all() if f.status == "suspended"
+            ],
             "flagged_kernels": flagged,
             "versions": harness.versions(),
         }

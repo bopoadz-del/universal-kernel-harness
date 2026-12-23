@@ -306,11 +306,11 @@ def validate_expression(expr: str) -> ast.Expression:
 MAX_CALL_RECORDS = 10_000
 
 
-def _locked[F: Callable[..., Any]](fn: F) -> F:
-    """Run a FormulaRegistry method under the registry's lock (re-entrant: methods call one another)."""
+def locked[F: Callable[..., Any]](fn: F) -> F:
+    """Run a method under its object's `lock` (re-entrant: methods call one another)."""
 
     @functools.wraps(fn)
-    def wrapper(self: FormulaRegistry, *args: Any, **kwargs: Any) -> Any:
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         with self.lock:
             return fn(self, *args, **kwargs)
 
@@ -352,6 +352,35 @@ class RecentCalls:
             return len(self._items)
 
 
+def same_formula(a: Formula, b: Formula) -> bool:
+    """The same definition, whatever its version, author and status."""
+    parts = ("qualified", "quantity", "unit", "inputs", "expression", "tests", "source")
+    return all(getattr(a, p) == getattr(b, p) for p in parts)
+
+
+@functools.lru_cache(maxsize=10_000)
+def _called(expression: str) -> frozenset[str]:
+    """The formulas an expression calls, by qualified name; none when it is not a valid expression."""
+    try:
+        tree = validate_expression(expression)
+    except FormulaError:
+        return frozenset()
+    targets = (_dotted(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call))
+    return frozenset(t for t in targets if t and "." in t)
+
+
+def by_dependency(formulas: list[Formula]) -> list[Formula]:
+    """The formulas with each one after those it calls, else in the order given (as are any that call in a circle)."""
+    left, out = list(formulas), []
+    while left:
+        waiting = {f.qualified for f in left}
+        ready = [f for f in left if not (_called(f.expression) - {f.qualified}) & waiting] or left
+        out += ready
+        placed = {f.qualified for f in ready}
+        left = [f for f in left if f.qualified not in placed]
+    return out
+
+
 class FormulaRegistry:
     def __init__(self, max_calls: int = MAX_CALL_RECORDS) -> None:
         self._formulas: dict[str, Formula] = {}
@@ -365,7 +394,7 @@ class FormulaRegistry:
         for fn in list(self.listeners):
             fn(f, event)
 
-    @_locked
+    @locked
     def dependents(self, qualified: str) -> set[str]:
         """The formula itself and every formula that calls it, directly or through other formulas."""
         out = {qualified}
@@ -375,33 +404,23 @@ class FormulaRegistry:
             for f in self._formulas.values():
                 if f.qualified in out:
                     continue
-                if self._callees(f) & out:
+                if _called(f.expression) & out:
                     out.add(f.qualified)
                     changed = True
         return out
 
-    @staticmethod
-    def _callees(f: Formula) -> set[str]:
-        try:
-            tree = validate_expression(f.expression)
-        except FormulaError:
-            return set()
-        names = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                target = _dotted(node.func)
-                if target and "." in target:
-                    names.add(target)
-        return names
-
     # ---- lookup ----
-    @_locked
+    @locked
+    def find(self, qualified: str) -> Formula | None:
+        return self._formulas.get(qualified)
+
+    @locked
     def get(self, qualified: str) -> Formula:
         if qualified not in self._formulas:
             raise FormulaError(f"no formula named {qualified!r}")
         return self._formulas[qualified]
 
-    @_locked
+    @locked
     def visible(self, user_id: str) -> list[Formula]:
         with self.lock:
             return self._visible(user_id)
@@ -410,15 +429,15 @@ class FormulaRegistry:
         own = f"user.{user_id}"
         return [f for f in self._formulas.values() if f.namespace in (ENTERPRISE, own)]
 
-    @_locked
+    @locked
     def all(self) -> list[Formula]:
         return list(self._formulas.values())
 
-    @_locked
+    @locked
     def enterprise(self) -> list[Formula]:
         return [f for f in self._formulas.values() if f.namespace == ENTERPRISE]
 
-    @_locked
+    @locked
     def index(self, user_id: str) -> list[dict]:
         return [
             {
@@ -548,14 +567,14 @@ class FormulaRegistry:
             raise FormulaError(f"{f.qualified}: result is not a finite number")
         return result
 
-    @_locked
+    @locked
     def evaluate(self, f: Formula, values: dict[str, float]) -> float:
         try:
             return self._run(f, values, 0, time.monotonic() + TIME_LIMIT)
         except RecursionError:
             raise FormulaError(f"{f.qualified}: formula nests too deeply to evaluate") from None
 
-    @_locked
+    @locked
     def call(self, qualified: str, inputs: dict[str, Any], user_id: str) -> CallRecord:
         """Answer-time call. Inputs are {name: {"value": x, "unit": u}}; a wrong unit or range is refused."""
         f = self.get(qualified)
@@ -598,7 +617,7 @@ class FormulaRegistry:
             if not math.isclose(got, t.expected, rel_tol=1e-9, abs_tol=t.tolerance):
                 raise FormulaError(f"{f.qualified}: test {t.inputs} expected {t.expected}, got {got}")
 
-    @_locked
+    @locked
     def save(self, f: Formula) -> Formula:
         validate_expression(f.expression)
         if f.namespace != ENTERPRISE and not f.namespace.startswith("user."):
@@ -623,16 +642,67 @@ class FormulaRegistry:
         self._notify(f, "saved")
         return f
 
+    @locked
+    def suspend_broken_callers(self, changed: set[str]) -> None:
+        """Suspend every user's formula that calls one of `changed`, directly or through others, and now fails its
+        test cases, as the next start would."""
+        callers = set().union(*(self.dependents(q) for q in changed)) - changed
+        for f in [self._formulas[q] for q in sorted(callers)]:
+            if f.namespace == ENTERPRISE or f.status != "active":
+                continue
+            try:
+                self._run_tests(f)
+            except FormulaError as exc:
+                f.status, f.review_note = "suspended", f"its test cases no longer hold: {exc}"
+                self._notify(f, "suspended")
+
+    @locked
+    def withdraw(self, qualified: str, admin: str) -> Formula:
+        """Take an enterprise formula out of use. Refused while another enterprise formula calls it."""
+        f = self.get(qualified)
+        if f.namespace != ENTERPRISE or f.status != "active":
+            raise FormulaError(f"{qualified} is not an active enterprise formula")
+        callers = [
+            g.qualified
+            for g in self.enterprise()
+            if g is not f and g.status == "active" and qualified in _called(g.expression)
+        ]
+        if callers:
+            raise FormulaError(f"{qualified} is used by {', '.join(callers)}: change or withdraw those first")
+        f.status, f.review_note = "suspended", f"withdrawn by {admin}"
+        self._notify(f, "suspended")
+        self.suspend_broken_callers({qualified})
+        return f
+
+    # ---- a copy to try changes on, taken back whole ----
+    @locked
+    def copy(self) -> FormulaRegistry:
+        """A registry with its own copy of every formula, and no listeners."""
+        other = FormulaRegistry()
+        other._formulas = {q: Formula.from_dict(f.to_dict()) for q, f in self._formulas.items()}
+        return other
+
+    @locked
+    def adopt(self, other: FormulaRegistry) -> dict[str, Formula]:
+        """Take over the formulas of a changed copy, all at once; returns the ones replaced, for `put_back`."""
+        before, self._formulas = self._formulas, other._formulas
+        return before
+
+    @locked
+    def put_back(self, before: dict[str, Formula]) -> None:
+        self._formulas = before
+
     def _signature(self, f: Formula) -> tuple:
         return tuple(sorted((i.name, i.unit) for i in f.inputs))
 
     def _collision_check(self, f: Formula) -> None:
-        for e in self.enterprise():
+        current = [e for e in self.enterprise() if e.status == "active"]  # a withdrawn one holds no name or quantity
+        for e in current:
             if e.name == f.name:
                 raise FormulaError(f"tier 1: {f.name!r} is an enterprise formula name")
             if e.quantity == f.quantity:
                 raise FormulaError(f"tier 2: quantity {f.quantity!r} is already defined by {e.qualified}")
-        for e in self.enterprise():
+        for e in current:
             if self._signature(e) == self._signature(f):
                 diffs = []
                 for t in e.tests:
@@ -644,7 +714,7 @@ class FormulaRegistry:
                 f.review_note = json.dumps({"near_duplicate_of": e.qualified, "comparison": diffs})
                 return
 
-    @_locked
+    @locked
     def clear_review(self, qualified: str, approved: bool, reviewer: str) -> Formula:
         f = self.get(qualified)
         if f.status != "pending_review":
@@ -669,29 +739,33 @@ class FormulaRegistry:
                 self._notify(f, "suspended")
 
     # ---- persistence ----
-    @_locked
+    @locked
     def dump(self) -> list[dict]:
         with self.lock:
             return [f.to_dict() for f in self._formulas.values()]
 
-    @_locked
-    def load(self, items: list[dict]) -> None:
-        """Load saved or seed formulas. A saved formula that no longer passes its re-check is suspended, not fatal."""
+    @locked
+    def load(self, items: list[dict], seed: bool = False) -> None:
+        """Load saved or seed formulas.
+
+        A saved formula that no longer passes its re-check is suspended, never fatal: the service starts, and the
+        admin sees it. A shipped seed that fails is a mistake in the deployment, and is raised.
+        """
         if not isinstance(items, list):
             raise FormulaError("formula list expected")
         parsed = [Formula.from_dict(d) for d in items]
-        enterprise = [f for f in parsed if f.namespace == ENTERPRISE]
-        users = [f for f in parsed if f.namespace != ENTERPRISE]
+        enterprise = by_dependency([f for f in parsed if f.namespace == ENTERPRISE])
+        users = by_dependency([f for f in parsed if f.namespace != ENTERPRISE])
         for f in enterprise + users:
-            status, note, version = f.status, f.review_note, f.version
-            if status != "active" and f.namespace != ENTERPRISE:
+            version = f.version
+            if f.status != "active":
                 validate_expression(f.expression)  # suspended or pending: restored as is, never run unchecked
                 self._formulas[f.qualified] = f
                 continue
             try:
                 self.save(f)
             except FormulaError as exc:
-                if f.namespace == ENTERPRISE:
+                if seed and f.namespace == ENTERPRISE:
                     raise
                 log.error(
                     "saved formula failed its re-check; suspended", extra={"formula": f.qualified, "reason": str(exc)}
@@ -699,8 +773,6 @@ class FormulaRegistry:
                 f.status, f.review_note = "suspended", f"failed re-check on load: {exc}"
                 self._formulas[f.qualified] = f
                 continue
-            if status != "active":
-                f.status, f.review_note = status, note
             f.version = version
 
 

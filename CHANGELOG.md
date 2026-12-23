@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- An admin page at `/admin`: load formulas and kernels from files, review near-duplicates, see what needs attention,
+  withdraw a formula or kernel, and download everything published. Until now kernels could only ship with a deployment.
+
 ### Providers
 - DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
 - `models[].request_fields` adds what one model needs to its requests.
@@ -16,6 +20,9 @@
 - The AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; ingress CIDR and log retention are settable.
 
 ### Fixed
+- Changing an enterprise formula could leave another one failing its own test cases, and the service then refused to
+  start again. Such a change is refused, saved formulas load in the order they need each other, and a saved formula that
+  fails its re-check is suspended and listed for the admin.
 - An OpenAI-compatible model that thinks (DeepSeek and others) gets its reasoning back with the turns it wrote; without
   it the provider refuses the second request of any question that uses a tool.
 - A reply the provider aborted part-way is a failed call, retried or passed to the next model, never an answer.

@@ -256,7 +256,10 @@ Zones are `x0,y0,x1,y1` in PDF points from the top-left corner of the page as di
 | `GET /api/files`, `POST /api/files` | list files; upload (413 over the size cap, 400 for an unknown data class or bad name) |
 | `GET /api/kernels`, `POST /api/kernels/{name}/approve`, `.../retire` | kernels |
 | `GET /api/formulas`, `POST /api/formulas/drafts/{id}/approve` | formulas; only a draft's owner may approve it |
-| `POST /api/formulas/review`, `POST /api/admin/formulas` | admin: clear near-duplicates; publish an enterprise formula (re-verifies dependent kernels and flags any that fail) |
+| `POST /api/formulas/review`, `POST /api/admin/formulas` | admin: clear near-duplicates; publish an enterprise formula (re-verifies dependent kernels and flags any that fail; 400 when another enterprise formula's test cases would fail) |
+| `POST /api/admin/knowledge` | admin: check files of formulas and kernels (multipart `files`), and with `publish=true` put them in use, whole or not at all; see [Loading formulas and kernels](#loading-formulas-and-kernels) |
+| `GET /api/admin/knowledge`, `.../export` | admin: every enterprise formula and every domain and enterprise kernel, in any status; what is published now, as one file that can be loaded again |
+| `POST /api/admin/formulas/{name}/withdraw`, `POST /api/admin/kernels/{layer}/{name}/withdraw` | admin: take one out of use (400 while another enterprise formula calls it); publishing it again brings it back |
 | `GET /api/notebook?conversation_id=`, `DELETE /api/conversations/{id}` | the user's live notes of both scopes; end a chat (its history and chat notebook are dropped) |
 | `POST /api/ask` | ask (413 over the length cap, 429 over the per-user rate limit, 409 policy refusal, 502 when every provider failed) |
 | `POST /api/drawings/read` | read one zone of a catalogued PDF the user may read: `{"file", "page", "zone": [x0, y0, x1, y1], "name"}` (404 for a file the user cannot read, 400 for a bad page or zone, 409 when the file's data class may not go to the vision provider, 502 when every vision model failed, 503 with no vision section); every attempt is audited: `drawing_read`, `drawing_read_failed`, or `drawing_read_refused` with the reason when the file, its type (only `.pdf` is opened), its data class, the page or the zone stopped the read before any model was asked |
@@ -269,6 +272,30 @@ An answer from `/api/ask` says how the model finished. A model that declines get
 Malformed requests, including formulas too long or too deeply nested to evaluate, get 4xx answers. An unexpected error returns 500 with `{"detail": "internal error", "request_id": ...}` and is logged with its traceback under that id.
 
 When every approved model fails, `/api/ask` returns 502 with `{"detail": {"message": ..., "failures": [{"provider", "model", "kind", "status", "reason"}]}}`. Each failure and each fallback is also logged (`provider call failed`, with provider, model, kind, status, a reason cut to 200 characters with API keys and bearer tokens redacted, and what happens next). Every request is logged as one JSON line with `request_id` (from `X-Request-ID` when given, and echoed back), `user`, `method`, `route`, `status`, `latency_ms` and `error` when there was one.
+
+### Loading formulas and kernels
+
+The admin page (`/admin`, linked from the chat page for admins) and `POST /api/admin/knowledge` take JSON files. A file is a list of formulas and kernels, one of them, or `{"formulas": [...], "kernels": [...]}`, in the format of `example/data/formulas.json` and `example/data/kernels/enterprise/*.json`:
+
+```json
+{
+  "formulas": [{
+    "name": "gross_margin", "quantity": "gross_margin", "unit": "ratio",
+    "inputs": [{"name": "revenue", "unit": "USD", "min": 0}, {"name": "cost", "unit": "USD"}],
+    "expression": "(revenue - cost) / revenue",
+    "tests": [{"inputs": {"revenue": 100, "cost": 60}, "expected": 0.4}],
+    "source": "Finance policy, section 2"
+  }],
+  "kernels": [{
+    "name": "margin_by_region", "layer": "enterprise",
+    "purpose": "Gross margin of one region", "when_to_use": "margin questions about a region",
+    "steps": ["read the region's revenue and cost", "call enterprise.gross_margin"],
+    "examples": [{"formula": "enterprise.gross_margin", "inputs": {"revenue": 200, "cost": 150}, "expected": 0.25}]
+  }]
+}
+```
+
+The files are tried on a copy first: every formula's test cases and every kernel's worked examples run, formulas in the order they need each other. The answer lists each one as new, changed, unchanged or an error, with the kernels and the users' formulas the change would stop. With one error nothing is published. A change that would break the test cases of another published formula is an error, until a corrected version of that one is loaded with it.
 
 ## Run it in Docker
 
@@ -395,5 +422,5 @@ The shipped configs price each cloud model per million tokens, for the cost figu
 1. Point `providers` at the model servers or APIs it approves and list them in `allowed_providers`.
 2. Give each model a profile with the data classes it may receive. Restricted files, and every later turn of a conversation that read one, then go only to models allowed them.
 3. Put the company's files in `<data_dir>/files/` and its permissions in `<data_dir>/permissions.json` (file, folder or glob to owner, readers, data class; see [File permissions](#file-permissions)). Check `files_without_permission_rule` in `/api/admin/status`: those files are admin-only.
-4. Put enterprise formulas in `<data_dir>/formulas.json` and kernels in `<data_dir>/kernels/domain/` and `<data_dir>/kernels/enterprise/`.
+4. Load the company's formulas and kernels on the admin page (`/admin`), or ship them with the deployment: formulas in `<data_dir>/formulas.json`, kernels in `<data_dir>/kernels/domain/` and `<data_dir>/kernels/enterprise/`. Shipped ones are read at the first start only; afterwards the state directory holds them, and changes go through the admin page.
 5. Run `kharness check-config --require-provider`, then `kharness eval` with a question set for that company against each model before it answers real questions.

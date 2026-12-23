@@ -21,7 +21,7 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
 | Corrupt state file | the process refuses to start and names the file | restore the file from EFS backup, or set `allow_state_reset: true` to start from the seed (audited) |
 | Torn audit line | `audit_recovered` entry, shown in admin status | nothing; the partial line is kept beside the log |
 | Audit anchor mismatch | `audit.tail_error` in admin status, `verify-audit` fails | restore `audit.jsonl` from backup; treat as possible tampering |
-| Flagged kernel | listed in admin status | review the kernel against the current formulas; retire or re-approve it |
+| Flagged kernel | listed in admin status | correct it and load it on the admin page (`/admin`), or withdraw it; a user's own kernel is theirs to re-approve |
 
 ## Deploy and roll back
 

@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from . import knowledge
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
 from .catalogue import Catalogue, CatalogueEntry, FileAccess, ParseLimits, PermissionsManifest
@@ -195,7 +196,7 @@ class Harness:
         seed = self.data_dir / "formulas.json"
         if seed.exists():
             try:
-                self.registry.load(_seed_formulas(seed))
+                self.registry.load(_seed_formulas(seed), seed=True)
             except FormulaError as exc:
                 raise SeedError(f"seed formulas {seed}: {exc}") from None
 
@@ -367,17 +368,85 @@ class Harness:
             raise PermissionError("admins only")
         if f.namespace != ENTERPRISE:
             raise FormulaError("an enterprise formula must use the enterprise namespace")
-        before = {(k.layer, k.owner, k.name) for k in self.kernels.all() if k.status == "flagged"}
-        saved = self.registry.save(f)
-        flagged = [
-            k.name for k in self.kernels.all() if k.status == "flagged" and (k.layer, k.owner, k.name) not in before
-        ]
-        self.save_state()
+        out = self._publish(admin, knowledge.Load([("", f)], [], []))
+        if out.errors:
+            raise FormulaError("; ".join(i.error if i.name == f.name else f"{i.name}: {i.error}" for i in out.errors))
+        saved, flagged = self.registry.get(f.qualified), [k["name"] for k in out.effects["kernels_flagged"]]
         self.audit.append(
             "formula_published",
             {"user": admin.id, "formula": saved.qualified, "version": saved.version, "kernels_flagged": flagged},
         )
         return saved, flagged
+
+    def load_knowledge(self, admin: User, files: list[tuple[str, bytes]], publish: bool) -> dict[str, Any]:
+        """Check an admin's files of formulas and kernels, and publish them when asked and nothing is wrong.
+
+        Whole or not at all: with one error nothing is published, and the result names every error.
+        """
+        if not admin.admin:
+            raise PermissionError("admins only")
+        load = knowledge.read(files, admin.id)
+        if not publish:
+            return knowledge.plan(load, self.registry, self.kernels, admin.id).view(False)
+        out = self._publish(admin, load)
+        if not out.errors:
+            done = [f"{i.kind} {i.name}@{i.version}" for i in out.items if i.change != "unchanged"]
+            self.audit.append(
+                "knowledge_published",
+                {
+                    "user": admin.id,
+                    "files": [name for name, _ in files],
+                    "published": done,
+                    "kernels_flagged": [k["name"] for k in out.effects["kernels_flagged"]],
+                    "user_formulas_suspended": out.effects["user_formulas_suspended"],
+                },
+            )
+        return out.view(not out.errors)
+
+    def _publish(self, admin: User, load: knowledge.Load) -> knowledge.Outcome:
+        """Try a load on a copy and, when it has no error, put that copy in place at once and save it."""
+        with self._lock, self.registry.lock:  # nothing else changes between the trial and the change
+            out = knowledge.plan(load, self.registry, self.kernels, admin.id)
+            if out.errors:
+                return out
+            before = {self.kernels.key(k) for k in self.kernels.all() if k.status == "flagged"}
+            self._replace(out.registry, out.kernels)
+        flagged = [k for k in self.kernels.all() if k.status == "flagged" and self.kernels.key(k) not in before]
+        if flagged:
+            self._kernels_flagged(flagged, f"published by {admin.id}")
+        return out
+
+    def _replace(self, registry: FormulaRegistry, kernels: KernelStore) -> None:
+        """Put changed copies of the formulas and kernels in place and save them; not saved, nothing changes."""
+        old_formulas, old_kernels = self.registry.adopt(registry), self.kernels.adopt(kernels)
+        try:
+            self.save_state()
+        except BaseException:
+            self.registry.put_back(old_formulas)
+            self.kernels.put_back(old_kernels)
+            raise
+
+    def withdraw_formula(self, admin: User, name: str) -> dict[str, Any]:
+        """Take an enterprise formula out of use; kernels and user formulas that need it stop too."""
+        return self._withdraw(admin, "formula", name, lambda f, _: f.withdraw(f"{ENTERPRISE}.{name}", admin.id))
+
+    def withdraw_kernel(self, admin: User, layer: str, name: str) -> dict[str, Any]:
+        return self._withdraw(admin, "kernel", name, lambda _, k: k.withdraw(layer, name, admin.id))
+
+    def _withdraw(
+        self, admin: User, kind: str, name: str, withdraw: Callable[[FormulaRegistry, KernelStore], object]
+    ) -> dict[str, Any]:
+        if not admin.admin:
+            raise PermissionError("admins only")
+        with self._lock, self.registry.lock:
+            trial = self.registry.copy()
+            store = self.kernels.copy(trial)
+            withdraw(trial, store)
+            effects = knowledge.effects(self.registry, self.kernels, trial, store)
+            self._replace(trial, store)
+        result = {"withdrawn": name, **effects}
+        self.audit.append(f"{kind}_withdrawn", {"user": admin.id, **result})
+        return result
 
     def review_formula(self, admin: User, qualified: str, approved: bool) -> Formula:
         f = self.registry.clear_review(qualified, approved, admin.id)
@@ -399,23 +468,16 @@ def _read_seed_json(path: Path) -> object:
         raise SeedError(f"seed file {path} is not valid JSON: {exc}") from None
 
 
-def _pydantic_reasons(exc: ValidationError) -> str:
-    return "; ".join(f"field {'.'.join(str(x) for x in e['loc']) or '(top level)'}: {e['msg']}" for e in exc.errors())
-
-
-_SEED_KERNEL_META = {"layer", "author", "owner", "version", "status", "approval_hash", "flag_note", "uses"}
-
-
 def _seed_kernel(path: Path, layer: str) -> Kernel:
     """Validate one seed kernel file; any problem is a SeedError naming the file and the field."""
     data = _read_seed_json(path)
     if not isinstance(data, dict):
         raise SeedError(f"seed kernel {path}: expected a JSON object, got {type(data).__name__}")
-    body = {k: v for k, v in data.items() if k not in _SEED_KERNEL_META}
+    body = {k: v for k, v in data.items() if k not in knowledge.KERNEL_META}
     try:
         spec = KernelSpec.model_validate(body)
     except ValidationError as exc:
-        raise SeedError(f"seed kernel {path}: {_pydantic_reasons(exc)}") from None
+        raise SeedError(f"seed kernel {path}: {knowledge.reasons(exc)}") from None
     author = data.get("author", "deployment")
     if not isinstance(author, str) or not author:
         raise SeedError(f"seed kernel {path}: field author: must be a non-empty string")
@@ -429,9 +491,6 @@ def _seed_kernel(path: Path, layer: str) -> Kernel:
         author=author,
         source=spec.source.strip(),
     )
-
-
-_SEED_FORMULA_META = {"namespace", "author", "version", "status", "review_note"}
 
 
 def _seed_formulas(path: Path) -> list[dict]:
@@ -448,9 +507,9 @@ def _seed_formulas(path: Path) -> list[dict]:
         if namespace != ENTERPRISE and not (isinstance(namespace, str) and namespace.startswith("user.")):
             raise SeedError(f"{where}: field namespace: must be 'enterprise' or 'user.<id>'")
         try:
-            spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in _SEED_FORMULA_META})
+            spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in knowledge.FORMULA_META})
         except ValidationError as exc:
-            raise SeedError(f"{where} ({d.get('name', '?')}): {_pydantic_reasons(exc)}") from None
+            raise SeedError(f"{where} ({d.get('name', '?')}): {knowledge.reasons(exc)}") from None
         author = d.get("author", "deployment")
         if not isinstance(author, str) or not author:
             raise SeedError(f"{where}: field author: must be a non-empty string")
