@@ -22,8 +22,8 @@
 ### Fixed
 - An upload that cannot be read no longer destroys the stored file of the same name: the new file is read in full first.
 - An upload that is another kind of file under a `.csv`, `.tsv`, `.txt` or `.md` name, or that holds no text or data, is
-  refused; it used to be stored and read as gibberish. Files stored earlier stay listed as they were. A Windows-1252 or
-  UTF-16 text file is read properly.
+  refused; it used to be stored and read as gibberish. So is a PDF or a workbook with a damaged page or sheet, which was
+  read without it. Files stored earlier stay listed as they were. A Windows-1252 or UTF-16 text file is read properly.
 - A change to an upload's access is saved before the content changes, so a failed save or a crash never leaves new
   content readable by someone only the old content was shared with.
 - Sharing an upload with a group you are not in is refused; it used to be dropped without a word.

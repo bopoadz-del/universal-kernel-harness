@@ -246,9 +246,9 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
         for entry in harness.catalogue.entries_for(ids):
             mine = harness.may_change(u, entry)
             e = asdict(entry) | {"version": entry.version[:12], "can_change": mine}
-            readers = e.pop("readers")
+            e.pop("readers")
             if mine:  # who a file is shared with is shown only to those who may change it
-                e["share_groups"] = [r.removeprefix("group:") for r in readers if r.startswith("group:")]
+                e["share_groups"] = [r.removeprefix("group:") for r in entry.readers if r.startswith("group:")]
             out.append(e)
         return out
 

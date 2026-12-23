@@ -12,14 +12,19 @@ import os
 import re
 import threading
 import uuid
+import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .types import DATA_CLASSES, check_data_class
+
+if TYPE_CHECKING:
+    from pypdf import PdfReader
+    from pypdf.generic import StreamObject
 
 SUPPORTED = {".csv", ".tsv", ".xlsx", ".xlsm", ".txt", ".md", ".pdf", ".json"}
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}")
@@ -328,7 +333,10 @@ def parse_file(
     base = f"{file_id}@{version[:8]}"
     filled = False
     if ext in (".csv", ".tsv"):
-        rows = list(csv.reader(io.StringIO(_text(path, pf, upload, True)), delimiter="\t" if ext == ".tsv" else ","))
+        text, delimiter = _text(path, pf, upload, True), "\t" if ext == ".tsv" else ","
+        rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+        if upload and _open_quote(text, delimiter):
+            raise ValueError("a quotation mark is never closed, so the rows after it cannot be told apart")
         filled = not _blank(rows)
         if not rows:
             raise ValueError("the file is empty")
@@ -336,31 +344,31 @@ def parse_file(
     elif ext in (".xlsx", ".xlsm"):
         import openpyxl
 
-        _check_archive(path, limits)
-        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        _check_archive(path, limits, upload)
         cells = 0
-        for ws in wb.worksheets:
-            sheet_rows: list[list] = []
-            formats: list[list[bool]] = []
-            for r in ws.iter_rows():
-                cells += len(r)
-                if cells > limits.max_cells:
-                    wb.close()
-                    raise FileTooLarge(f"the workbook has more than {limits.max_cells} cells")
-                values = [_fmt(getattr(c, "value", None)) for c in r]
-                filled = filled or not _blank(values)
-                if any(v is not None and v != "" for v in values):
-                    sheet_rows.append(values)
-                    formats.append([is_percent_format(getattr(c, "number_format", None)) for c in r])
-            if sheet_rows:
-                pf.tables.append(_table(ws.title, sheet_rows, base, formats))
-        wb.close()
+        with path.open("rb") as fh:  # closed whatever the parser meets
+            wb = openpyxl.load_workbook(fh, data_only=True, read_only=True)
+            for ws in wb.worksheets:
+                sheet_rows: list[list] = []
+                formats: list[list[bool]] = []
+                for r in ws.iter_rows():
+                    cells += len(r)
+                    if cells > limits.max_cells:
+                        raise FileTooLarge(f"the workbook has more than {limits.max_cells} cells")
+                    values = [_fmt(getattr(c, "value", None)) for c in r]
+                    filled = filled or not _blank(values)
+                    if any(v is not None and v != "" for v in values):
+                        sheet_rows.append(values)
+                        formats.append([is_percent_format(getattr(c, "number_format", None)) for c in r])
+                if sheet_rows:
+                    pf.tables.append(_table(ws.title, sheet_rows, base, formats))
+            wb.close()
     elif ext in (".txt", ".md"):
         _paragraphs(pf, _text(path, pf, upload, False), base, "p")
         filled = bool(pf.paragraphs)
     elif ext == ".json":
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        filled = not _blank(data)
+        filled = upload and not _blank(data)
         if isinstance(data, list) and data and all(isinstance(r, dict) for r in data):
             cols = list(dict.fromkeys(k for r in data for k in r))
             pf.tables.append(_table("records", [cols] + [[r.get(c) for c in cols] for r in data], base))
@@ -372,12 +380,16 @@ def parse_file(
         reader = PdfReader(str(path))
         if len(reader.pages) > limits.max_pages:
             raise FileTooLarge(f"the PDF has {len(reader.pages)} pages, more than {limits.max_pages}")
+        if upload:
+            _check_pdf(reader, limits)
         blank = []
         for n, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
             if not text.strip():
                 blank.append(n)
             _paragraphs(pf, text, base, f"page{n}")
+        if upload and blank:
+            _check_blank_pages(path, blank)
         if blank:
             pages = ", ".join(map(str, blank))
             pf.warnings.append(f"no text layer on page(s) {pages}: scanned pages are not read, so they hold no sources")
@@ -396,7 +408,9 @@ _OTHER_KINDS = {
     "an RTF document": re.compile(r"\A\s*\{\\rtf"),
     "a PostScript file": re.compile(r"\A\s*%!PS"),
 }
-_MARKUP = {"a web page or XML": re.compile(r"\A\s*<(!doctype|html|\?xml)\b", re.IGNORECASE)}  # text, but never a table
+_MARKUP = {
+    "a web page or XML": re.compile(r"\A\s*<(!|\?xml\b|(html|head|body|table)\b)", re.IGNORECASE)
+}  # text, but never a table
 _HEAD = 1024  # characters searched for such an opening, as PDF readers do
 _CONTROLS = re.compile(r"[\x00-\x08\x0e-\x19\x1b-\x1f]")
 
@@ -451,14 +465,108 @@ def _blank(value: object) -> bool:
     return value is None or value == {}
 
 
-def _check_archive(path: Path, limits: ParseLimits) -> None:
-    """Refuse an XLSX whose members would unpack past the cap, before any of it is decompressed."""
+def _open_quote(text: str, delimiter: str) -> bool:
+    """True when a quoted cell is still open at the end of a table: it has swallowed every row after it."""
+    if text.count('"') % 2 == 0:
+        return False
+    *_, last = csv.reader(io.StringIO(text + "\nend"), delimiter=delimiter)
+    return last != ["end"]
+
+
+def _check_pdf(reader: PdfReader, limits: ParseLimits) -> None:
+    """Refuse a damaged PDF. The parser reads around damage without a word, so text would go missing or be altered."""
+    from pypdf.generic import DictionaryObject, IndirectObject, StreamObject
+
+    tree = reader.root_object["/Pages"].get_object()
+    listed = tree["/Count"] if isinstance(tree, DictionaryObject) and "/Count" in tree else None
+    if isinstance(listed, int) and listed > len(reader.pages):
+        raise ValueError(f"the PDF is damaged: {listed - len(reader.pages)} of its {listed} pages cannot be found")
+    for n, page in enumerate(reader.pages, start=1):
+        content: Any = page["/Contents"] if "/Contents" in page else []  # noqa: SIM401 - get() keeps a reference
+        parts = [content] if isinstance(content, StreamObject) else content
+        if not isinstance(parts, list) or not all(isinstance(p.get_object(), StreamObject) for p in parts):
+            raise ValueError(f"the PDF is damaged: the content of page {n} cannot be found")
+    left = limits.max_unzipped_bytes
+    for generation, offsets in list(reader.xref.items()):
+        for number in list(offsets):
+            obj = reader.get_object(IndirectObject(number, generation, reader))
+            if isinstance(obj, StreamObject) and obj.get("/Subtype") != "/Image":  # pictures are not read
+                left -= _unpacked_size(_compressed(obj), left)
+
+
+def _check_blank_pages(path: Path, blank: list[int]) -> None:
+    """Refuse a PDF whose pages came out blank because it is broken, not because they are scans or empty.
+
+    Read by the letter of the format, such a page is an error. Pages with text are not held to that: many programs
+    write PDFs that are slightly off and still read well.
+    """
+    from pypdf import PdfReader
+
+    try:
+        pages = PdfReader(str(path), strict=True).pages
+        for n in blank:
+            pages[n - 1].extract_text()
+    except Exception as exc:
+        raise ValueError(f"the PDF is damaged: page {blank[0]} cannot be read ({exc})") from exc
+
+
+def _compressed(stream: StreamObject) -> bytes:
+    """The zlib data in a PDF stream, out of any outer encoding it is wrapped in; nothing when it has none."""
+    from pypdf.generic import ArrayObject, EncodedStreamObject, NameObject
+
+    filters: Any = stream["/Filter"] if "/Filter" in stream else []  # noqa: SIM401 - get() would not follow a reference
+    names = filters if isinstance(filters, list) else [filters]
+    inner = next((i for i, name in enumerate(names) if name in ("/FlateDecode", "/Fl")), None)
+    if inner is None:
+        return b""
+    if inner == 0:
+        return stream._data
+    outer = EncodedStreamObject()
+    outer._data = stream._data
+    outer[NameObject("/Filter")] = ArrayObject(names[:inner])
+    return outer.get_data()
+
+
+def _unpacked_size(data: bytes, most: int) -> int:
+    """The size zlib data unpacks to, checked to its end and against its own checksum, without keeping it.
+
+    What PDF readers allow is allowed: line ends after the data, and a checksum that was cut off.
+    """
+    if not data.strip():
+        return 0
+    size, checksum = 0, 1
+    unpacker = zlib.decompressobj(-zlib.MAX_WBITS)  # the body alone, so its end and its checksum are told apart
+    rest = data[2:]
+    try:
+        if len(data) < 2 or data[0] & 15 != zlib.DEFLATED or int.from_bytes(data[:2]) % 31:
+            raise zlib.error("not zlib data")
+        while rest and not unpacker.eof:
+            piece = unpacker.decompress(rest, 1 << 20)
+            size, checksum, rest = size + len(piece), zlib.adler32(piece, checksum), unpacker.unconsumed_tail
+            if size > most:
+                raise FileTooLarge("the PDF unpacks to more than the size cap")
+    except zlib.error:
+        raise ValueError("the PDF is damaged: part of it cannot be unpacked") from None
+    tail = unpacker.unused_data
+    if not unpacker.eof or (len(tail) >= 4 and int.from_bytes(tail[:4]) != checksum):
+        raise ValueError("the PDF is damaged: part of it is cut off or altered")
+    return size
+
+
+def _check_archive(path: Path, limits: ParseLimits, upload: bool) -> None:
+    """Refuse an XLSX whose members would unpack past the cap, before any of it is decompressed.
+
+    An `upload` with a damaged member is refused too: the parser leaves out a sheet it cannot find, without a word.
+    """
     import zipfile
 
     with zipfile.ZipFile(path) as zf:
         total = sum(i.file_size for i in zf.infolist())
-    if total > limits.max_unzipped_bytes:
-        raise FileTooLarge(f"the workbook unpacks to {total} bytes, more than {limits.max_unzipped_bytes}")
+        if total > limits.max_unzipped_bytes:
+            raise FileTooLarge(f"the workbook unpacks to {total} bytes, more than {limits.max_unzipped_bytes}")
+        bad = zf.testzip() if upload else None
+    if bad is not None:
+        raise ValueError(f"the workbook is damaged: {bad} cannot be read")
 
 
 def is_percent_format(number_format: object) -> bool:

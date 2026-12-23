@@ -1,8 +1,10 @@
 """Uploaded files: a file that cannot be read never replaces a good one; owners replace, share and delete their own."""
 
+import base64
 import io
 import json
 import threading
+import zlib
 
 import openpyxl
 import pytest
@@ -84,6 +86,10 @@ ASCII_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\ntrai
         ("note.txt", b"Pay 1,200 by May", b"%!PS-Adobe-3.0\n(9,900) show\n", None),
         ("plan.csv", V1, b"<!DOCTYPE html>\n<html><body>Please sign in</body></html>", [["North", 1200]]),
         ("plan.csv", V1, b'<?xml version="1.0"?>\n<Workbook></Workbook>', [["North", 1200]]),
+        ("plan.csv", V1, b"<!-- error page -->\n<table><tr><td>Sign in</td></tr></table>", [["North", 1200]]),
+        ("plan.csv", V1, b"<table>\n<tr><td>9</td></tr></table>", [["North", 1200]]),
+        # a quoted cell that never closes swallows every row after it
+        ("plan.csv", V1, b'region,revenue\n"North,1500\nSouth,300\nEast,7\n', [["North", 1200]]),
         # nothing in it, at any depth
         ("plan.json", b'[{"a": 7}]', b"[{}]", [[7]]),
         ("plan.json", b'[{"a": 7}]', b'[[], [null, " "]]', [[7]]),
@@ -306,6 +312,23 @@ def test_a_file_deleted_while_a_question_runs_is_gone_for_that_question(deployme
         box.read_rows(fid)
 
 
+@pytest.mark.parametrize("gone", ["plan.csv", "note.txt"])
+def test_a_search_of_every_file_goes_on_without_one_that_was_deleted(deployment, gone):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    ids = {
+        n: h.upload(sara, n, d, [], "internal")[0].file_id
+        for n, d in (("plan.csv", b"region,x\nNorthern,1\n"), ("note.txt", b"Northern office"))
+    }
+    box = Sandbox(h.catalogue, "sara", sara.groups)
+    before = {x["file_id"] for x in box.grep("North")}
+    assert before >= set(ids.values()) and len(before) == 3
+    h.delete_file(sara, ids[gone])
+    assert {x["file_id"] for x in box.grep("North")} == before - {ids[gone]}
+    with pytest.raises(SandboxError, match="no such file"):  # asked for by name, it is an error
+        box.grep("North", [ids[gone]])
+
+
 def test_a_figure_from_a_file_deleted_before_the_answer_is_not_a_source(deployment):
     h, _, _ = make_harness(deployment, [])
     sara = h.settings.users["sara"]
@@ -362,6 +385,123 @@ def test_a_scanned_pdf_says_so_when_uploaded(deployment):
     c, _, _ = client(deployment)
     r = put(c, SARA, "scan.pdf", make_pdf([""]))
     assert r.status_code == 200 and "no text layer" in r.json()["warnings"][0]
+
+
+def _pdf(*streams, names=("/FlateDecode",)):
+    """A PDF with one page for each stream of page content, stored exactly as given."""
+    from pypdf import PdfWriter
+    from pypdf.generic import ArrayObject, EncodedStreamObject, NameObject
+
+    from .pdfmaker import make_pdf
+
+    writer = PdfWriter(clone_from=io.BytesIO(make_pdf(["x"] * len(streams))))
+    for page, data in zip(writer.pages, streams, strict=True):
+        content = EncodedStreamObject()
+        content._data = data
+        content[NameObject("/Filter")] = ArrayObject(NameObject(n) for n in names)
+        page[NameObject("/Contents")] = writer._add_object(content)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def _drawn(total):
+    lines = "".join(f"(Item {i} costs {i * 37 % 1000}) Tj T* " for i in range(60))
+    return zlib.compress(f"BT /F1 12 Tf 72 720 Td {lines}(TOTAL {total}) Tj ET".encode())
+
+
+def _flip(data, at):
+    return data[:at] + bytes([data[at] ^ 0x40]) + data[at + 1 :]
+
+
+GOOD_PDF = _pdf(_drawn(100), _drawn(200))
+
+
+@pytest.mark.parametrize("at", [0, 1, 40, 150, 300, -5, -1])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_pdf_with_a_damaged_page_never_replaces_the_good_one(deployment, at, wrapped):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "d.pdf", GOOD_PDF, [], "internal")[0].file_id
+    before = content(h, fid)
+    names = ("/ASCII85Decode", "/FlateDecode") if wrapped else ("/FlateDecode",)
+
+    def page(data):
+        return base64.a85encode(data) + b"~>" if wrapped else data
+
+    entry, why = h.upload(
+        sara, "d.pdf", _pdf(page(_drawn(300)), page(_flip(_drawn(400), at)), names=names), [], "internal"
+    )
+    assert entry is None and "the PDF is damaged" in why and content(h, fid) == before
+    assert h.upload(sara, "d.pdf", _pdf(page(_drawn(300)), page(_drawn(400)), names=names), [], "internal")[0]
+    text = " ".join(p.text for p in h.catalogue.parsed[fid].paragraphs)
+    assert "TOTAL 300" in text and "TOTAL 400" in text and "TOTAL 100" not in text
+
+
+@pytest.mark.parametrize(
+    ("data", "fine"),
+    [
+        (_drawn(300) + b"\r\n", True),  # some programs add a line end
+        (_drawn(300)[:-4], True),  # or leave the checksum out
+        (_drawn(300)[:-3] + b"\r", True),
+        (_drawn(300)[:-60], False),  # cut off
+        (b"", True),  # a page with nothing on it
+    ],
+)
+def test_what_pdf_readers_allow_at_the_end_of_a_page_is_allowed(deployment, data, fine):
+    h, _, _ = make_harness(deployment, [])
+    entry, _ = h.upload(h.settings.users["sara"], "d.pdf", _pdf(_drawn(100), data), [], "internal")
+    assert (entry is not None) is fine
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "why"),
+    [
+        (b"/Count 2", b"/Count 3", "1 of its 3 pages cannot be found"),
+        (b"/MediaBox [ 0 0 612", b"/MediaBox S 0 0 612", "page 1 cannot be read"),
+        (b"/Contents ", b"/Contents 9", "the content of page 1 cannot be found"),
+    ],
+)
+def test_a_pdf_that_lost_a_page_is_refused_when_new_and_kept_when_stored(deployment, old, new, why):
+    assert old in GOOD_PDF
+    bad = GOOD_PDF.replace(old, new, 1)
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "d.pdf", GOOD_PDF, [], "internal")[0].file_id
+    entry, reason = h.upload(sara, "d.pdf", bad, [], "internal")
+    assert entry is None and "the PDF is damaged" in reason and why in reason
+    (h.uploads_dir / "sara" / "d.pdf").write_bytes(bad)
+    assert fid in make_harness(deployment, [])[0].catalogue.entries
+
+
+def _two_sheets(first, second):
+    wb = openpyxl.Workbook()
+    for ws, value in ((wb.active, first), (wb.create_sheet("Two"), second)):
+        ws.append(["amount"])
+        ws.append([value])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("sheet", [b"sheet1", b"sheet2"])
+def test_a_workbook_that_lost_a_sheet_is_refused_when_new_and_kept_when_stored(deployment, sheet):
+    h, _, _ = make_harness(deployment, [])
+    sara = h.settings.users["sara"]
+    fid = h.upload(sara, "d.xlsx", _two_sheets(1, 2), [], "internal")[0].file_id
+    before, new = content(h, fid), _two_sheets(3, 4)
+    at = new.rindex(b"xl/worksheets/" + sheet)  # its name in the archive's list, which no checksum covers
+    entry, why = h.upload(sara, "d.xlsx", _flip(new, at + 15), [], "internal")
+    assert entry is None and "the workbook is damaged" in why and content(h, fid) == before
+    (h.uploads_dir / "sara" / "d.xlsx").write_bytes(_flip(new, at + 15))
+    assert len(make_harness(deployment, [])[0].catalogue.parsed[fid].tables) == 1
+
+
+def test_a_pdf_that_unpacks_past_the_cap_is_refused(deployment):
+    h, _, _ = make_harness(deployment, [], limits=Limits(max_unzipped_bytes=3000))
+    sara = h.settings.users["sara"]
+    assert h.upload(sara, "a.pdf", _pdf(_drawn(1)), [], "internal")[0]
+    assert "size cap" in h.upload(sara, "b.pdf", _pdf(_drawn(1), _drawn(2)), [], "internal")[1]
 
 
 @pytest.mark.parametrize("name", ["plan.csv", "other.csv"])
@@ -426,6 +566,8 @@ def test_every_kind_of_line_end_is_read_the_same(deployment, end):
         ("note.txt", b"A PDF opens with %PDF-1.7 and an RTF file with {\\rtf1."),
         ("page.md", b"<html> is the first tag of a web page."),
         ("log.txt", b"\x1b[32mpassed\x1b[0m"),
+        ("pipes.csv", b'size,count\n5" pipe,2\n"6"" pipe",3\n'),
+        ("note.txt", b'She said "yes'),
         ("tags.csv", b"tag,use\n<html>,page\nthe %PDF-1.7 mark,header\n"),
     ],
 )
@@ -451,6 +593,8 @@ def test_text_about_other_kinds_of_file_is_still_text(deployment, name, data):
         ("blank.csv", b"\n , \n", None, ""),
         ("blank.json", b"[]", ["[]"], ""),
         ("blank.xlsx", EMPTY_BOOK, [], ""),
+        ("open-quote.csv", b'a,b\n"1,2\n3,4\n', [["1,2\n3,4\n", None]], ""),
+        ("deep.json", b"[" * 700 + b"1" + b"]" * 700, None, ""),
     ],
 )
 def test_a_file_stored_by_an_earlier_release_stays_listed(deployment, name, data, reads, warns):

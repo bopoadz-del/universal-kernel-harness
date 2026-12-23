@@ -66,9 +66,10 @@ class Sandbox:
         return pf
 
     def catalogue_query(self, text: str, limit: int = 8) -> list[dict]:
-        hits = self.catalogue.query(text, self.permitted, limit)
-        for e in self.catalogue.entries_for(h["file_id"] for h in hits):
-            self.data_classes.add(e.data_class)
+        with self.catalogue.lock:  # no file is deleted between a hit and the record of its data class
+            hits = self.catalogue.query(text, self.permitted, limit)
+            for e in self.catalogue.entries_for(h["file_id"] for h in hits):
+                self.data_classes.add(e.data_class)
         return hits
 
     def list_files(self) -> list[dict]:
@@ -107,7 +108,12 @@ class Sandbox:
 
         out: list[dict] = []
         for fid in file_ids or sorted(self.permitted):
-            pf = self._file(fid)
+            try:
+                pf = self._file(fid)
+            except SandboxError:
+                if file_ids:
+                    raise
+                continue  # a search of every file goes on without one deleted since the question began
             for t in pf.tables:
                 for row in t.rows:
                     for col, c in zip(t.columns, row, strict=True):
