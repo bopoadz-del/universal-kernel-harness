@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from . import knowledge
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
 from .catalogue import (
@@ -51,7 +52,7 @@ from .notebook import SCOPES, Note, Notebook
 from .orchestrator import Budgets, Session, TurnResult, new_draft_id, rules_version
 from .people import People, User, hash_token, read_saved
 from .router import ModelProfile, ModelRouter
-from .state import read_state, write_state
+from .state import read_state, write_states
 from .types import NotAllowedError, PolicyError
 
 log = logging.getLogger("kharness")
@@ -215,7 +216,7 @@ class Harness:
         seed = self.data_dir / "formulas.json"
         if seed.exists():
             try:
-                self.registry.load(_seed_formulas(seed))
+                self.registry.load(_seed_formulas(seed), seed=True)
             except FormulaError as exc:
                 raise SeedError(f"seed formulas {seed}: {exc}") from None
 
@@ -235,20 +236,31 @@ class Harness:
                     raise SeedError(f"seed kernel {p}: {exc}") from None
 
     def save_state(self) -> None:
+        """Save the formulas, kernels, permission rules and drafts together: all of them, or on an error none."""
         with self._lock:
-            write_state(self.state_dir / "formulas.json", "formulas", self.registry.dump())
-            write_state(self.state_dir / "kernels.json", "kernels", self.kernels.dump())
-            self._save_permissions()
-            self._save_drafts()
+            write_states(
+                [
+                    (self.state_dir / "formulas.json", "formulas", self.registry.dump()),
+                    (self.state_dir / "kernels.json", "kernels", self.kernels.dump()),
+                    self._permissions_state(),
+                    self._drafts_state(),
+                ]
+            )
+
+    def _permissions_state(self) -> tuple[Path, str, Any]:
+        # a copy, taken in one step: an upload on another thread may add a rule while the file is written
+        return self.state_dir / "permissions.json", "permissions", dict(self.manifest.overlay)
+
+    def _drafts_state(self) -> tuple[Path, str, list[dict]]:
+        items = [{"draft_id": d, "owner": owner, "formula": f.to_dict()} for d, (owner, f) in self.drafts.items()]
+        return self.state_dir / "drafts.json", "drafts", items
 
     def _save_permissions(self) -> None:
-        # a copy, taken in one step: an upload on another thread may add a rule while the file is written
-        write_state(self.state_dir / "permissions.json", "permissions", dict(self.manifest.overlay))
+        write_states([self._permissions_state()])
 
     def _save_drafts(self) -> None:
         with self._lock:
-            items = [{"draft_id": d, "owner": owner, "formula": f.to_dict()} for d, (owner, f) in self.drafts.items()]
-            write_state(self.state_dir / "drafts.json", "drafts", items)
+            write_states([self._drafts_state()])
 
     def _kernels_flagged(self, kernels: list[Kernel], cause: str) -> None:
         self.audit.append(
@@ -551,18 +563,27 @@ class Harness:
         did = new_draft_id()
         with self._lock:
             self.drafts[did] = (user_id, f)
-            self._save_drafts()
+            try:
+                self._save_drafts()
+            except BaseException:
+                del self.drafts[did]
+                raise
         return did
 
     def approve_formula_draft(self, user: User, draft_id: str) -> Formula:
-        if draft_id not in self.drafts:
-            raise KeyError(draft_id)
-        owner, f = self.drafts[draft_id]
-        if owner != user.id:
-            raise PermissionError("only the owner can approve this draft")
-        saved = self.registry.save(f)
-        del self.drafts[draft_id]
-        self.save_state()
+        with self._lock:
+            if draft_id not in self.drafts:
+                raise KeyError(draft_id)
+            owner, draft = self.drafts[draft_id]
+            if owner != user.id:
+                raise PermissionError("only the owner can approve this draft")
+            before = self.drafts
+            self.drafts = {d: kept for d, kept in before.items() if d != draft_id}
+            try:
+                saved = self._change(lambda f, _: f.save(Formula.from_dict(draft.to_dict())))
+            except BaseException:
+                self.drafts = before
+                raise
         self.audit.append(
             "formula_saved",
             {"user": user.id, "formula": saved.qualified, "version": saved.version, "status": saved.status},
@@ -575,23 +596,115 @@ class Harness:
             raise PermissionError("admins only")
         if f.namespace != ENTERPRISE:
             raise FormulaError("an enterprise formula must use the enterprise namespace")
-        before = {(k.layer, k.owner, k.name) for k in self.kernels.all() if k.status == "flagged"}
-        saved = self.registry.save(f)
-        flagged = [
-            k.name for k in self.kernels.all() if k.status == "flagged" and (k.layer, k.owner, k.name) not in before
-        ]
-        self.save_state()
+        out = self._publish(admin, knowledge.Load([("", f)], [], []))
+        if out.errors:
+            raise FormulaError("; ".join(i.error if i.name == f.name else f"{i.name}: {i.error}" for i in out.errors))
+        saved, flagged = self.registry.get(f.qualified), [k["name"] for k in out.effects["kernels_flagged"]]
         self.audit.append(
             "formula_published",
             {"user": admin.id, "formula": saved.qualified, "version": saved.version, "kernels_flagged": flagged},
         )
         return saved, flagged
 
+    def load_knowledge(self, admin: User, files: list[tuple[str, bytes]], publish: bool) -> dict[str, Any]:
+        """Check an admin's files of formulas and kernels, and publish them when asked and nothing is wrong.
+
+        Whole or not at all: with one error nothing is published, and the result names every error.
+        """
+        if not admin.admin:
+            raise PermissionError("admins only")
+        load = knowledge.read(files, admin.id)
+        if not publish:
+            return knowledge.plan(load, self.registry, self.kernels, admin.id).view(False)
+        out = self._publish(admin, load)
+        if not out.errors:
+            done = [f"{i.kind} {i.name}@{i.version}" for i in out.items if i.change != "unchanged"]
+            self.audit.append(
+                "knowledge_published",
+                {
+                    "user": admin.id,
+                    "files": [name for name, _ in files],
+                    "published": done,
+                    "kernels_flagged": [k["name"] for k in out.effects["kernels_flagged"]],
+                    "user_formulas_stopped": out.effects["user_formulas_stopped"],
+                },
+            )
+        return out.view(not out.errors)
+
+    def _publish(self, admin: User, load: knowledge.Load) -> knowledge.Outcome:
+        """Try a load on a copy and, when it has no error, put that copy in place at once and save it."""
+        with self._lock, self.registry.lock:  # nothing else changes between the trial and the change
+            out = knowledge.plan(load, self.registry, self.kernels, admin.id)
+            if out.errors:
+                return out
+            before = {self.kernels.key(k) for k in self.kernels.all() if k.status == "flagged"}
+            self._replace(out.registry, out.kernels)
+        flagged = [k for k in self.kernels.all() if k.status == "flagged" and self.kernels.key(k) not in before]
+        if flagged:
+            self._kernels_flagged(flagged, f"published by {admin.id}")
+        return out
+
+    def _change[T](self, change: Callable[[FormulaRegistry, KernelStore], T]) -> T:
+        """Make a change on copies of the formulas and kernels and put them in place saved, or not at all."""
+        flagged: list[tuple[list[Kernel], str]] = []
+        with self._lock, self.registry.lock:
+            trial = self.registry.copy()
+            store = self.kernels.copy(trial)
+            store.on_flagged.append(lambda kernels, cause: flagged.append((kernels, cause)))
+            result = change(trial, store)
+            self._replace(trial, store)
+        for kernels, cause in flagged:
+            self._kernels_flagged(kernels, cause)
+        return result
+
+    def _replace(self, registry: FormulaRegistry, kernels: KernelStore) -> None:
+        """Put changed copies of the formulas and kernels in place and save them; not saved, nothing changes."""
+        old_formulas, old_kernels = self.registry.adopt(registry), self.kernels.adopt(kernels)
+        try:
+            self.save_state()
+        except BaseException:
+            self.registry.put_back(old_formulas)
+            self.kernels.put_back(old_kernels)
+            raise
+
+    def withdraw_formula(self, admin: User, name: str) -> dict[str, Any]:
+        """Take an enterprise formula out of use; kernels and user formulas that need it stop too."""
+        return self._withdraw(admin, "formula", name, lambda f, _: f.withdraw(f"{ENTERPRISE}.{name}", admin.id))
+
+    def withdraw_kernel(self, admin: User, layer: str, name: str) -> dict[str, Any]:
+        return self._withdraw(admin, "kernel", name, lambda _, k: k.withdraw(layer, name, admin.id))
+
+    def _withdraw(
+        self, admin: User, kind: str, name: str, withdraw: Callable[[FormulaRegistry, KernelStore], object]
+    ) -> dict[str, Any]:
+        if not admin.admin:
+            raise PermissionError("admins only")
+        with self._lock, self.registry.lock:
+            trial = self.registry.copy()
+            store = self.kernels.copy(trial)
+            withdraw(trial, store)
+            effects = knowledge.effects(self.registry, self.kernels, trial, store)
+            self._replace(trial, store)
+        result = {"withdrawn": name, **effects}
+        self.audit.append(f"{kind}_withdrawn", {"user": admin.id, **result})
+        return result
+
     def review_formula(self, admin: User, qualified: str, approved: bool) -> Formula:
-        f = self.registry.clear_review(qualified, approved, admin.id)
-        self.save_state()
+        f = self._change(lambda formulas, _: formulas.clear_review(qualified, approved, admin.id))
         self.audit.append("formula_reviewed", {"user": admin.id, "formula": f.qualified, "status": f.status})
         return f
+
+    # ---------- a user's own kernels ----------
+    def approve_kernel(self, user: User, name: str) -> Kernel:
+        k = self._change(lambda _, kernels: kernels.approve("user", name, user.id, user.id))
+        record = {"user": user.id, "kernel": name, "version": k.version, "hash": k.approval_hash}
+        self.audit.append("kernel_approved", record)
+        return k
+
+    def retire_kernel(self, user: User, name: str) -> Kernel:
+        k = self._change(lambda _, kernels: kernels.retire(name, user.id))
+        self.audit.append("kernel_retired", {"user": user.id, "kernel": name})
+        return k
 
 
 class SeedError(ConfigError):
@@ -607,23 +720,16 @@ def _read_seed_json(path: Path) -> object:
         raise SeedError(f"seed file {path} is not valid JSON: {exc}") from None
 
 
-def _pydantic_reasons(exc: ValidationError) -> str:
-    return "; ".join(f"field {'.'.join(str(x) for x in e['loc']) or '(top level)'}: {e['msg']}" for e in exc.errors())
-
-
-_SEED_KERNEL_META = {"layer", "author", "owner", "version", "status", "approval_hash", "flag_note", "uses"}
-
-
 def _seed_kernel(path: Path, layer: str) -> Kernel:
     """Validate one seed kernel file; any problem is a SeedError naming the file and the field."""
     data = _read_seed_json(path)
     if not isinstance(data, dict):
         raise SeedError(f"seed kernel {path}: expected a JSON object, got {type(data).__name__}")
-    body = {k: v for k, v in data.items() if k not in _SEED_KERNEL_META}
+    body = {k: v for k, v in data.items() if k not in knowledge.KERNEL_META}
     try:
         spec = KernelSpec.model_validate(body)
     except ValidationError as exc:
-        raise SeedError(f"seed kernel {path}: {_pydantic_reasons(exc)}") from None
+        raise SeedError(f"seed kernel {path}: {knowledge.reasons(exc)}") from None
     author = data.get("author", "deployment")
     if not isinstance(author, str) or not author:
         raise SeedError(f"seed kernel {path}: field author: must be a non-empty string")
@@ -637,9 +743,6 @@ def _seed_kernel(path: Path, layer: str) -> Kernel:
         author=author,
         source=spec.source.strip(),
     )
-
-
-_SEED_FORMULA_META = {"namespace", "author", "version", "status", "review_note"}
 
 
 def _seed_formulas(path: Path) -> list[dict]:
@@ -656,9 +759,9 @@ def _seed_formulas(path: Path) -> list[dict]:
         if namespace != ENTERPRISE and not (isinstance(namespace, str) and namespace.startswith("user.")):
             raise SeedError(f"{where}: field namespace: must be 'enterprise' or 'user.<id>'")
         try:
-            spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in _SEED_FORMULA_META})
+            spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in knowledge.FORMULA_META})
         except ValidationError as exc:
-            raise SeedError(f"{where} ({d.get('name', '?')}): {_pydantic_reasons(exc)}") from None
+            raise SeedError(f"{where} ({d.get('name', '?')}): {knowledge.reasons(exc)}") from None
         author = d.get("author", "deployment")
         if not isinstance(author, str) or not author:
             raise SeedError(f"{where}: field author: must be a non-empty string")

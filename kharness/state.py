@@ -36,33 +36,72 @@ class CorruptStateError(StateError):
     """A saved state file is unreadable and the operator has not allowed starting over from the seed."""
 
 
-def atomic_write_text(path: Path, text: str) -> None:
-    """Write a file so that a crash leaves either the old or the new content, never a torn mix."""
-    path = Path(path)
+def _temporary(path: Path, data: bytes) -> Path:
+    """A finished copy of a file's next content beside it, on disk before anything is replaced."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
-    try:  # make the rename itself durable
-        dfd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+    return Path(tmp)
+
+
+def atomic_write_all(files: list[tuple[Path, str]]) -> None:
+    """Write several files so that a failure (a full disk) leaves every one of them as it was, and a crash leaves each
+    with either its old or its new content, never a torn mix.
+
+    Everything that needs room is written first, the old contents too; only then are the files renamed into place.
+    """
+    new: list[tuple[Path, Path]] = []
+    old: dict[Path, Path] = {}
+    replaced: list[Path] = []
+    try:
+        for path, text in files:
+            new.append((path, _temporary(path, text.encode("utf-8"))))
+        if len(files) > 1:
+            old = {path: _temporary(path, path.read_bytes()) for path, _ in files if path.exists()}
+        for path, tmp in new:
+            os.replace(tmp, path)
+            replaced.append(path)
+    except BaseException:
+        for path in replaced:
+            if path in old:
+                os.replace(old[path], path)
+            else:
+                path.unlink(missing_ok=True)
+        raise
+    finally:
+        for tmp in [*(t for _, t in new), *old.values()]:
+            tmp.unlink(missing_ok=True)
+    for folder in {path.parent for path, _ in files}:
+        try:  # make the renames themselves durable
+            dfd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write a file so that a crash leaves either the old or the new content, never a torn mix."""
+    atomic_write_all([(Path(path), text)])
+
+
+def write_states(states: list[tuple[Path, str, Any]]) -> None:
+    """Save several state files together: all of them, or on an error none (see `atomic_write_all`)."""
+    docs = [(path, {"schema_version": SCHEMA_VERSION, "kind": kind, "items": items}) for path, kind, items in states]
+    atomic_write_all([(path, json.dumps(doc, indent=1)) for path, doc in docs])
 
 
 def write_state(path: Path, kind: str, items: Any) -> None:
-    doc = {"schema_version": SCHEMA_VERSION, "kind": kind, "items": items}
-    atomic_write_text(path, json.dumps(doc, indent=1))
+    write_states([(path, kind, items)])
 
 
 def _v1_to_v2(doc: Any, kind: str) -> dict:

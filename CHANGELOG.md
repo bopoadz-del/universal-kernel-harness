@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- An admin page at `/admin`: load formulas and kernels from files, review near-duplicates, see what needs attention,
+  withdraw a formula or kernel, and download everything published. Until now kernels could only ship with a deployment.
 - Chats are kept through a page refresh and a restart. The page lists them, opens one with its sources, starts a new
   one and deletes one. An answer is hidden, and not replayed to a model, once its user may no longer read a file
   behind it.
@@ -16,6 +18,11 @@
 
 ### Changed
 - An idle chat is kept for 30 days by default (`conversation_ttl_seconds`), not one, with up to `max_saved_turns` turns.
+- A user's formula close to a newly published enterprise one waits for review at once, no longer only after the next
+  restart. One review compares it with every enterprise formula that takes the same inputs, and once approved it stays
+  approved after a restart. A user's formula stops at once when one it calls is no longer in use or gives another result.
+- Formulas loaded together count as one change: kernels and users' formulas are checked against all of them at once.
+- An input bound in a formula, shipped seeds included, must be within +/- 1e18; a seed beyond it is refused at start.
 
 ### Providers
 - DeepSeek is in the shipped deploy config, the CI live smoke and the AWS deploy (`DEEPSEEK_API_KEY`).
@@ -33,6 +40,12 @@
 - The AWS deploy refuses plain HTTP unless `KHARNESS_ALLOW_HTTP=1`; ingress CIDR and log retention are settable.
 
 ### Fixed
+- The state files are saved together: an error part-way (a full disk) leaves all of them as they were, and a review,
+  an approval or a retirement that could not be saved is not in use either.
+- A user's formulas that call one another in a circle are refused; they used to stop at the next restart.
+- Changing an enterprise formula could leave another one failing its own test cases, and the service then refused to
+  start again. Such a change is refused, saved formulas load in the order they need each other, and a saved formula that
+  fails its re-check is suspended and listed for the admin.
 - An upload that cannot be read no longer destroys the stored file of the same name: the new file is read in full first.
 - An upload that is another kind of file under a `.csv`, `.tsv`, `.txt` or `.md` name, or that holds no text or data, is
   refused; it used to be stored and read as gibberish. So is a PDF or a workbook with a damaged page, font or sheet, which was

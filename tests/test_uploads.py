@@ -941,9 +941,9 @@ def test_when_the_new_file_cannot_be_put_in_place_the_old_access_comes_back(depl
 def test_the_rules_are_saved_from_a_copy(deployment, monkeypatch):
     h, _, _ = make_harness(deployment, [])
     seen = []
-    monkeypatch.setattr("kharness.harness.write_state", lambda path, kind, items: seen.append((kind, items)))
+    monkeypatch.setattr("kharness.harness.write_states", seen.extend)
     h.save_state()
-    saved = dict(seen)["permissions"]
+    [saved] = [items for _, kind, items in seen if kind == "permissions"]
     assert saved == h.manifest.overlay and saved is not h.manifest.overlay
 
 
