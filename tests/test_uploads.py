@@ -91,7 +91,11 @@ ASCII_PDF = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\ntrai
         ("plan.csv", V1, b"<div>" + b"Please sign in. " * 100 + b"</div>", [["North", 1200]]),
         ("plan.csv", V1, b"<Workbook xmlns='u'>\n\t<Row/>\n</Workbook>", [["North", 1200]]),
         ("plan.csv", V1, b"<style>\r\n\tb {}\r\n</style>", [["North", 1200]]),
-        ("plan.csv", V1, b"<html>\n\t<head>\n", [["North", 1200]]),
+        # cut short, so nothing in them is closed
+        ("plan.csv", V1, b"\n<html>\n\t<head>\n", [["North", 1200]]),
+        ("plan.csv", V1, b"<head>\n\t<title>", [["North", 1200]]),
+        ("plan.csv", V1, b"<body>\n\tPlease sign in", [["North", 1200]]),
+        ("plan.csv", V1, b"<table>\n\t<tr>", [["North", 1200]]),
         ("plan.tsv", b"a\tb\n1\t2\n", b"<table>\n\t<tr>\n\t\t<td>9</td></tr>", [[1, 2]]),
         ("plan.csv", V1, b"<!-- " + b"licence " * 200 + b"-->\n<table>", [["North", 1200]]),
         # a quoted cell that never closes swallows every row after it
@@ -654,6 +658,8 @@ def test_every_kind_of_line_end_is_read_the_same(deployment, end):
         ("log.txt", b"\x1b[32mpassed\x1b[0m"),
         ("fields.csv", b"<name>,<amount>\nsteel,</b>\n"),
         ("fields.tsv", b"<name>\t<amount>\nsteel\t</b>\n"),
+        ("semi.csv", b"<name>;<amount>\nsteel;</b>\n"),
+        ("spaced.csv", b"<name> ,<amount>\nsteel,</b>\n"),
         ("one.csv", b"<name>\nsteel\nsand\n"),
         ("limits.csv", b"<LOQ,12\n>ULOQ,900\n<5,3\n"),
         ("pipes.csv", b'size,count\n5" pipe,2\n"6"" pipe",3\n'),
