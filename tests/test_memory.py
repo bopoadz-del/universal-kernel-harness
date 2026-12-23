@@ -1,6 +1,7 @@
 """Conversation memory: where an item comes from, how long it stays, what taint it carries, and that it is no source."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -330,3 +331,34 @@ def test_an_item_changed_on_the_disk_is_checked_against_its_file_again(deploymen
     path.write_text(path.read_text().replace("1,200,000", "9,200,000"))
     (item,) = read(session(h))["items"]
     assert (item["text"], "says something else" in item["withheld"]) == (None, True)
+
+
+def test_the_class_of_a_file_behind_a_note_goes_into_memory_as_it_is_now(deployment):
+    h, _, _ = make_harness(deployment, [])
+    s = session(h)
+    s.noted_files.add(FID)  # as a turn that was shown a note resting on that file
+    write(s, "Listed by region", "model_inference")
+    h.catalogue.entries[FID].data_class = "restricted"
+    h.router.profiles["local-main"].data_classes = {"public", "internal"}
+    out = read(session(h))
+    assert (out["items"], out["left_out"]) == ([], 1)
+
+
+@pytest.mark.parametrize("change", ["group lost", "class raised"])
+def test_a_sheet_taken_away_or_made_stricter_takes_along_what_rests_on_it(deployment, monkeypatch, change):
+    h, model, _ = make_harness(deployment, [])
+    connect(h, monkeypatch)
+    sara = h.settings.users["sara"]
+    keep = {"text": "Steel comes first", "provenance": "model_inference", "retention": "chat"}
+    model.script += [SCOPE_OK, [("read_sheet", {"sheet": "register"})], [("write_memory", keep)], "Steel comes first."]
+    h.ask(sara, "What comes first?", "c1")
+    if change == "group lost":
+        sara.groups.clear()
+        assert read(session(h))["left_out"] == 1
+        assert h.transcript(sara, "c1")["turns"][0]["hidden"] is True
+    else:
+        sheet = h.sheets.sheets["register"]
+        h.sheets.sheets["register"] = replace(sheet, data_class="restricted")
+        later = session(h)
+        assert texts(read(later)) == ["Steel comes first"]
+        assert "restricted" in later.data_classes()

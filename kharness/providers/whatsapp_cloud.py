@@ -86,7 +86,9 @@ class WhatsAppCloud(MessagingProvider):
             attachments.append(Attachment(str(media["id"]), str(media.get("filename", "")), str(media["mime_type"])))
             text = media.get("caption", "")
         elif kind in ("button", "interactive"):
-            chosen = m[kind] if kind == "button" else next(v for k, v in m[kind].items() if k != "type")
+            chosen: dict[str, Any] = (
+                m[kind] if kind == "button" else next((v for k, v in m[kind].items() if k != "type"), {})
+            )
             text = chosen.get("text") or chosen.get("title") or ""
         at = datetime.fromtimestamp(int(m["timestamp"]), UTC).isoformat()
         return InboundMessage(str(m["id"]), self.address(m["from"]), at, str(text), attachments)

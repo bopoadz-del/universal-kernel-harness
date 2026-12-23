@@ -184,11 +184,11 @@ def when(text: str, name: str) -> float:
     """A date and time a model gave, as seconds. Raises Refusal: it is none, or it has no offset."""
     try:
         at = datetime.fromisoformat(text)
-    except ValueError:
+        if at.tzinfo is None:
+            raise Refusal(INVALID, f"{name} needs an offset from UTC, as in 2030-01-31T09:00:00+00:00")
+        return at.astimezone(UTC).timestamp()  # what is kept is always a date that can be shown again
+    except (ValueError, OverflowError):
         raise Refusal(INVALID, f"{name} must be an ISO 8601 date and time; got {text!r}") from None
-    if at.tzinfo is None:
-        raise Refusal(INVALID, f"{name} needs an offset from UTC, as in 2030-01-31T09:00:00+00:00")
-    return at.timestamp()
 
 
 def _parse(items: Any) -> list[MemoryItem]:

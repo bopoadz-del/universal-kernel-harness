@@ -4,15 +4,16 @@ import httpx
 import pytest
 
 from kharness.config import ConfigError, SpreadsheetSpec
-from kharness.contract import DENIED, FAILED, INVALID, OK, UNKNOWN
+from kharness.contract import DENIED, FAILED, INVALID, OK, UNKNOWN, Refusal
 from kharness.harness import build_sheets
+from kharness.orchestrator import MAX_WRITTEN_ROWS
 from kharness.providers.google_sheets import column_letters
 
 from .conftest import make_harness
 from .services import SECRETS, connect, sheets_config
 from .test_conformance import REVENUE
 from .test_doors_contract import run, session, traces
-from .test_end_to_end import FID
+from .test_end_to_end import FID, SCOPE_OK
 
 
 def ready(deployment, monkeypatch, **changes):
@@ -293,3 +294,93 @@ def test_an_approved_change_that_cannot_be_checked_first_is_not_made(deployment,
     outcome = h.egress.decide(h.settings.users["sara"], action, True)
     assert (outcome.status, "nothing was done" in outcome.fields["reason"]) == (FAILED, True)
     assert (h.egress.store.get(action).state, services.writes) == ("failed", before)
+
+
+NEW_ROW = [{"column": "item", "text": "sand"}, {"column": "amount", "number": 12}, {"column": "paid", "boolean": True}]
+
+
+@pytest.mark.parametrize("change", ["reordered", "removed", "other sheet", "other type"])
+def test_a_config_changed_after_the_approval_was_shown_stops_the_write(deployment, monkeypatch, change):
+    h, services, s = ready(deployment, monkeypatch)
+    s.question = "Add sand, 12, paid"
+    action = run(s, "write_sheet", sheet="register", cells=NEW_ROW)["action"]["id"]
+    config = sheets_config()
+    (spec,) = config["sheets"]
+    if change == "reordered":
+        spec["columns"] = [spec["columns"][i] for i in (1, 0, 2, 3)]
+        services.grid = [[r[i] for i in (1, 0, 2, 3)] for r in services.grid]
+    elif change == "removed":
+        spec["columns"] = spec["columns"][:2]
+        services.grid = [r[:2] for r in services.grid]
+    elif change == "other sheet":
+        spec["target"] = "book2/Tab one"
+    else:
+        spec["columns"][1] = {"name": "amount", "type": "text"}
+    h.sheets = build_sheets(SpreadsheetSpec.model_validate(config), services.client)
+    outcome = h.egress.decide(h.settings.users["sara"], action, True)
+    assert outcome.status == DENIED
+    assert "changed after its user was shown the change" in outcome.fields["reason"]
+    assert services.writes == 0
+
+
+def test_a_cell_written_earlier_is_cited_as_it_stands_now(deployment, monkeypatch):
+    h, model, _ = make_harness(deployment, [])
+    services, _ = connect(h, monkeypatch)
+    sara = h.settings.users["sara"]
+    s = session(h)
+    s.question = "Set steel to 5000"
+    action = run(s, "write_sheet", sheet="register", row=2, cells=[{"column": "amount", "number": 5000}])
+    assert h.egress.decide(sara, action["action"]["id"], True).status == OK
+    services.grid[1][1] = 9000  # somebody corrected it in the sheet
+    looks = [[("read_sheet", {"sheet": "register"})], [("list_actions", {})]]
+    for said, shown in (("9000", "Steel is 9000 [1]."), ("5000", "Steel is [figure removed].")):
+        model.script += [SCOPE_OK, *looks, f"Steel is {said} [[src:register!2:amount]]."]
+        assert h.ask(sara, "What is steel?", "c1").answer == shown
+
+
+def test_a_written_cell_is_no_source_for_who_may_not_read_the_sheet_or_when_it_cannot_be_read(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    services, _ = connect(h, monkeypatch)
+    s = session(h)
+    s.question = "Set steel to 5000"
+    action = run(s, "write_sheet", sheet="register", row=2, cells=[{"column": "amount", "number": 5000}])
+    h.egress.decide(h.settings.users["sara"], action["action"]["id"], True)
+    assert [x["value"] for x in run(session(h), "list_actions")["spans"]] == [5000]
+    services.break_next(404)
+    out = run(session(h), "list_actions")
+    assert (out["spans"], len(out["not_read"]), out["actions"][0]["state"]) == ([], 1, "done")
+    h.settings.users["sara"].groups.clear()
+    out = run(session(h), "list_actions")
+    assert (out["spans"], out["actions"], out["left_out"]) == ([], [], 1)
+
+
+def test_only_the_newest_written_rows_are_read_again(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    _, clock = connect(h, monkeypatch)
+    for i in range(MAX_WRITTEN_ROWS + 2):
+        clock.move(seconds=1)
+        s = session(h)
+        cells = [{"column": "item", "text": f"sand {'x' * i}"}]
+        action = run(s, "write_sheet", sheet="register", cells=cells)["action"]["id"]
+        assert h.egress.decide(h.settings.users["sara"], action, True).status == OK
+    out = run(session(h), "list_actions")
+    assert [x["row"] for x in out["spans"]] == list(range(6, 6 + MAX_WRITTEN_ROWS))
+    assert out["not_read"] == ["2 older row(s): read them with read_sheet"]
+
+
+def test_a_number_no_sheet_can_hold_is_refused(deployment, monkeypatch):
+    _, services, s = ready(deployment, monkeypatch)
+    for value in (10**400, float("inf")):
+        out = run(s, "write_sheet", sheet="register", cells=[{"column": "amount", "number": value}])
+        assert out["status"] == INVALID
+    assert services.writes == 0
+
+
+def test_a_written_cell_is_read_again_only_for_a_user_of_the_sheet(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch)
+    sara = h.settings.users["sara"]
+    assert [s.value for s in h.sheets.now(sara, "register", 2, ["amount"])] == [4500]
+    sara.groups.clear()
+    with pytest.raises(Refusal, match="not an allowed sheet"):
+        h.sheets.now(sara, "register", 2, ["amount"])

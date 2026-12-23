@@ -40,5 +40,7 @@ def configure_logging(level: str = "INFO") -> None:
         lg = logging.getLogger(name)
         lg.handlers = []
         lg.propagate = True
+    # its request lines hold whole addresses, and a download's address may be a key to what it downloads
+    logging.getLogger("httpx").setLevel(max(root.level, logging.WARNING))
     # the API middleware writes one structured line per request; uvicorn's own access line would duplicate it
     logging.getLogger("uvicorn.access").disabled = True

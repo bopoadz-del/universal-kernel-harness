@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -21,8 +22,10 @@ from .contract import (
     FAILED,
     INVALID,
     OK,
+    UNKNOWN,
     Outcome,
     Refusal,
+    Span,
     trace_event,
 )
 from .doors import DOORS, MESSAGING, SPREADSHEET, STEPS, object_schema
@@ -40,6 +43,8 @@ from .types import FINISH_REFUSED, FINISH_TRUNCATED, Message, ModelResponse, Pol
 
 if TYPE_CHECKING:
     from .harness import Harness
+
+log = logging.getLogger("kharness.orchestrator")
 
 STANDING_RULES = """You answer work questions for {enterprise} using ONLY the company's files and registered formulas.
 Rules that never change:
@@ -269,6 +274,7 @@ TOOL_SPECS = {
 }
 ORCHESTRATOR_TOOLS = list(TOOL_SPECS)
 MAX_MESSAGES = 100
+MAX_WRITTEN_ROWS = 10  # of a chat's written rows, how many list_actions reads again
 WORKER_TOOLS = ["catalogue_query", "list_files", "grep", "read_rows", "read_span"]
 
 WORKER_BRIEF = """You are a worker. Do exactly one task and return ONLY a JSON object:
@@ -436,6 +442,12 @@ class Session:
             outcome = Outcome(FAILED, {"reason": str(exc)}, no_span="nothing could be read, and nothing was done")
             if door.egress:
                 outcome.consent = {"decision": "denied", "reason": "it could not be checked"}
+        except Exception as exc:
+            log.exception("a tool failed in a way nobody expected", extra={"tool": call.name})
+            status = UNKNOWN if door.egress else FAILED
+            outcome = Outcome(
+                status, {"reason": f"the tool broke off ({type(exc).__name__})"}, no_span="nobody can tell what it did"
+            )
         result = json.loads(json.dumps(outcome.result(), default=str))
         wrong = validate_arguments(door.result_schema(), result, "result")
         if wrong:
@@ -444,7 +456,8 @@ class Session:
             self.sandbox.evidence.record_span(span)
         event = trace_event(call.id, call.name, call.arguments, outcome, at, time.monotonic() - started, BY_MODEL)
         self.trace.append(event | {"ok": outcome.ok})
-        about = {"user": self.user_id, "conversation": self.conversation_id, "turn": self.turn_id}
+        about: dict[str, Any] = {"user": self.user_id, "conversation": self.conversation_id, "turn": self.turn_id}
+        about["files_behind"] = sorted(self.files())
         self.h.audit.append("trace", about | event)
         return json.dumps(result, ensure_ascii=False)
 
@@ -464,9 +477,9 @@ class Session:
             why = checked.removed[0]["reason"] if checked.removed else "source not verified"
             raise Refusal(DENIED, f"{value!r} has no verified source: {why}")
 
-    def take_on(self, data_class: str) -> None:
-        """Take on the data class of something outside the files, before any of it is shown."""
-        if not self._load({data_class}, set(), set()):
+    def take_on(self, data_class: str, source: str) -> None:
+        """Take on a sheet, before any of it is shown: from then on it counts like a file this turn read."""
+        if not self._load({data_class}, {source}, set()):
             raise Refusal(DENIED, f"no model here may receive {data_class} data together with what this turn read")
 
     def _check(self, text: str, question: str) -> CheckedAnswer:
@@ -489,7 +502,7 @@ class Session:
         Its user must still be allowed every file behind it, and some model here every data class it carries, those
         its files have now included. From then on this turn, and what it writes, carries the same.
         """
-        if not files <= self.sandbox.permitted:
+        if not files <= self.h.readable_sources(self.user):
             return False
         classes = data_classes | self.h.current_classes(files | noted)
         before = self._classes()
@@ -562,15 +575,33 @@ class Session:
         return [a for a in mine if a.conversation == self.conversation_id]
 
     def _d_list_actions(self) -> Outcome:
-        shown, spans, left_out = [], [], 0
+        shown, left_out = [], 0
+        written: dict[tuple[str, int], list[str]] = {}
         for action in self._chat_actions():
             if self._load(set(action.data_classes), set(action.files), set(action.noted)):
                 shown.append(action.view())
-                spans += spans_of(action)
+                for span in spans_of(action):
+                    where = (span.source["sheet"], span.source["row"])
+                    written[where] = [*written.pop(where, []), span.source["column"]]  # the newest write last
             else:
                 left_out += 1
+        spans, unread = self._written_now(written)
         fields: dict[str, Any] = {"actions": shown} | ({"left_out": left_out} if left_out else {})
-        return Outcome(OK, fields, spans, "" if spans else "no action of this chat wrote a cell")
+        if unread:
+            fields["not_read"] = unread
+        return Outcome(OK, fields, spans, "" if spans else "no cell written in this chat can be read now")
+
+    def _written_now(self, written: dict[tuple[str, int], list[str]]) -> tuple[list[Span], list[str]]:
+        """The cells this chat wrote, as they stand now: somebody may have changed them since. And why some are not."""
+        spans: list[Span] = []
+        unread = []
+        for (sheet, row), columns in list(written.items())[-MAX_WRITTEN_ROWS:]:
+            try:
+                spans += self.h.sheet_door().now(self.user, sheet, row, list(dict.fromkeys(columns)))
+            except (Refusal, ReadFailed) as exc:
+                unread.append(f"{sheet}, row {row}: {exc}")
+        older = len(written) - MAX_WRITTEN_ROWS
+        return spans, unread + ([f"{older} older row(s): read them with read_sheet"] if older > 0 else [])
 
     def _d_cancel_action(self, id: str) -> Outcome:
         if not any(a.id == id for a in self._chat_actions()):
@@ -605,7 +636,7 @@ class Session:
     def _d_read_sheet(self, sheet: str, first_row: int = 2, limit: int = 50) -> Outcome:
         door = self.h.sheet_door()
         s = door.sheet(self.user, sheet)
-        self.take_on(s.data_class)
+        self.take_on(s.data_class, s.source)
         spans = door.read(s, first_row, limit)
         return Outcome(OK, {"columns": s.about()}, spans, "" if spans else "there is no filled row there")
 

@@ -287,3 +287,11 @@ def test_an_error_that_echoes_a_secret_is_redacted(deployment, monkeypatch, capl
     assert "bad sign-in [redacted] [redacted]" in everything
     for secret in (*SECRETS.values(), "access-1"):
         assert secret not in everything
+
+
+def test_a_choice_that_says_nothing_is_an_empty_message(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch)
+    about = {"from": SENDER, "id": "m9", "timestamp": "1790000000", "type": "interactive", "interactive": {"type": "x"}}
+    assert h.receive(*incoming(about)) == TAKEN
+    assert [m["body"] for m in inbox(h)["messages"]] == [""]

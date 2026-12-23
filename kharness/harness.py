@@ -238,7 +238,7 @@ class Harness:
             EgressLimits(lim.max_open_actions, lim.approval_ttl_seconds, lim.actions_kept_seconds),
             self.door_for,
             lambda user_id: self.settings.users.get(user_id),
-            lambda user, files: files <= self.catalogue.permitted(user.id, user.groups, user.admin),
+            lambda user, files: files <= self.readable_sources(user),
             self.current_classes,
             self.audit.append,
             lambda: self.now(),
@@ -295,7 +295,7 @@ class Harness:
 
     def actions_view(self, user: User, newest: int = 50) -> list[dict[str, Any]]:
         """The user's own outward actions, newest first; what one would do is hidden once a file behind it is."""
-        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+        permitted = self.readable_sources(user)
 
         def shown(a: Action) -> dict[str, Any]:
             hidden = not set(a.files) <= permitted
@@ -446,11 +446,18 @@ class Harness:
         self.conversations.sweep()
         return self.notebook.notes(user_id, conversation_id, scopes)
 
-    def current_classes(self, file_ids: Iterable[str]) -> set[str]:
-        """The data class each of these files has now; a file that is gone has none."""
+    def readable_sources(self, user: User) -> set[str]:
+        """Everything that can stand behind an answer and that this user may read now: files, and sheets."""
+        sheets = self.sheets.allowed(user) if self.sheets is not None else []
+        return self.catalogue.permitted(user.id, user.groups, user.admin) | {s.source for s in sheets}
+
+    def current_classes(self, sources: Iterable[str]) -> set[str]:
+        """The data class each of these files and sheets has now; one that is gone has none."""
+        wanted = set(sources)
         with self.catalogue.lock:
-            entries = [self.catalogue.entries.get(i) for i in file_ids]
-        return {e.data_class for e in entries if e is not None}
+            entries = [self.catalogue.entries.get(i) for i in wanted]
+        sheets = self.sheets.sheets.values() if self.sheets is not None else []
+        return {e.data_class for e in entries if e is not None} | {s.data_class for s in sheets if s.source in wanted}
 
     def files_behind(self, note: Note) -> set[str]:
         """The files behind a note: what its writing turn had been shown, and the document it names."""
@@ -470,7 +477,7 @@ class Harness:
         """Answer the next question of a chat, and keep the turn unless its user ends the chat meanwhile."""
         self._check_question(question)
         with self.conversations.asking(user.id, conversation_id) as asking:
-            permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+            permitted = self.readable_sources(user)
             session = self.session(user, conversation_id)
             result = session.ask(question, self.conversations.context(user.id, conversation_id, permitted))
             shown = {k: v for k, v in asdict(result).items() if k != "answer"}
@@ -509,22 +516,22 @@ class Harness:
 
     def transcript(self, user: User, conversation_id: str) -> dict[str, Any] | None:
         """One of the user's conversations as they saw it, without the answers whose files they may no longer read."""
-        permitted = self.catalogue.permitted(user.id, user.groups, user.admin)
+        permitted = self.readable_sources(user)
         return self.conversations.transcript(user.id, conversation_id, permitted)
 
     def audit_view(self, user: User, n: int = 30) -> list[dict]:
         """The newest audit entries: everyone's for an admin, a user's own otherwise.
 
-        A user who may no longer read a file behind an answer sees that they asked, not what the files said.
+        A user who may no longer read a file or sheet behind an entry sees that they asked, not what it said.
         """
         if user.admin:
             return self.audit.tail(n)
-        permitted = self.catalogue.permitted(user.id, user.groups)
+        permitted = self.readable_sources(user)
         out = []
         for e in self.audit.tail(n, user.id):
             r = e["record"]
-            if e["kind"] == "answer" and not set(r.get("files_behind", r["files_read"])) <= permitted:
-                e = e | {"record": {"user": r["user"], "question": r["question"], "hidden": True}}
+            if not set(r.get("files_behind", r.get("files_read", []))) <= permitted:
+                e = e | {"record": {k: r[k] for k in ("user", "question", "tool") if k in r} | {"hidden": True}}
             out.append(e)
         return out
 

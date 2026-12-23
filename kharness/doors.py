@@ -187,10 +187,12 @@ DOORS: dict[str, DoorTool] = {
         DoorTool(
             "list_actions",
             SCHEDULE,
-            "This chat's scheduled steps and outward actions, newest last: waiting for the user, due, done or not.",
+            "This chat's scheduled steps and outward actions, newest last: waiting for the user, due, done or not. The "
+            "cells they wrote come as spans, as they stand now.",
             (),
             (
                 Field("actions", many=True, fields=ACTION.fields, required=False),
+                Field("not_read", many=True, required=False),
                 Field("left_out", "integer", required=False),
             ),
         ),

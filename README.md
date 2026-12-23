@@ -279,7 +279,7 @@ Every execution leaves one trace event in the audit log and in the answer's trac
 
 **Messages.** Only the config's `destinations` can be written to, and only the config's `senders` are listened to, each as the user it names. A delivery must carry the service's signature. A received message is kept once and read by the model as data; it starts nothing by itself. An attachment goes through the ordinary upload: read in full, given `inbound_data_class` and its owner, or refused with the reason kept.
 
-**Sheets.** Only the config's `sheets`, with the columns and types it gives; the header is compared before every use. A change always needs its user's approval of a cell-by-cell before and after, and a row that changed meanwhile is not overwritten. What was written is read back and can be cited.
+**Sheets.** Only the config's `sheets`, with the columns and types it gives; the header is compared before every use. A change always needs its user's approval of a cell-by-cell before and after, and a row that changed meanwhile is not overwritten, and neither is anything once the config's columns changed after the approval was shown. What was written is read back; an answer cites a written cell as it stands when it is asked about. A sheet counts like a file behind an answer, a memory or an action: whoever may no longer read it no longer sees them.
 
 **Schedules.** A step is `remind`, `send_message` or `write_sheet` at a time. The running server carries it out, without a model. The same step at the same time in a chat is one step. When the checks before a step cannot be made, they are tried again up to `max_attempts` times; the step itself runs once. A step found more than `max_late_seconds` after its time is missed, and says so.
 
@@ -333,7 +333,7 @@ Limits to know:
 - Between the last look at a row and the write there is a moment in which somebody else could change it; the service offers no lock for it.
 - A schedule is one step at one time; there is no recurrence. It needs a running server.
 - The trace holds the first 2000 characters of a result. It is in the audit log, which grows and is never trimmed.
-- After a restore from a backup, actions that were open in it end `unknown` instead of being carried out a second time.
+- `kharness restore` ends actions that were open in the backup as `unknown`, so none is carried out a second time; they can be asked for again. A state directory put back any other way (a disk snapshot) has no such protection.
 
 A new service is one module in `kharness/providers/` that implements `MessagingProvider` or `SheetProvider` (`base.py`) and one line in the registry. `tests/test_conformance.py` fails for a declared tool without a recorded round trip.
 

@@ -1,6 +1,7 @@
 """The egress gate: allowlist and consent before anything goes out, at most once, and every refusal on record."""
 
 import json
+import logging
 import threading
 
 import httpx
@@ -12,10 +13,12 @@ from kharness.config import ConfigError, HarnessConfig, UserSpec, check_device_k
 from kharness.contract import DENIED, FAILED, OK, UNKNOWN, Refusal
 from kharness.egress import device_proof
 from kharness.harness import Limits
+from kharness.logs import configure_logging
 from kharness.people import hash_token
 
 from .conftest import make_harness
-from .services import CREW, SECRETS, connect, messaging_config, sheets_config
+from .services import CREW, SECRETS, connect, document_message, incoming, messaging_config, sheets_config
+from .test_conformance import REVENUE
 from .test_doors_contract import rows, run, session, traces
 from .test_end_to_end import FID, HR
 
@@ -453,3 +456,121 @@ def test_a_disabled_user_is_out_of_every_action(deployment, monkeypatch):
     h.scheduler.run_due()
     assert services.sent == []
     assert "may no longer sign in" in json.loads(traces(h)[-1]["result"])["reason"]
+
+
+def test_only_its_own_user_can_cancel_an_action(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch, with_consent("user"))
+    action = run(session(h), "send_message", **HELLO)["action"]["id"]
+    with pytest.raises(LookupError, match="no such action"):
+        h.egress.cancel(h.settings.users["omar"], action)
+    assert h.egress.store.get(action).state == "waiting"
+    assert h.egress.cancel(h.settings.users["sara"], action).state == "cancelled"
+
+
+def test_cancelling_does_not_show_the_model_what_was_going_out(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch, with_consent("user"))
+    action = run(session(h), "send_message", **HELLO)["action"]["id"]
+    out = run(session(h), "cancel_action", id=action)
+    assert (out["action"]["state"], out["action"]["shown"]) == ("cancelled", {})
+    assert HELLO["text"] not in json.dumps(out)
+
+
+def test_a_file_behind_a_note_made_stricter_stops_what_its_turn_asked_for(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    services, _ = connect(h, monkeypatch, with_consent("user"))
+    s = session(h)
+    s.noted_files.add(FID)  # as a turn that was shown a note resting on that file
+    action = run(s, "send_message", **HELLO)["action"]["id"]
+    h.catalogue.entries[FID].data_class = "restricted"
+    outcome = approve(h, action)
+    assert (outcome.status, "restricted" in outcome.fields["reason"], services.sent) == (DENIED, True, [])
+
+
+@pytest.mark.parametrize("trouble", [RuntimeError("odd"), KeyboardInterrupt()])
+def test_whatever_breaks_an_execution_leaves_one_trace_event(deployment, monkeypatch, trouble):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch, with_consent("user"))
+    action = run(session(h), "send_message", **HELLO)["action"]["id"]
+
+    def broken(arguments):
+        raise trouble
+
+    monkeypatch.setattr(h.messaging, "execute", broken)
+    if isinstance(trouble, Exception):
+        assert approve(h, action).status == UNKNOWN
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            approve(h, action)
+    (event,) = [t for t in traces(h) if t["call"] == action]
+    assert (event["status"], event["consent"]["decision"]) == (UNKNOWN, "granted")
+    assert type(trouble).__name__ in event["result"]
+    assert h.egress.store.get(action).state == "unknown"
+
+
+def test_a_tool_that_breaks_is_no_success_and_is_traced(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch)
+
+    def broken(*_, **__):
+        raise RuntimeError("odd")
+
+    monkeypatch.setattr(h.egress, "submit", broken)
+    monkeypatch.setattr(h.inbox, "of_user", broken)
+    assert run(session(h), "send_message", **HELLO)["status"] == UNKNOWN
+    assert run(session(h), "read_messages")["status"] == FAILED
+    assert [t["status"] for t in traces(h)] == [UNKNOWN, FAILED]
+
+
+def test_the_audit_view_hides_what_rests_on_a_file_or_sheet_its_user_lost(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch)
+    s = session(h)
+    run(s, "read_rows", file_id=FID)
+    run(s, "write_memory", text=f"1,200,000 [[src:{REVENUE}]] USD", provenance="from_source", retention="chat")
+    run(s, "send_message", to="crew", text=f"1,200,000 [[src:{REVENUE}]] USD")
+    run(s, "send_message", to="nobody", text="1,200,000")
+    run(session(h), "read_sheet", sheet="register")
+    sara = h.settings.users["sara"]
+    seen = json.dumps(h.audit_view(sara))
+    assert "1,200,000" in seen
+    assert "4500" in seen
+    sara.groups.clear()
+    view = h.audit_view(sara)
+    assert [e["record"] for e in view if e["kind"] in ("trace", "egress_denied")]
+    assert all(e["record"]["hidden"] for e in view if e["kind"] in ("trace", "egress_denied"))
+    seen = json.dumps(view)
+    assert "1,200,000" not in seen
+    assert "4500" not in seen
+
+
+def test_the_audit_view_hides_an_approved_action_once_its_file_is_lost(deployment, monkeypatch):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch, with_consent("user"))
+    s = session(h)
+    run(s, "read_rows", file_id=FID)
+    approve(h, run(s, "send_message", **HELLO)["action"]["id"])
+    sara = h.settings.users["sara"]
+    assert HELLO["text"] in json.dumps(h.audit_view(sara)[-1])
+    sara.groups.clear()
+    assert HELLO["text"] not in json.dumps(h.audit_view(sara))
+
+
+def test_a_download_address_is_not_logged(deployment, monkeypatch, capsys):
+    """The address of an attachment is a key to it for as long as it lasts."""
+    h, _, _ = make_harness(deployment, [])
+    services, _ = connect(h, monkeypatch)
+    services.media["900"] = b"a,b\n1,2\n"
+    root, level = logging.getLogger(), logging.getLogger("httpx").level
+    before = (root.handlers, root.level)
+    try:
+        configure_logging("INFO")
+        h.receive(*incoming(document_message("m1", "900", "a.csv")))
+        logging.getLogger("kharness").info("still logged")
+    finally:
+        root.handlers, root.level = before
+        logging.getLogger("httpx").setLevel(level)
+    err = capsys.readouterr().err
+    assert "still logged" in err
+    assert "media.test" not in err

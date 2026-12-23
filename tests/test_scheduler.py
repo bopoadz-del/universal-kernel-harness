@@ -3,6 +3,7 @@
 import json
 import shutil
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -343,4 +344,65 @@ def test_a_step_that_ran_is_not_taken_on_again(deployment, monkeypatch):
     assert (out["status"], out["action"]["state"]) == (DENIED, "done")
     clock.move(hours=1)
     assert h.scheduler.run_due() == []
+    assert len(services.sent) == 1
+
+
+def test_servers_that_share_only_the_disk_carry_a_step_out_once(deployment, monkeypatch):
+    """Each has its own locks in memory; what keeps them apart is the lock on the state directory."""
+    first, _, _ = make_harness(deployment, [])
+    _, clock = connect(first, monkeypatch)
+    schedule(session(first), clock.after(hours=1))
+    servers = []
+    for _ in range(4):
+        h, _, _ = make_harness(deployment, [])
+        services, own_clock = connect(h, monkeypatch)
+        own_clock.move(hours=1)
+        real = h.egress.store.save
+
+        def slow(action, afresh=False, real=real):
+            time.sleep(0.05)  # between looking and writing, where another server would get in
+            real(action, afresh)
+
+        monkeypatch.setattr(h.egress.store, "save", slow)
+        servers.append((h, services))
+    start = threading.Barrier(len(servers))
+
+    def go(h):
+        start.wait()
+        h.scheduler.run_due()
+
+    threads = [threading.Thread(target=go, args=(h,)) for h, _ in servers]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(len(services.sent) for _, services in servers) == 1
+
+
+@pytest.mark.parametrize("at", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"])
+def test_a_time_that_cannot_be_shown_again_is_refused(deployment, monkeypatch, at):
+    h, _, _ = make_harness(deployment, [])
+    connect(h, monkeypatch)
+    s = session(h)
+    assert schedule(s, at)["status"] == INVALID
+    kept = run(s, "write_memory", text="x", provenance="user_stated", retention="until", until=at)
+    assert kept["status"] == INVALID
+    assert run(s, "list_actions")["actions"] == []
+    assert h.actions_view(h.settings.users["sara"]) == []
+
+
+def test_after_a_restore_a_step_can_be_asked_for_again(deployment, monkeypatch, tmp_path):
+    h, _, _ = make_harness(deployment, [])
+    _, clock = connect(h, monkeypatch)
+    at = clock.after(hours=5)
+    action = schedule(session(h), at)["action"]["id"]
+    write_backup(h.state_dir, tmp_path / "b.tar.gz", "Enterprise")
+    shutil.rmtree(h.state_dir)
+    restore_backup(tmp_path / "b.tar.gz", h.state_dir, "Enterprise")
+    again, _, _ = make_harness(deployment, [])
+    services, clock = connect(again, monkeypatch)
+    out = schedule(session(again), at)
+    assert (out["status"], out["action"]["id"], out["action"]["state"]) == (OK, action, "ready")
+    clock.move(hours=5)
+    assert again.scheduler.run_due() == [action]
     assert len(services.sent) == 1

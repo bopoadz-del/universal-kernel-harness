@@ -41,15 +41,17 @@ How to operate a running harness. Commands assume the deploy config at `deploy/h
 ## Back up and restore
 
 - Back up: `kharness backup --config <config> --out <new file>.tar.gz`, also beside the running server. It holds the
-  whole state directory (uploads, audit log, people, notebooks, received messages, actions, formulas, kernels), so store it like the files
-  themselves. Keep the config and the data folder with it; they are not in it. On AWS the file system also has AWS
+  whole state directory (uploads, audit log, people, notebooks, received messages, actions, formulas, kernels), so
+  store it like the files themselves. Keep the config and the data folder with it; they are not in it. On AWS the file system also has AWS
   Backup.
   The server is held only while the files are linked. On Windows, or a file system without locks, stop the server and
   add `--server-stopped`. A backup that was killed leaves a `.backup-...` folder in the state directory; delete it.
 - Restore: stop the server, move what is in the state directory aside (for a mounted volume, mount an empty one), then
   `kharness restore --config <config> --from <file>.tar.gz`, then start. Every file is checked before any is put in
   place, and the audit log records the restore. Messages, sheet writes and scheduled steps that were still open in the
-  backup end `unknown`, so none is carried out twice; ask again for those still wanted. `kharness verify-audit` checks the log.
+  backup end `unknown`, so none is carried out twice; ask again for those still wanted.
+  A disk snapshot (AWS Backup) put back does not do this: before the start, delete `actions/open/` in it, or steps
+  carried out after the snapshot may be carried out again. `kharness verify-audit` checks the log.
 
 ## Tokens
 

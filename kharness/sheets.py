@@ -17,7 +17,7 @@ from datetime import date
 from typing import Any
 
 from .contract import DENIED, INVALID, OK, ROW, Outcome, Refusal, Span, names
-from .egress import DEVICE, USER, Caller, EgressDoor, Plan
+from .egress import DEVICE, USER, Caller, EgressDoor, Plan, digest_of
 from .people import User
 from .providers.base import CellValue, ReadFailed, SheetProvider
 
@@ -26,6 +26,7 @@ COLUMN_TYPES = (TEXT, NUMBER, DATE, BOOLEAN)
 HEADER_ROW = 1
 MAX_READ_ROWS = 200
 MAX_CELL_CHARS = 500
+SOURCE = "sheet:"  # before a sheet's name, where it stands among the files behind an answer, a memory or an action
 
 
 @dataclass(frozen=True)
@@ -42,8 +43,16 @@ class Sheet:
     groups: frozenset[str]  # who may read and write it; empty: every user
     data_class: str
 
+    @property
+    def source(self) -> str:
+        return SOURCE + self.name
+
     def open_to(self, user: User) -> bool:
         return not self.groups or bool(self.groups & user.groups)
+
+    def layout(self) -> str:
+        """What an approved change stands on: which sheet it is, and its columns in their order."""
+        return digest_of(self.target, self.about())
 
     def index(self, column: str) -> int:
         for i, c in enumerate(self.columns):
@@ -98,6 +107,14 @@ class SheetDoor(EgressDoor):
         found = self.provider.rows(sheet.target, row, 1, len(sheet.columns))
         return found[0] if found else [None] * len(sheet.columns)
 
+    def now(self, user: User, name: str, row: int, columns: list[str]) -> list[Span]:
+        """These cells of a row written earlier, as they stand now and only for whoever may still read the sheet."""
+        sheet = self.sheet(user, name)
+        wanted = [sheet.index(c) for c in columns]
+        self._check_header(sheet)
+        values = self._row(sheet, row)
+        return cell_spans(sheet, row, {i: values[i] for i in wanted})
+
     # ---------- writing ----------
     def plan(self, who: Caller, arguments: dict[str, Any]) -> Plan:
         sheet = self.sheet(who.user, arguments["sheet"])
@@ -112,7 +129,7 @@ class SheetDoor(EgressDoor):
             cells[i] = self._value(who, sheet.columns[i], given)
         if not cells:
             raise Refusal(INVALID, "cells is empty: there is nothing to write")
-        who.take_on(sheet.data_class)  # the row as it is now is part of what comes back to the model
+        who.take_on(sheet.data_class, sheet.source)  # the row as it is now is part of what comes back to the model
         self._check_header(sheet)
         before = self._row(sheet, row) if row is not None else None
         if before is not None and all(v is None for v in before):
@@ -121,7 +138,12 @@ class SheetDoor(EgressDoor):
             {"column": sheet.columns[i].name, "before": before[i] if before else None, "after": v}
             for i, v in sorted(cells.items())
         ]
-        checked = {"sheet": sheet.name, "row": row, "cells": [[i, v] for i, v in sorted(cells.items())]}
+        checked = {
+            "sheet": sheet.name,
+            "layout": sheet.layout(),
+            "row": row,
+            "cells": [[i, v] for i, v in sorted(cells.items())],
+        }
         return Plan(
             checked | {"before": before},
             {"sheet": sheet.name, "row": row if row is not None else "new row", "changes": changes},
@@ -134,7 +156,7 @@ class SheetDoor(EgressDoor):
             raise Refusal(INVALID, f"column {column.name} takes exactly one {column.type}; given: {names(kinds)}")
         value = given[column.type]
         if column.type == NUMBER:
-            if not math.isfinite(value):
+            if not _finite(value):
                 raise Refusal(INVALID, f"column {column.name}: {value} is no number a sheet can hold")
             who.check_number(value, given.get("source"))
             return value
@@ -154,6 +176,8 @@ class SheetDoor(EgressDoor):
 
     def recheck(self, user: User, arguments: dict[str, Any]) -> None:
         sheet = self.sheet(user, arguments["sheet"])
+        if sheet.layout() != arguments["layout"]:  # the cells of a change are kept by the place of their column
+            raise Refusal(DENIED, f"the config of sheet {sheet.name} changed after its user was shown the change")
         self._check_header(sheet)
         row = arguments["row"]
         if row is not None and self._row(sheet, row) != arguments["before"]:
@@ -176,6 +200,13 @@ class SheetDoor(EgressDoor):
         if wrong:
             return Outcome(OK, done, no_span=f"written, but these columns read otherwise now: {names(wrong)}")
         return Outcome(OK, done, spans=cell_spans(sheet, row, {i: now[i] for i in cells}))
+
+
+def _finite(value: float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # a whole number longer than any a sheet holds
+        return False
 
 
 def cell_spans(sheet: Sheet, row: int, cells: dict[int, CellValue]) -> list[Span]:

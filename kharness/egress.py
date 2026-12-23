@@ -58,6 +58,7 @@ ACTIONS = "actions"  # their folder in the state directory
 ID_CHARS = 20  # of the digest an action is known by
 FILE_NAME_CHARS = 40
 PURGE_EVERY_SECONDS = 3600
+BROKE_OFF = "the server failed while it was carried out"
 CANNOT_TELL = "nobody can tell whether it was done"
 
 NO_CONSENT, USER, DEVICE = "none", "user", "device"
@@ -104,6 +105,10 @@ class Action:
         done = {"result": self.result} if self.result is not None else {}
         return {"id": self.id, "tool": self.tool, "state": self.state, **due, "shown": self.shown, **done}
 
+    def may_be_asked_again(self) -> bool:
+        """It ended without this server ever starting it: withdrawn, or open in a backup that was restored since."""
+        return self.state in WITHDRAWN or (self.state == UNKNOWN_STATE and self.started is None)
+
     def approved_since(self, moment: float) -> bool:
         at = self.consent.get("at")
         return at is not None and datetime.fromisoformat(at).timestamp() >= moment
@@ -134,7 +139,7 @@ class Caller(Protocol):
 
     def data_classes(self) -> set[str]: ...
     def files(self) -> set[str]: ...
-    def take_on(self, data_class: str) -> None: ...
+    def take_on(self, data_class: str, source: str) -> None: ...
     def checked_text(self, text: str) -> str: ...
     def check_number(self, value: float, source: str | None) -> None: ...
 
@@ -279,7 +284,13 @@ class Egress:
             consent = exc.consent or {"decision": "denied", "reason": exc.reason}
             exc.consent = consent
             action = exc.fields.get("action") or {}
-            row = {"user": who.user.id, "conversation": who.conversation_id, "turn": who.turn_id, "tool": tool}
+            row: dict[str, Any] = {
+                "user": who.user.id,
+                "conversation": who.conversation_id,
+                "turn": who.turn_id,
+                "tool": tool,
+            }
+            row["files_behind"] = sorted(who.files())
             self.audit("egress_denied", row | {"status": exc.status, "reason": exc.reason, "action": action.get("id")})
             raise
 
@@ -343,7 +354,7 @@ class Egress:
             same = same or next(
                 (a for a in waiting if (a.conversation, a.digest) == (action.conversation, action.digest)), None
             )
-            if same is not None and same.state not in WITHDRAWN:
+            if same is not None and not same.may_be_asked_again():
                 return same
             if len(mine) >= self.limits.max_open:
                 raise Refusal(DENIED, f"{len(mine)} actions already wait or are scheduled, the most one user may have")
@@ -438,7 +449,8 @@ class Egress:
         action = self.store.get(action_id)
         if action is None:
             raise LookupError("no such action")
-        about = {"user": action.user, "conversation": action.conversation, "turn": action.turn}
+        about: dict[str, Any] = {"user": action.user, "conversation": action.conversation, "turn": action.turn}
+        about["files_behind"] = action.files
         event = trace_event(action.id, action.tool, action.arguments, outcome, at, seconds, by, **about)
         self.audit("trace", event)
         if outcome.status in (DENIED, UNSUPPORTED):
@@ -473,9 +485,14 @@ class Egress:
             outcome = Outcome(FAILED, {"reason": str(exc)}, no_span="nothing was done")
         except OutcomeUnknown as exc:
             outcome = Outcome(UNKNOWN, {"reason": str(exc)}, no_span=CANNOT_TELL)
-        except BaseException as exc:
-            reason = f"the server failed while it was carried out ({type(exc).__name__})"
-            self._finish(action_id, Outcome(UNKNOWN, {"reason": reason}, no_span=CANNOT_TELL))
+        except Exception as exc:
+            log.exception("an outward action failed in a way nobody expected", extra={"action": action_id})
+            outcome = Outcome(UNKNOWN, {"reason": f"{BROKE_OFF} ({type(exc).__name__})"}, no_span=CANNOT_TELL)
+        except BaseException as exc:  # the server is being stopped: put it on record, then stop
+            reason = f"{BROKE_OFF} ({type(exc).__name__})"
+            outcome = Outcome(UNKNOWN, {"reason": reason}, no_span=CANNOT_TELL, consent=action.consent)
+            self._finish(action_id, outcome)
+            self.trace(action_id, outcome, self.now(), 0.0, by)
             raise
         outcome.consent = action.consent
         self._finish(action_id, outcome)
@@ -504,7 +521,7 @@ class Egress:
             raise Refusal(DENIED, "its approval is not for what it would do")
         self._check_classes(door, set(action.data_classes) | self.classes_now({*action.files, *action.noted}))
         if not self.may_read(user, set(action.files)):
-            raise Refusal(DENIED, "a file it rests on is gone, or is no longer shared with its user")
+            raise Refusal(DENIED, "a file or sheet it rests on is gone, or is no longer shared with its user")
         door.recheck(user, action.arguments)
         return door
 
