@@ -55,15 +55,39 @@ def known_fields(cls: type, d: dict, what: str) -> dict:
 
 @dataclass
 class FormulaInput:
+    """What a formula takes: a number in a unit, or, for a calculator only, one of a list of choices or a list of
+    items that each hold the same fields."""
+
     name: str
-    unit: str
+    unit: str  # of a number; empty for a choice and for a list
     min: float | None = None
     max: float | None = None
+    choices: list[str] | None = None  # set: the value is one of these texts
+    list_of: list[FormulaInput] | None = None  # set: the value is a list of items with these fields
+
+    @property
+    def kind(self) -> str:
+        return "choice" if self.choices is not None else "list" if self.list_of is not None else "number"
+
+    @staticmethod
+    def from_dict(d: dict) -> FormulaInput:
+        d = known_fields(FormulaInput, d, "formula input")
+        if d.get("list_of") is not None:
+            d["list_of"] = [FormulaInput.from_dict(i) for i in d["list_of"]]
+        return FormulaInput(**d)
+
+    def shown(self) -> dict:
+        """As the formula index shows it: its name and what it takes."""
+        if self.choices is not None:
+            return {"name": self.name, "choices": self.choices}
+        if self.list_of is not None:
+            return {"name": self.name, "list_of": [i.shown() for i in self.list_of]}
+        return {"name": self.name, "unit": self.unit}
 
 
 @dataclass
 class FormulaTest:
-    inputs: dict[str, float]
+    inputs: dict[str, Any]
     expected: float
     tolerance: float = 1e-9
 
@@ -110,7 +134,7 @@ class Formula:
     def from_dict(d: dict) -> Formula:
         """Load saved state tolerantly: unknown fields are ignored, missing required fields are an error."""
         d = known_fields(Formula, d, "formula")
-        d["inputs"] = [FormulaInput(**known_fields(FormulaInput, i, "formula input")) for i in d["inputs"]]
+        d["inputs"] = [FormulaInput.from_dict(i) for i in d["inputs"]]
         d["tests"] = [FormulaTest(**known_fields(FormulaTest, t, "formula test")) for t in d["tests"]]
         if d.get("calculator") is not None:
             d["calculator"] = Calculator(**known_fields(Calculator, d["calculator"], "formula calculator"))
@@ -132,21 +156,70 @@ class _Spec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class FormulaInputSpec(_Spec):
+MAX_CHOICES = 100  # choices one input may offer
+MAX_LIST_FIELDS = 16  # fields one item of a list input holds
+MAX_LIST_ITEMS = 1000  # items one list input may be given
+Choice = Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class ListFieldSpec(_Spec):
+    """One field of an item of a list input: a number in a unit, or a choice."""
+
     name: Identifier
-    unit: Annotated[str, Field(min_length=1, max_length=40)]
+    unit: Annotated[str, Field(max_length=40)] = ""
     min: Number | None = None
     max: Number | None = None
+    choices: Annotated[list[Choice], Field(min_length=1, max_length=MAX_CHOICES)] | None = None
 
     @model_validator(mode="after")
-    def _range(self) -> FormulaInputSpec:
-        if self.min is not None and self.max is not None and self.min > self.max:
-            raise ValueError(f"input {self.name}: min is above max")
+    def _one_kind(self) -> ListFieldSpec:
+        _check_kind(self.name, self.unit, self.min, self.max, self.choices, None)
         return self
+
+    def build(self) -> FormulaInput:
+        return FormulaInput(self.name, self.unit, self.min, self.max, self.choices)
+
+
+class FormulaInputSpec(ListFieldSpec):
+    list_of: Annotated[list[ListFieldSpec], Field(min_length=1, max_length=MAX_LIST_FIELDS)] | None = None
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> FormulaInputSpec:
+        _check_kind(self.name, self.unit, self.min, self.max, self.choices, self.list_of)
+        return self
+
+    def build(self) -> FormulaInput:
+        fields = [f.build() for f in self.list_of] if self.list_of is not None else None
+        return FormulaInput(self.name, self.unit, self.min, self.max, self.choices, fields)
+
+
+def _check_kind(
+    name: str,
+    unit: str,
+    low: float | None,
+    high: float | None,
+    choices: list[str] | None,
+    fields: list[ListFieldSpec] | None,
+) -> None:
+    """An input is one thing: a number in a unit (with its range), a choice, or a list."""
+    kinds = [bool(unit), choices is not None, fields is not None]
+    if sum(kinds) != 1:
+        raise ValueError(f"input {name}: give a unit, or choices, or list_of, and only one of them")
+    if not unit and (low is not None or high is not None):
+        raise ValueError(f"input {name}: only a number has a min and a max")
+    if low is not None and high is not None and low > high:
+        raise ValueError(f"input {name}: min is above max")
+    if choices is not None and len(set(choices)) != len(choices):
+        raise ValueError(f"input {name}: a choice is given twice")
+    if fields is not None and len({f.name for f in fields}) != len(fields):
+        raise ValueError(f"input {name}: a field of its items is named twice")
+
+
+TestValue = Number | Choice | Annotated[list[dict[str, Number | Choice]], Field(max_length=MAX_LIST_ITEMS)]
 
 
 class FormulaTestSpec(_Spec):
-    inputs: dict[str, Number]
+    inputs: dict[str, TestValue]
     expected: Number
     tolerance: Annotated[float, Field(ge=0, le=1e6, allow_inf_nan=False)] = 1e-9
 
@@ -171,7 +244,7 @@ class FormulaSpec(_Spec):
     quantity: Identifier
     unit: Annotated[str, Field(min_length=1, max_length=40)]
     inputs: Annotated[list[FormulaInputSpec], Field(max_length=32)]
-    expression: Annotated[str, Field(max_length=MAX_EXPRESSION_CHARS)] = ""
+    expression: str = ""
     calculator: CalculatorSpec | None = None
     tests: Annotated[list[FormulaTestSpec], Field(min_length=1, max_length=50)]
     source: Annotated[str, Field(max_length=500)] = ""
@@ -184,6 +257,18 @@ class FormulaSpec(_Spec):
         if bool(self.expression) == (self.calculator is not None):
             both = "it has both" if self.expression else "it has neither"
             raise ValueError(f"a formula has an expression or a calculator, never both: {both}")
+        if len(self.expression) > MAX_EXPRESSION_CHARS:
+            raise ValueError(too_long(self.expression))
+        other = [i.name for i in self.inputs if not i.unit]
+        if other and self.calculator is None:
+            raise ValueError(f"an expression takes numbers only: {other} is for a calculator")
+        for n, t in enumerate(self.tests, start=1):
+            for i in self.inputs:
+                v = t.inputs.get(i.name)
+                wanted = str if i.choices is not None else list if i.list_of is not None else (int, float)
+                if v is not None and not isinstance(v, wanted):
+                    kind = "a choice" if wanted is str else "a list" if wanted is list else "a number"
+                    raise ValueError(f"test {n}: input {i.name} is {kind}")
         return self
 
     def build(self, namespace: str, author: str) -> Formula:
@@ -192,7 +277,7 @@ class FormulaSpec(_Spec):
             namespace=namespace,
             quantity=self.quantity,
             unit=self.unit,
-            inputs=[FormulaInput(i.name, i.unit, i.min, i.max) for i in self.inputs],
+            inputs=[i.build() for i in self.inputs],
             expression=self.expression,
             tests=[FormulaTest(dict(t.inputs), t.expected, t.tolerance) for t in self.tests],
             author=author,
@@ -217,6 +302,9 @@ def validate_working(f: Formula) -> None:
     """The working of a formula is an expression that parses, or a calculator of the company's and nothing else."""
     if f.calculator is None:
         validate_expression(f.expression)
+        other = [i.name for i in f.inputs if i.kind != "number"]
+        if other:
+            raise FormulaError(f"{f.qualified}: an expression takes numbers only: {other} is for a calculator")
     elif f.expression:
         raise FormulaError(f"{f.qualified}: a formula has an expression or a calculator, never both")
     elif f.namespace != ENTERPRISE:
@@ -320,13 +408,33 @@ def _nesting(expr: str) -> int:
     return deepest
 
 
+AS_A_CALCULATOR = "a formula past the limit is written as a calculator"
+
+
+def too_long(expr: str) -> str:
+    """Which limit an expression passed, and by how much."""
+    over = len(expr) - MAX_EXPRESSION_CHARS
+    return (
+        f"expression is longer than {MAX_EXPRESSION_CHARS} characters: it has {len(expr)}, {over} over the limit; "
+        f"{AS_A_CALCULATOR}"
+    )
+
+
+def too_deep(levels: int) -> str:
+    over = levels - MAX_EXPRESSION_DEPTH
+    return (
+        f"expression nests deeper than {MAX_EXPRESSION_DEPTH} levels: it has {levels}, {over} over the limit; "
+        f"{AS_A_CALCULATOR}"
+    )
+
+
 def validate_expression(expr: str) -> ast.Expression:
     if not isinstance(expr, str) or not expr.strip():
         raise FormulaError("expression must be a non-empty string")
     if len(expr) > MAX_EXPRESSION_CHARS:
-        raise FormulaError(f"expression is longer than {MAX_EXPRESSION_CHARS} characters")
+        raise FormulaError(too_long(expr))
     if _nesting(expr) > MAX_EXPRESSION_DEPTH:
-        raise FormulaError(f"expression nests deeper than {MAX_EXPRESSION_DEPTH} levels")
+        raise FormulaError(too_deep(_nesting(expr)))
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError as exc:
@@ -334,7 +442,7 @@ def validate_expression(expr: str) -> ast.Expression:
     except (RecursionError, MemoryError, ValueError) as exc:
         raise FormulaError(f"expression is too complex to parse: {type(exc).__name__}") from None
     if _tree_depth(tree) > MAX_EXPRESSION_DEPTH:
-        raise FormulaError(f"expression nests deeper than {MAX_EXPRESSION_DEPTH} levels")
+        raise FormulaError(too_deep(_tree_depth(tree)))
     allowed = (
         ast.Expression,
         ast.BinOp,
@@ -556,7 +664,7 @@ class FormulaRegistry:
                 "name": f.qualified,
                 "quantity": f.quantity,
                 "unit": f.unit,
-                "inputs": [{"name": i.name, "unit": i.unit} for i in f.inputs],
+                "inputs": [i.shown() for i in f.inputs],
                 "status": f.status,
                 "source": f.source,
                 "kind": f.kind,
@@ -648,31 +756,74 @@ class FormulaRegistry:
             raise FormulaError(f"{target} runs a calculator: call it by itself, never from an expression")
         return f
 
-    def _check_inputs(self, f: Formula, values: dict[str, float]) -> dict[str, float]:
-        names = {i.name for i in f.inputs}
-        missing = names - set(values)
-        extra = set(values) - names
-        if missing:
-            raise FormulaError(f"{f.qualified}: missing inputs {sorted(missing)}")
-        if extra:
-            raise FormulaError(f"{f.qualified}: unexpected inputs {sorted(extra)}")
-        out = {}
-        for i in f.inputs:
-            v = values[i.name]
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise FormulaError(f"{f.qualified}: input {i.name} must be a number")
-            if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
-                raise FormulaError(f"{f.qualified}: input {i.name} must be a finite number")
-            if abs(v) > MAX_MAGNITUDE:
-                raise FormulaError(f"{f.qualified}: input {i.name} exceeds the allowed magnitude {MAX_MAGNITUDE:g}")
-            if i.min is not None and v < i.min:
-                raise FormulaError(f"{f.qualified}: input {i.name}={v} is below its allowed minimum {i.min}")
-            if i.max is not None and v > i.max:
-                raise FormulaError(f"{f.qualified}: input {i.name}={v} is above its allowed maximum {i.max}")
-            out[i.name] = float(v)
-        return out
+    def _check_inputs(self, f: Formula, values: dict[str, Any]) -> dict[str, Any]:
+        """Every input the formula declares and no other, each of its kind and inside its range."""
+        self._same_names(f.qualified, "inputs", {i.name for i in f.inputs}, values)
+        return {i.name: self._check_value(f.qualified, i, i.name, values[i.name]) for i in f.inputs}
 
-    def _run(self, f: Formula, values: dict[str, float], depth: int, deadline: float) -> float:
+    @staticmethod
+    def _same_names(qualified: str, what: str, wanted: set[str], given: Any) -> None:
+        if not isinstance(given, dict):
+            raise FormulaError(f"{qualified}: {what} must be an object")
+        missing, extra = wanted - set(given), set(given) - wanted
+        if missing:
+            raise FormulaError(f"{qualified}: missing {what} {sorted(missing)}")
+        if extra:
+            raise FormulaError(f"{qualified}: unexpected {what} {sorted(extra)}")
+
+    def _check_value(self, qualified: str, i: FormulaInput, where: str, v: Any) -> Any:
+        """One value of an input, or of a field of a list item; `where` names it in an error."""
+        if i.choices is not None:
+            if not isinstance(v, str) or v not in i.choices:
+                raise FormulaError(f"{qualified}: input {where}={v!r} is not one of its choices {i.choices}")
+            return v
+        if i.list_of is not None:
+            if not isinstance(v, list):
+                raise FormulaError(f"{qualified}: input {where} must be a list")
+            if len(v) > MAX_LIST_ITEMS:
+                raise FormulaError(f"{qualified}: input {where} has {len(v)} items; the limit is {MAX_LIST_ITEMS}")
+            items = []
+            for n, item in enumerate(v, start=1):
+                self._same_names(qualified, f"fields of {where}[{n}]", {f.name for f in i.list_of}, item)
+                items.append(
+                    {f.name: self._check_value(qualified, f, f"{where}[{n}].{f.name}", item[f.name]) for f in i.list_of}
+                )
+            return items
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise FormulaError(f"{qualified}: input {where} must be a number")
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+            raise FormulaError(f"{qualified}: input {where} must be a finite number")
+        if abs(v) > MAX_MAGNITUDE:
+            raise FormulaError(f"{qualified}: input {where} exceeds the allowed magnitude {MAX_MAGNITUDE:g}")
+        if i.min is not None and v < i.min:
+            raise FormulaError(f"{qualified}: input {where}={v} is below its allowed minimum {i.min}")
+        if i.max is not None and v > i.max:
+            raise FormulaError(f"{qualified}: input {where}={v} is above its allowed maximum {i.max}")
+        return float(v)
+
+    def _given(self, qualified: str, i: FormulaInput | None, where: str, raw: Any) -> Any:
+        """The value of an input as a call gives it: {value, unit} for a number, {value} for a choice or a list, whose
+        items give each field the same way. A unit other than the declared one is refused here."""
+        if i is not None and i.kind != "number":
+            if not isinstance(raw, dict) or set(raw) != {"value"}:
+                raise FormulaError(f"{qualified}: input {where} must be given as {{value}}: it is a {i.kind}")
+            value = raw["value"]
+            if i.list_of is None or not isinstance(value, list):
+                return value
+            fields = {f.name: f for f in i.list_of}
+            return [
+                {k: self._given(qualified, fields.get(k), f"{where}[{n}].{k}", v) for k, v in item.items()}
+                if isinstance(item, dict)
+                else item
+                for n, item in enumerate(value, start=1)
+            ]
+        if not isinstance(raw, dict) or "value" not in raw or "unit" not in raw:
+            raise FormulaError(f"{qualified}: input {where} must be given as {{value, unit}}")
+        if i is not None and raw["unit"] != i.unit:
+            raise FormulaError(f"{qualified}: input {where} has unit {raw['unit']!r}, expected {i.unit!r}")
+        return raw["value"]
+
+    def _run(self, f: Formula, values: dict[str, Any], depth: int, deadline: float) -> float:
         if depth > MAX_DEPTH:
             raise FormulaError("formula calls nest too deeply")
         env = self._check_inputs(f, values)
@@ -682,7 +833,7 @@ class FormulaRegistry:
             raise FormulaError(f"{f.qualified}: result is not a finite number")
         return result
 
-    def _calculate(self, f: Formula, values: dict[str, float]) -> float:
+    def _calculate(self, f: Formula, values: dict[str, Any]) -> float:
         """Run a calculator formula: inputs checked as for an expression, then the child process."""
         env = self._check_inputs(f, values)
         if f.calculator is None or self.calculators is None:
@@ -690,7 +841,7 @@ class FormulaRegistry:
         return self.calculators.run(f.calculator, env, f.qualified)
 
     @locked
-    def evaluate(self, f: Formula, values: dict[str, float]) -> float:
+    def evaluate(self, f: Formula, values: dict[str, Any]) -> float:
         if f.calculator is not None:
             return self._calculate(f, values)
         try:
@@ -708,14 +859,8 @@ class FormulaRegistry:
                 raise FormulaError(f"{qualified} is {f.status}")
             if not isinstance(inputs, dict):
                 raise FormulaError(f"{qualified}: inputs must be an object of {{name: {{value, unit}}}}")
-            units = {i.name: i.unit for i in f.inputs}
-            values: dict[str, float] = {}
-            for name, raw in inputs.items():
-                if not isinstance(raw, dict) or "value" not in raw or "unit" not in raw:
-                    raise FormulaError(f"{qualified}: input {name} must be given as {{value, unit}}")
-                if name in units and raw["unit"] != units[name]:
-                    raise FormulaError(f"{qualified}: input {name} has unit {raw['unit']!r}, expected {units[name]!r}")
-                values[name] = raw["value"]
+            declared = {i.name: i for i in f.inputs}
+            values = {name: self._given(qualified, declared.get(name), name, raw) for name, raw in inputs.items()}
             output = self.evaluate(f, values) if f.calculator is None else None
             version = f.version
         if output is None:  # a calculator may take seconds: it runs without holding the registry

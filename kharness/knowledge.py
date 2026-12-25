@@ -230,13 +230,21 @@ def effects(
     }
 
 
+def _as_loaded(i: dict) -> dict:
+    """An input as a file gives it: only what is set, a list's fields the same way."""
+    out = {k: v for k, v in i.items() if v is not None and not (k == "unit" and not v)}
+    if "list_of" in out:
+        out["list_of"] = [_as_loaded(f) for f in out["list_of"]]
+    return out
+
+
 def export(registry: FormulaRegistry, kernels: KernelStore) -> dict[str, Any]:
     """Every published formula and kernel, in the format `read` takes: a copy to edit, keep, or load elsewhere."""
     formulas = []
     for f in registry.enterprise():
         if f.status == "active":
             d = {k: v for k, v in f.to_dict().items() if k not in FORMULA_META}
-            d["inputs"] = [{k: v for k, v in i.items() if v is not None} for i in d["inputs"]]
+            d["inputs"] = [_as_loaded(i) for i in d["inputs"]]
             del d["calculator" if f.calculator is None else "expression"]  # it has the one or the other
             formulas.append(d)
     published = []

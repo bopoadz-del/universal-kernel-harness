@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -17,6 +17,9 @@ from .formulas import Changes, FormulaError, FormulaRegistry, Number, known_fiel
 
 LAYERS = ("domain", "enterprise", "user")
 LAYER_RANK = {"user": 0, "enterprise": 1, "domain": 2}  # higher wins
+
+
+WORKED, PRACTICE = "worked", "practice"
 
 
 class KernelError(Exception):
@@ -67,6 +70,11 @@ class Kernel:
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
     @property
+    def kind(self) -> str:
+        """A worked kernel holds examples the harness runs; a kernel of practice holds steps and names no formula."""
+        return WORKED if self.examples else PRACTICE
+
+    @property
     def approved(self) -> bool:
         return self.status == "approved" and self.approval_hash == self.content_hash()
 
@@ -90,7 +98,8 @@ Text = Annotated[str, Field(min_length=1, max_length=2000)]
 
 class KernelExampleSpec(_Spec):
     formula: Annotated[str, Field(min_length=1, max_length=200)]
-    inputs: dict[str, Number | dict[str, Number | str]]
+    # a number, a choice, a list of items, or any of them as a call gives it: {value, unit} or {value}
+    inputs: dict[str, Number | str | list[dict[str, Any]] | dict[str, Any]]
     expected: Number
     tolerance: Annotated[float, Field(ge=0, le=1e6, allow_inf_nan=False)] = 1e-6
 
@@ -100,7 +109,8 @@ class KernelSpec(_Spec):
     purpose: Text
     when_to_use: Text
     steps: Annotated[list[Text], Field(min_length=1, max_length=50)]
-    examples: Annotated[list[KernelExampleSpec], Field(min_length=1, max_length=20)]
+    # none makes it a kernel of practice, which may name no formula in its steps
+    examples: Annotated[list[KernelExampleSpec], Field(max_length=20)] = []
     source: Annotated[str, Field(max_length=500)] = ""
 
 
@@ -124,6 +134,39 @@ def kernel_from_draft(data: object, layer: str, author: str, owner: str | None) 
     )
 
 
+def _plain(v: Any) -> Any:
+    """The value of an example's input, whether written plainly or as a call gives it."""
+    if isinstance(v, dict) and "value" in v:
+        v = v["value"]
+    if isinstance(v, list):
+        return [{k: _plain(x) for k, x in item.items()} if isinstance(item, dict) else item for item in v]
+    return v
+
+
+_IDENTIFIER = re.compile(r"`?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*`?\s*\(?")
+
+
+def named_formulas(steps: list[str], formulas: list[Any]) -> dict[str, int]:
+    """The formulas the steps name, each with the first step that names it.
+
+    A step names a formula when it writes its full name (`enterprise.net_total`), or its short name the way a name is
+    written and a word is not: with an underscore in it, between backticks, or followed by a bracket. A short name
+    that is also an ordinary word ("total") names nothing by standing in a sentence.
+    """
+    full = {f.qualified: f.qualified for f in formulas}
+    short = {f.name: f.qualified for f in formulas}
+    found: dict[str, int] = {}
+    for n, step in enumerate(steps, start=1):
+        for match in _IDENTIFIER.finditer(step):
+            text = match.group().strip()
+            word = text.strip("`(").strip()
+            written_as_a_name = "_" in word or text.startswith("`") or text.endswith("(")
+            hit = full.get(word) or (short.get(word) if written_as_a_name else None)
+            if hit:
+                found.setdefault(hit, n)
+    return found
+
+
 def _words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.lower()))
 
@@ -132,6 +175,11 @@ def same_kernel(a: Kernel, b: Kernel) -> bool:
     """Whether two kernels of one name and layer hold the same method and examples."""
     parts = ("purpose", "when_to_use", "steps", "examples", "source")
     return all(getattr(a, p) == getattr(b, p) for p in parts)
+
+
+def _refusal(k: Kernel, failures: list[str]) -> str:
+    what = "worked example did not reproduce" if k.examples else "a kernel of practice names no formula"
+    return f"{what}: " + "; ".join(failures)
 
 
 class KernelStore:
@@ -161,7 +209,8 @@ class KernelStore:
     @locked
     def index(self, user_id: str) -> list[dict]:
         return [
-            {"name": k.name, "layer": k.layer, "purpose": k.purpose, "source": k.source} for k in self.visible(user_id)
+            {"name": k.name, "layer": k.layer, "kind": k.kind, "purpose": k.purpose, "source": k.source}
+            for k in self.visible(user_id)
         ]
 
     @locked
@@ -178,15 +227,16 @@ class KernelStore:
     def verify_examples(self, k: Kernel) -> list[str]:
         failures = []
         if not k.examples:
-            failures.append("kernel has no worked example")
+            # a kernel of practice: how a job is done. A formula it names must be shown running.
+            seen = [f for f in self.registry.all() if f.namespace in ("enterprise", f"user.{k.owner}")]
+            for name, step in named_formulas(k.steps, seen).items():
+                failures.append(f"step {step} names the formula {name}: the kernel needs a worked example of it")
         for e in k.examples:
             try:
                 f = self.registry.get(e.formula)
                 if f.status != "active":
                     raise FormulaError(f"{e.formula} is {f.status}")
-                got = self.registry.evaluate(
-                    f, {n: (v["value"] if isinstance(v, dict) else v) for n, v in e.inputs.items()}
-                )
+                got = self.registry.evaluate(f, {n: _plain(v) for n, v in e.inputs.items()})
                 if not math.isclose(got, e.expected, rel_tol=1e-9, abs_tol=e.tolerance):
                     failures.append(f"{e.formula} {e.inputs}: expected {e.expected}, got {got}")
             except (FormulaError, KeyError, TypeError) as exc:
@@ -201,7 +251,7 @@ class KernelStore:
             raise KernelError("a user kernel needs an owner")
         failures = self.verify_examples(k)
         if failures:
-            raise KernelError("worked example did not reproduce: " + "; ".join(failures))
+            raise KernelError(_refusal(k, failures))
         existing = self._kernels.get(self.key(k))
         if existing:
             k.version = existing.version + 1
@@ -220,7 +270,7 @@ class KernelStore:
             raise KernelError("only the owner can approve a user kernel")
         failures = self.verify_examples(k)
         if failures:
-            raise KernelError("worked example did not reproduce: " + "; ".join(failures))
+            raise KernelError(_refusal(k, failures))
         k.approval_hash = k.content_hash()
         k.status, k.flag_note = "approved", ""
         return k
@@ -240,8 +290,8 @@ class KernelStore:
         for k in self._kernels.values():
             if k.status != "approved":
                 continue
-            if formulas is not None and not any(e.formula in formulas for e in k.examples):
-                continue
+            if formulas is not None and k.examples and not any(e.formula in formulas for e in k.examples):
+                continue  # a kernel of practice is always read again: a new formula may be one its steps name
             failures = self.verify_examples(k)
             if failures:
                 k.status = "flagged"

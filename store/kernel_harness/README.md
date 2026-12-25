@@ -53,6 +53,10 @@ file changed or added since stops the next start with its name. Each call runs i
 an empty folder under `/tmp`, 512 MB of memory and 5 seconds (`limits.calc_memory_mb` and
 `limits.calc_time_limit_seconds` in `company/harness.json`).
 
+An input of a calculator formula may be a choice (`"choices": [...]`) or a list (`"list_of": [...]`) as well as a
+number; a kernel may hold steps and no example when it names no formula (the product's README, "Loading formulas and
+kernels").
+
 A calculator may import the standard library and the packages this image installs (`requirements.lock`). For another
 package, build your own image on this one and install it there, pinned by hash:
 
@@ -76,7 +80,9 @@ security updates and the hash-pinned Python packages.
 The image build runs `scripts/release_gate.py`: it starts an empty company, signs in, checks that nothing is shipped in
 it, and starts it a second time. Then it puts a calculator of its own in that company: a file that is not locked must
 stop the start, an upload naming a file that is not locked must be refused, and two formulas of one locked function
-must run in the child process and be published. A failure stops the build.
+must run in the child process and be published. A calculator that takes a choice and a list must be published and
+shown that way, and refused on a choice outside its list; a kernel of practice must be published and shown as one,
+and refused when it names a formula. A failure stops the build.
 
 ## Store catalog
 

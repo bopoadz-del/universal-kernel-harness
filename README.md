@@ -437,6 +437,19 @@ The admin page (`/admin`, linked from the chat page for admins) and `POST /api/a
 
 A formula is either an `expression` as above or a [checked calculator](#checked-calculators). The files are tried on a copy first: every formula's test cases and every kernel's worked examples run, formulas in the order they need each other. The answer lists each one as new, changed, unchanged or an error, with the kernels and the users' formulas the change would stop. With one error nothing is published. A user's formula that takes the same inputs as a newly published one waits for the admin's review, once: the review compares it with every company formula that takes those inputs, and after it is approved, neither a restart nor a new version of the company's formula asks again. A change that would break the test cases of another published formula is an error, until a corrected version of that one is loaded with it.
 
+**A kernel of practice.** A kernel with `steps` and no `examples` says how a job is done: which source wins, in what order the work goes, what is never guessed.
+
+```json
+{"name": "which_copy_wins", "layer": "enterprise",
+ "purpose": "Which of two copies is taken when they differ", "when_to_use": "two files give one figure differently",
+ "steps": ["Take the signed copy over the draft.", "Say that the draft differs.", "Never guess a figure neither holds."],
+ "examples": []}
+```
+
+It may name no formula. A step names a formula when it writes its full name (`enterprise.gross_margin`), or its short name the way a name is written and a word is not: with an underscore in it, between backticks, or followed by a bracket. A short name that is also an ordinary word ("margin") names nothing by standing in a sentence. A kernel that names a formula needs a worked example that runs it, as before; a practice that comes to name one, because a formula of that name is published later, stops being used until it has the example, and the load says so before anything is published. The kernel index (`GET /api/kernels`, and what the model is shown) gives each kernel's `kind`: `worked` or `practice`. A practice gives the model no figure: every figure in an answer still needs its own source.
+
+**How long an expression may be.** 2000 characters and 100 levels of nesting. An expression past either is refused, and the error says which limit and by how much: `expression is longer than 2000 characters: it has 4868, 2868 over the limit`. The limits do not move: a formula past them is written as a [checked calculator](#checked-calculators).
+
 ### Checked calculators
 
 A formula whose working is more than one expression can be a Python function of the company's own. It is the same record as any formula, with `calculator` in place of `expression`, and it gives one result:
@@ -466,6 +479,16 @@ kharness lock-calculators --config harness.json
 A file under `calculators/` that is not listed, a listed file that is missing, and a file that differs from its hash each stop the start, with the file's name (`kharness check-config` reports the same). So the order is: put the file on disk, read it, lock it, restart, then load its formulas (in `data/formulas.json` for a first start, or on the admin page). `POST /api/admin/knowledge` and `POST /api/admin/formulas` refuse a formula whose `calculator` names a file that was not locked on disk at the start. No request carries code, and neither does the model: it cannot propose a calculator formula, and nothing it sends is run as code.
 
 **How it runs.** In a child process, never in the server's own: `python -I -S -B kharness/calc_child.py <file> <function>`, with no environment variables, in an empty folder that is deleted afterwards. The inputs are checked against their declared units and ranges first, exactly as for an expression. The child drops what it does not need before it reads the company's file: at most `calc_memory_mb` of memory, `calc_time_limit_seconds` of time, no file with anything in it and, where the kernel has Landlock, no change to any folder but its own and no TCP connection (`GET /api/admin/status` shows `calculators.confined`). It checks that the file is the one that was locked, calls the function and writes one JSON object back. The server takes the named result and checks it is a finite number within the allowed magnitude. A timeout, a crash, an error raised by the function and a result that is not a number each come back to the model as a failed call with the reason, like any failed `call_formula`.
+
+**More than numbers.** An input of a calculator formula may be a choice or a list, where an expression takes numbers only:
+
+```json
+"inputs": [{"name": "support", "choices": ["simple", "fixed"]},
+           {"name": "loads", "list_of": [{"name": "w", "unit": "kN/m", "min": 0}, {"name": "a", "unit": "m"}]},
+           {"name": "span", "unit": "m", "min": 0}]
+```
+
+A choice is one of the texts listed. A list holds any number of items (1000 at most), each with exactly the fields named, and a field is a number in a unit, with its range, or a choice. The function receives the choice as a text and the list as a list of objects. In a test case and in a kernel's example they are written plainly: `{"support": "fixed", "loads": [{"w": 12, "a": 2.5}], "span": 6}`. In a call the model gives a number as `{value, unit}`, a choice as `{value}` and a list as `{value: [{field: {value, unit}}, ...]}`. A choice outside the list, an item with a field missing or one too many, and a field with the wrong unit or out of its range are refused before the child starts, with the input's name (`input loads[2].w has unit 'kN', expected 'kN/m'`). The audit record of the turn and the source shown for the `[[calc:ID]]` tag carry the choice and the list as they were given. The formula index shows each input with its `unit`, its `choices` or its `list_of`.
 
 **Tests are the gate.** A calculator formula with no test case is refused. Its test cases run through the child process whenever it is loaded; one that fails stops a shipped `formulas.json` from loading, with the formula's name, and makes an upload an error.
 

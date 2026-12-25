@@ -131,6 +131,7 @@ def test_the_release_gate_passes(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout.count("ok: first start") == done.stdout.count("ok: second start") == 6
     assert done.stdout.count("ok: calculators:") == 4 and "FAILED" not in done.stdout
+    assert (done.stdout.count("ok: inputs:"), done.stdout.count("ok: practice:")) == (3, 3)
 
 
 SHIPS_A_FILE = """[ "$1" = init ] || exec "$REAL" "$@"

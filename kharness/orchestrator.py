@@ -135,6 +135,11 @@ FINAL_NUDGE = (
 
 
 # goes with every kernel: a worked answer in one names its sources in words, where a real answer has its tags
+HOW_TO_READ_A_PRACTICE = (
+    "This is how a job is done here, not evidence. It gives no figure: every figure in your answer still comes from "
+    "a source you read or a formula you called, with its tag."
+)
+
 HOW_TO_READ_A_KERNEL = (
     "This is a method, not evidence. Figures in its worked cases are examples and never answer a question. Where a "
     "worked answer names a source in words, your answer has the tag of the source you read, straight after the figure."
@@ -220,7 +225,9 @@ TOOL_SPECS = {
     ),
     "call_formula": ToolSpec(
         "call_formula",
-        "Execute a registered formula. inputs = {name: {value, unit}}. Returns the result and a call id to cite.",
+        "Execute a registered formula. inputs = {name: {value, unit}}; an input the index shows with choices is "
+        "{value: one of them}, and one it shows with list_of is {value: [{field: {value, unit}}, ...]}. Returns the "
+        "result and a call id to cite.",
         _schema({"name": {"type": "string"}, "inputs": {"type": "object"}}, ["name", "inputs"]),
     ),
     "work_out": ToolSpec(
@@ -254,7 +261,7 @@ TOOL_SPECS = {
     "propose_kernel": ToolSpec(
         "propose_kernel",
         "Draft a user kernel from the steps actually taken, for the user to approve. "
-        "Needs a worked example that re-runs a formula.",
+        "A step that names a formula needs a worked example that re-runs it; steps that name none need no example.",
         _schema(
             {
                 "name": {"type": "string"},
@@ -264,7 +271,7 @@ TOOL_SPECS = {
                 "examples": {"type": "array", "items": {"type": "object"}},
                 "source": {"type": "string"},
             },
-            ["name", "purpose", "when_to_use", "steps", "examples"],
+            ["name", "purpose", "when_to_use", "steps"],
         ),
     ),
     "propose_formula": ToolSpec(
@@ -838,9 +845,10 @@ class Session:
             "purpose": k.purpose,
             "when_to_use": k.when_to_use,
             "steps": k.steps,
+            "kind": k.kind,
             "examples": [asdict(e) for e in k.examples],
             "source": k.source,
-            "how_to_read": HOW_TO_READ_A_KERNEL,
+            "how_to_read": HOW_TO_READ_A_KERNEL if k.examples else HOW_TO_READ_A_PRACTICE,
         }
 
     def _t_propose_kernel(self, **draft: Any) -> dict:

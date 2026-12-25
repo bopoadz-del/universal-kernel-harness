@@ -70,7 +70,7 @@ async function load(){const [k,s]=await Promise.all([api('/api/admin/knowledge')
 $('reviews').innerHTML=s.pending_formula_reviews.map(review).join('')||empty('Nothing to review.');
 const active=k.formulas.filter(f=>f.status==='active'),live=k.kernels.filter(x=>x.status==='approved');
 $('formulas').innerHTML=active.map(f=>row(`${esc(f.name)}<span class="tag">v${f.version}</span><small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(working(f))}</code>${f.source?' · '+esc(f.source):''}</small>`,btn('withdrawFormula',f.name,'Withdraw'))).join('')||empty('No formulas yet. Load a file above.');
-$('kernels').innerHTML=live.map(x=>row(`${esc(x.name)}<span class="tag">${esc(x.layer)}</span><span class="tag">v${x.version}</span><small>${esc(x.purpose)} · used ${x.uses}</small>`,btn('withdrawKernel',x.layer+'/'+x.name,'Withdraw'))).join('')||empty('No kernels yet. Load a file above.');
+$('kernels').innerHTML=live.map(x=>row(`${esc(x.name)}<span class="tag">${esc(x.layer)}</span><span class="tag">${esc(x.kind)}</span><span class="tag">v${x.version}</span><small>${esc(x.purpose)} · used ${x.uses}</small>`,btn('withdrawKernel',x.layer+'/'+x.name,'Withdraw'))).join('')||empty('No kernels yet. Load a file above.');
 const bad=(title,why)=>row(`${esc(title)}<div class="bad">${esc(why)}</div>`);const p=[];
 if(!s.audit.intact)p.push(bad('Audit log',s.audit.message));
 for(const [name,ready] of Object.entries(s.versions.providers_ready))if(!ready)p.push(bad('Model provider '+name,'no key is set for it'));
