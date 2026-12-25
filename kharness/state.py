@@ -275,6 +275,9 @@ def to_v1(kind: str, items: Any) -> Any:
             raise StateError("formulas must be a list")
         out = []
         for f in items:
+            if isinstance(f, dict) and f.get("calculator") is not None:
+                name = f"{f.get('namespace')}.{f.get('name')}"
+                raise StateError(f"formula {name} runs a calculator, which version 1 cannot hold: withdraw it first")
             r = _keep(f, V1_FORMULA, "formula")
             r["inputs"] = [_keep(i, V1_FORMULA_INPUT, "formula input") for i in r.get("inputs", [])]
             r["tests"] = [_keep(t, V1_FORMULA_TEST, "formula test") for t in r.get("tests", [])]

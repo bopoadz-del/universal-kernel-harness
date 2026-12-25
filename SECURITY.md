@@ -19,6 +19,12 @@ suspected vulnerability privately to the repository owner, not in a public issue
 - **Approved formulas, kernels and drafts.** A state file that cannot be read stops the process rather than being
   replaced by the seed, unless `allow_state_reset` is set (`kharness/state.py`).
 
+- **What runs as code.** The package's own code, and a company's checked calculators: Python files under
+  `calculators/` in the data folder, each listed with its sha256 in `calculators.lock.json`. That file is written by
+  `kharness lock-calculators` on the machine, never by the server. A file that is not listed or differs from its hash
+  stops the start. No request and no model reply is ever run as code: an upload of formulas can name a locked file, a
+  function and a result, and nothing more (`kharness/calculators.py`, `kharness/calc_child.py`).
+
 - **What leaves the harness.** A message, a sheet's row and a scheduled step go through one path (`kharness/egress.py`):
   an allowlist in the config, the data classes the provider may receive, figures with a verified source, and the
   user's consent where the policy asks for it, bound to the exact content by its digest. Each refusal and each
@@ -30,7 +36,9 @@ suspected vulnerability privately to the repository owner, not in a public issue
 | --- | --- |
 | A signed-in user without rights to a file | per-file readers in `permissions.json`, checked when a tool reads and again at the exit check |
 | A model provider not cleared for a data class | router filters models by data class, including classes from earlier turns of the conversation |
-| A prompt-injected or misbehaving model | tool arguments are schema-validated; formulas run in a restricted AST interpreter with magnitude, exponent, depth and time caps; grep has a regex time budget; a reply cut off at the token limit is never acted on |
+| A prompt-injected or misbehaving model | tool arguments are schema-validated; expression formulas run in a restricted AST interpreter with magnitude, exponent, depth and time caps; grep has a regex time budget; a reply cut off at the token limit is never acted on |
+| A calculator that is wrong, slow or greedy | it runs in a child process of its own (`python -I -S -B`), never in the server: no environment variables, an empty working folder deleted afterwards, a memory limit (`calc_memory_mb`, 512), a time limit (`calc_time_limit_seconds`, 5) after which its whole process group is killed, no core file and no file with anything in it; where the kernel has Landlock it can change nothing outside that folder and open no TCP connection; its output is capped and only one finite number within the magnitude limit is taken from it; its test cases run at every load |
+| Someone who uploads formulas | a formula may name a calculator file only if it was locked on disk when the server started; the path must lie under `calculators/`; unknown fields are refused, so no code travels in an upload |
 | A message, a sheet or a file that gives orders | it is data to the model; what the model then asks for still meets the allowlist and, with consent `user` or `device`, its user |
 | Someone who sends messages to the webhook | the service's signature over the whole body, checked before it is read; only the config's senders are kept, each for one user |
 | Someone who has a user's token but not their device | consent `device`: an approval without a proof made with that device's key is rejected and audited |
@@ -41,6 +49,12 @@ suspected vulnerability privately to the repository owner, not in a public issue
 
 ## Known limits
 
+- A checked calculator is the company's own code and is trusted as such: the limits above contain mistakes, they are
+  not a jail for hostile code. It can read whatever the server's user can read, including the state directory. On a
+  kernel without Landlock (before 5.13, or with it switched off; `calculators.confined` in `/api/admin/status` is then
+  `false`) it could also create an empty file, delete a file the server's user may delete, or open a network
+  connection; blocking TCP needs kernel 6.7. Whoever can write to the data folder and run the lock command decides
+  what runs, so protect both like the config. On Windows a calculator is refused, because these limits do not exist.
 - With `messaging.consent` set to `none`, a misled model can write to an allowed destination without anyone seeing it
   first. `user` is the default.
 - The page keeps a device key in that browser's local storage; whoever can use that browser profile can use the key.

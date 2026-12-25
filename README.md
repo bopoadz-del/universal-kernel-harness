@@ -88,6 +88,7 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 | `kharness smoke --question ...` | one real question through the configured models; fails if the exit check removed any figure or the answer cites no source |
 | `kharness eval --questions example/questions.json [--model M] [--min-score 0.9] [--report r.json]` | runs a scored question set (below) |
 | `kharness device-proof --key-env V --action ID --digest D` | on a user's own device: the proof that approves an action whose policy asks for that device |
+| `kharness lock-calculators` | records the sha256 of every file under `calculators/` in the data folder in `calculators.lock.json`, as the files are now; the server runs only files locked this way (see [Checked calculators](#checked-calculators)) |
 | `kharness verify-audit` | checks the audit hash chain and its anchor, read-only (exit 1 on a break) |
 | `kharness read-drawing --pdf F --page N --zone x0,y0,x1,y1 --name Z [--data-class C]` | reads one zone of a PDF drawing with the declared vision model and prints the verified JSON (see [Drawing reader](#drawing-reader)); exit 1 when every vision model failed |
 | `kharness migrate-state [--down [--from-backup]]` | upgrades the state files to this release's schema; `--down` rewrites them for release 0.1.0 (see [Rolling back a release](#rolling-back-a-release)) |
@@ -121,7 +122,7 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 | `models[].request_fields` | optional fields for one model, added to every request it gets: an object is merged into, `null` removes a field, anything else is set. Examples: `{"thinking": {"type": "disabled"}}`, `{"reasoning_effort": "low"}`, or, for a model that rejects `max_tokens`, `{"max_tokens": null, "max_completion_tokens": 16000}`. The conversation, the tools and `stream` are the harness's own and are refused here. A model that thinks counts its thinking in `max_output_tokens`: give it room (16000 or more) |
 | `users` | id, name, admin flag, and exactly one of `token_sha256` or `token_sha256_env`; optional `token_expires` (ISO 8601 with a time zone, such as `2027-06-30T00:00:00+00:00`; after it the token is refused) and `tokens`, extra `{"sha256", "expires"}` entries that are accepted too, so a new token can be issued before the old one is retired. Tokens are compared in constant time. More people and tokens are added in the running server ([People and tokens](#people-and-tokens)) |
 | `budgets` | per question: `max_rounds`, `max_tokens`, `max_seconds`, `worker_rounds`, `max_workers`, `correction_rounds` (1; how often the model is told which figures of its answer have no verified source, and may write it again, within the other budgets; the corrected answer is shown when it has fewer of them and still cites what it states; 0 turns it off) |
-| `limits` | `max_question_chars` (4000), `rate_limit_per_minute` per user (30), `max_upload_bytes` (50 MB), `max_history_turns` (5; how many earlier turns of a chat a model is shown), `max_saved_turns` (200; how many its user can read back, never fewer than `max_history_turns`), `max_conversations_per_user` (50; the least recently used is dropped), `conversation_ttl_seconds` (2592000, 30 days, at most a year; idle conversations expire), `memory_max_items` (100) and `memory_max_chars` (32768) kept for one chat, `max_open_actions` (50 per user, waiting or scheduled), `approval_ttl_seconds` (86400; how long an action waits for its approval), `actions_kept_seconds` (90 days after it ended), `messages_kept` (500 received messages per user), `notebook_max_records` (200 live notes per notebook) and `notebook_max_bytes` (32 KiB per notebook), and caps on what one file may expand to when it is read: `max_cells` (2,000,000 spreadsheet cells), `max_pdf_pages` (2000) and `max_unzipped_bytes` (512 MiB for an XLSX's unpacked parts); a file over a cap is refused, not read in part |
+| `limits` | `max_question_chars` (4000), `rate_limit_per_minute` per user (30), `max_upload_bytes` (50 MB), `max_history_turns` (5; how many earlier turns of a chat a model is shown), `max_saved_turns` (200; how many its user can read back, never fewer than `max_history_turns`), `max_conversations_per_user` (50; the least recently used is dropped), `conversation_ttl_seconds` (2592000, 30 days, at most a year; idle conversations expire), `memory_max_items` (100) and `memory_max_chars` (32768) kept for one chat, `max_open_actions` (50 per user, waiting or scheduled), `approval_ttl_seconds` (86400; how long an action waits for its approval), `actions_kept_seconds` (90 days after it ended), `messages_kept` (500 received messages per user), `calc_time_limit_seconds` (5; one call of a checked calculator) and `calc_memory_mb` (512; the memory its process may use), `notebook_max_records` (200 live notes per notebook) and `notebook_max_bytes` (32 KiB per notebook), and caps on what one file may expand to when it is read: `max_cells` (2,000,000 spreadsheet cells), `max_pdf_pages` (2000) and `max_unzipped_bytes` (512 MiB for an XLSX's unpacked parts); a file over a cap is refused, not read in part |
 | `messaging`, `spreadsheet`, `schedule` | the services behind messages and sheets, and the scheduler's pace; see [Messages, sheets, schedules and conversation memory](#messages-sheets-schedules-and-conversation-memory) |
 | `users[].device_key_env` | optional: the environment variable that holds the key of this user's own device (32 characters or more, as `kharness token` makes), for consent `device` |
 | `allow_missing_permissions` | default `false`: a missing `<data_dir>/permissions.json` stops the process. `true` starts without it, and then every file is readable by admins only |
@@ -172,7 +173,7 @@ Release 0.3.0 writes schema version 2, which release 0.1.0 cannot read. To go ba
 2. With the newer release still installed, run `kharness migrate-state --config <config> --down`. It rewrites each state file as version 1 and keeps the version 2 file as `<name>.v2.bak`. `--down --from-backup` restores the `<name>.v1.bak` copies made at upgrade time instead, which loses everything approved since.
 3. Release 0.1.0 always keeps its state in `<data_dir>/state/` (it has no `state_dir` setting): copy the files there, then start the old release. Release 0.3.0 refuses a state directory inside `data_dir`, so when going forward again copy them back out to the 0.3.0 state directory.
 
-Release 0.1.0 has no uploads overlay, so upload permission rules are not carried back; uploaded files are then covered by the shipped rules only. Going forward again needs nothing: the next start migrates the files (and backs them up) as above.
+Release 0.1.0 has no checked calculators: `--down` stops and names the formula while one that runs a calculator is saved, so withdraw those first. Release 0.1.0 has no uploads overlay, so upload permission rules are not carried back; uploaded files are then covered by the shipped rules only. Going forward again needs nothing: the next start migrates the files (and backs them up) as above.
 
 ### Restart and recovery
 
@@ -434,7 +435,43 @@ The admin page (`/admin`, linked from the chat page for admins) and `POST /api/a
 }
 ```
 
-The files are tried on a copy first: every formula's test cases and every kernel's worked examples run, formulas in the order they need each other. The answer lists each one as new, changed, unchanged or an error, with the kernels and the users' formulas the change would stop. With one error nothing is published. A user's formula that takes the same inputs as a newly published one waits for the admin's review, once: the review compares it with every company formula that takes those inputs, and after it is approved, neither a restart nor a new version of the company's formula asks again. A change that would break the test cases of another published formula is an error, until a corrected version of that one is loaded with it.
+A formula is either an `expression` as above or a [checked calculator](#checked-calculators). The files are tried on a copy first: every formula's test cases and every kernel's worked examples run, formulas in the order they need each other. The answer lists each one as new, changed, unchanged or an error, with the kernels and the users' formulas the change would stop. With one error nothing is published. A user's formula that takes the same inputs as a newly published one waits for the admin's review, once: the review compares it with every company formula that takes those inputs, and after it is approved, neither a restart nor a new version of the company's formula asks again. A change that would break the test cases of another published formula is an error, until a corrected version of that one is loaded with it.
+
+### Checked calculators
+
+A formula whose working is more than one expression can be a Python function of the company's own. It is the same record as any formula, with `calculator` in place of `expression`, and it gives one result:
+
+```json
+{"name": "area", "quantity": "area", "unit": "m2",
+ "inputs": [{"name": "width", "unit": "m", "min": 0}, {"name": "height", "unit": "m", "min": 0}],
+ "calculator": {"file": "calculators/surface.py", "function": "measure", "result": "area"},
+ "tests": [{"inputs": {"width": 3, "height": 4}, "expected": 12, "tolerance": 0.005}],
+ "source": "Method statement 4"}
+```
+
+```python
+# data/calculators/surface.py
+def measure(width, height):
+    return {"area": width * height, "border": 2 * (width + height)}
+```
+
+The function takes the formula's inputs by name and returns an object of `{result name: number}`. A formula has an expression or a calculator, never both. Several results of one function are several formulas that name the same function and a different `result`; for the same inputs the function runs once.
+
+**Where the code comes from.** Only from `calculators/` in the data folder, as it is on disk when the server starts, with every file's sha256 in `calculators.lock.json` beside it. The lock file is written by a command, never by the page or the API:
+
+```
+kharness lock-calculators --config harness.json
+```
+
+A file under `calculators/` that is not listed, a listed file that is missing, and a file that differs from its hash each stop the start, with the file's name (`kharness check-config` reports the same). So the order is: put the file on disk, read it, lock it, restart, then load its formulas (in `data/formulas.json` for a first start, or on the admin page). `POST /api/admin/knowledge` and `POST /api/admin/formulas` refuse a formula whose `calculator` names a file that was not locked on disk at the start. No request carries code, and neither does the model: it cannot propose a calculator formula, and nothing it sends is run as code.
+
+**How it runs.** In a child process, never in the server's own: `python -I -S -B kharness/calc_child.py <file> <function>`, with no environment variables, in an empty folder that is deleted afterwards. The inputs are checked against their declared units and ranges first, exactly as for an expression. The child drops what it does not need before it reads the company's file: at most `calc_memory_mb` of memory, `calc_time_limit_seconds` of time, no file with anything in it and, where the kernel has Landlock, no change to any folder but its own and no TCP connection (`GET /api/admin/status` shows `calculators.confined`). It checks that the file is the one that was locked, calls the function and writes one JSON object back. The server takes the named result and checks it is a finite number within the allowed magnitude. A timeout, a crash, an error raised by the function and a result that is not a number each come back to the model as a failed call with the reason, like any failed `call_formula`.
+
+**Tests are the gate.** A calculator formula with no test case is refused. Its test cases run through the child process whenever it is loaded; one that fails stops a shipped `formulas.json` from loading, with the formula's name, and makes an upload an error.
+
+**For the model nothing changes:** `call_formula` with the same arguments, the same call id and the same `[[calc:ID]]` tag. The formula index (`GET /api/formulas`) shows `"kind": "calculator"` or `"expression"`. An expression cannot call a calculator formula; the model calls it by itself.
+
+A calculator may import the standard library and the packages the image installs (`requirements.lock`). A company that needs another package builds its own image on top and installs it there. A calculator is a function of its inputs alone: the same file, function and inputs are run once and the results remembered until the next start.
 
 ## People and tokens
 
