@@ -11,7 +11,8 @@ from __future__ import annotations
 import hashlib
 import secrets
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +25,8 @@ from .state import CorruptStateError, read_state, state_lock, write_state
 
 MAX_TOKENS = 20  # working tokens issued to one person
 TOKEN_ID_CHARS = 12
+#: One lock for each users.json, for the changes made in this process, where the system may have no lock on a folder.
+_WRITERS: dict[Path, threading.Lock] = {}
 
 
 class PeopleError(Exception):
@@ -111,18 +114,35 @@ class People:
         self._apply = apply  # gets everyone who may sign in after each change
         self._audit = audit
         self._lock = threading.Lock()
-        self._saved = {
+        self._writers = _WRITERS.setdefault(self.path.resolve(), threading.Lock())
+        self._saved = self._on_disk()
+        self._users = self._active(self._saved)
+
+    def _on_disk(self) -> dict[str, Saved]:
+        return {
             # the config has taken this person over, for good: if it drops them, what they were before must not return
             p: s.model_copy(update={"added": False, "name": "", "groups": [], "admin": False})
             if s.added and p in self.configured
             else s
-            for p, s in read_saved(state_dir).items()
+            for p, s in read_saved(self.path.parent).items()
         }
-        self._users = self._active(self._saved)
+
+    @contextmanager
+    def _changing(self) -> Iterator[None]:
+        """The right to change the file, on top of what it holds now: another harness on this folder, in this process or
+        another, may have changed it since it was read here, and the whole file is written. A backup waits as well, so
+        it gets a change with the chats it ends, or neither."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._writers, state_lock(self.path.parent, alone=True):
+            saved = self._on_disk()
+            if saved != self._saved:
+                self._saved, self._users = saved, self._active(saved)
+                self._apply(self._users)
+            yield
 
     def save(self) -> None:
         """Keep the changes as they stand: at the end of a boot, so one that failed changed nobody."""
-        with self._lock:
+        with self._changing():
             self._save(self._saved)
 
     @property
@@ -183,16 +203,15 @@ class People:
         write_state(self.path, "users", [p.model_dump() for p in saved.values()])
 
     def _commit(self, changed: Saved) -> None:
-        """Save one person's record and let it count; `_lock` is held."""
+        """Save one person's record and let it count; `_changing` is held."""
         saved = {**self._saved, changed.id: changed}
         users = self._active(saved)
         now = self.now()
         if not any(u.admin and u.token_hashes(now) for u in users.values()):
             raise PeopleError("no admin could sign in after this; give another admin a token first")
-        with state_lock(self.path.parent):  # a backup gets the change with the chats it ends, or neither
-            self._save(saved)
-            self._saved, self._users = saved, users
-            self._apply(users)
+        self._save(saved)
+        self._saved, self._users = saved, users
+        self._apply(users)
 
     def _checked(self, by: User) -> None:
         """The caller must be an admin still: another admin may have changed that since the request came in."""
@@ -221,7 +240,7 @@ class People:
         self, by: User, person: str, name: str, groups: list[str], admin: bool, expires: str | None = None
     ) -> tuple[str, str]:
         """Add a person with a first token. Returns the token, which is shown once and never kept, and its id."""
-        with self._lock:
+        with self._changing():
             self._checked(by)
             if self._user(person, self._saved) is not None:
                 raise PeopleError(f"there is already a person with the id {person!r}")
@@ -239,7 +258,7 @@ class People:
 
     def change(self, by: User, person: str, **changes: Any) -> None:
         """Change a person's name, groups, admin flag or disabled flag; a config user can only be disabled here."""
-        with self._lock:
+        with self._changing():
             self._checked(by)
             _, record = self._found(person)
             fixed = sorted(set(changes) - {"disabled"})
@@ -250,7 +269,7 @@ class People:
 
     def issue_token(self, by: User, person: str, expires: str | None = None) -> tuple[str, str]:
         """Give a person one more token. Returns the token, which is shown once and never kept, and its id."""
-        with self._lock:
+        with self._changing():
             self._checked(by)
             record, token = self._with_token(self._found(person)[1], expires)
             self._commit(record)
@@ -260,7 +279,7 @@ class People:
 
     def revoke_token(self, by: User, person: str, token_id: str) -> None:
         """Stop a token from working, wherever it came from."""
-        with self._lock:
+        with self._changing():
             self._checked(by)
             u, record = self._found(person)
             gone = [h for h, _ in u.tokens() if h[:TOKEN_ID_CHARS] == token_id]
