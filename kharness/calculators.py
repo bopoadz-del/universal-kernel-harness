@@ -129,7 +129,7 @@ class Calculators:
                 f"put it under {FOLDER}/ on disk, run kharness lock-calculators, and restart"
             )
 
-    def run(self, calc: Calculator, values: dict[str, float], qualified: str) -> float:
+    def run(self, calc: Calculator, values: dict[str, Any], qualified: str) -> float:
         """One result of the function for these inputs: a finite number within the allowed magnitude."""
         self.check(calc, qualified)
         where = f"{qualified}: calculator {calc.file}:{calc.function}"
@@ -145,11 +145,11 @@ class Calculators:
             raise FormulaError(f"{where}: result {calc.result!r} exceeds the allowed magnitude {MAX_MAGNITUDE:g}")
         return float(value)
 
-    def _all_results(self, calc: Calculator, values: dict[str, float], where: str) -> dict[str, Any]:
+    def _all_results(self, calc: Calculator, values: dict[str, Any], where: str) -> dict[str, Any]:
         """Everything the function returns for these inputs. A calculator is a function of its inputs alone, so the
         same file, function and inputs are run once and remembered: formulas that share a function share the run."""
         digest = self.locked[calc.file]
-        key = (digest, calc.function, tuple(sorted(values.items())))
+        key = (digest, calc.function, json.dumps(values, sort_keys=True))
         with self._lock:
             if key in self._results:
                 self._results.move_to_end(key)
@@ -161,7 +161,7 @@ class Calculators:
                 self._results.popitem(last=False)
         return results
 
-    def _child(self, calc: Calculator, values: dict[str, float], digest: str, where: str) -> dict[str, Any]:
+    def _child(self, calc: Calculator, values: dict[str, Any], digest: str, where: str) -> dict[str, Any]:
         if sys.platform == "win32":
             raise FormulaError(f"{where}: checked calculators need the limits of a POSIX system; this is Windows")
         request = {

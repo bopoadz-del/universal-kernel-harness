@@ -11,6 +11,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 
 ENTRYPOINT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entrypoint.sh")
 TOKEN = secrets.token_urlsafe(24)  # this run's own, so no other server can answer for this one
@@ -51,7 +52,30 @@ def post(path: str, token: str, **fields: str) -> tuple[int, str]:
 
 
 # a calculator of the gate's own: the image must run a company's function in its child process, from a locked file
-CALCULATOR = "def total(a, b):\n    return {'sum': a + b, 'difference': a - b}\n"
+CALCULATOR = (
+    "def total(a, b):\n    return {'sum': a + b, 'difference': a - b}\n\n\n"
+    "def tally(mode, items):\n    values = [i['n'] for i in items]\n"
+    "    return {'tally': sum(values) if mode == 'add' else max(values)}\n"
+)
+# a calculator takes a choice and a list; a kernel of practice holds steps and no example
+TALLY: dict[str, Any] = {
+    "name": "tally",
+    "quantity": "tally",
+    "unit": "n",
+    "inputs": [
+        {"name": "mode", "choices": ["add", "top"]},
+        {"name": "items", "list_of": [{"name": "n", "unit": "n", "min": 0}]},
+    ],
+    "calculator": {"file": "calculators/gate.py", "function": "tally", "result": "tally"},
+    "tests": [{"inputs": {"mode": "add", "items": [{"n": 2}, {"n": 5}]}, "expected": 7}],
+}
+PRACTICE: dict[str, Any] = {
+    "name": "gate_practice",
+    "layer": "enterprise",
+    "purpose": "how the gate's job is done",
+    "when_to_use": "the gate asks",
+    "steps": ["Take the newer of two copies.", "Never guess what neither holds."],
+}
 
 
 def calculator_formula(result: str, expected: float, file: str = "calculators/gate.py") -> str:
@@ -127,6 +151,23 @@ def main() -> None:
             check("calculators: two formulas of one locked function are published", '"published":true' in loaded[1])
             kinds = [f["kind"] for f in json.loads(get("/api/formulas", TOKEN)[1])["formulas"]]
             check("calculators: the index shows their kind", kinds == ["calculator", "calculator"])
+            took = post("/api/admin/knowledge", TOKEN, a=json.dumps(TALLY), publish="true")
+            check("inputs: a calculator with a choice and a list is published", '"published":true' in took[1])
+            shown = [
+                f["inputs"] for f in json.loads(get("/api/formulas", TOKEN)[1])["formulas"] if "tally" in f["name"]
+            ]
+            as_shown = [TALLY["inputs"][0], {"name": "items", "list_of": [{"name": "n", "unit": "n"}]}]
+            check("inputs: the index shows the choices and the list", shown == [as_shown])
+            outside = TALLY | {"tests": [{"inputs": {"mode": "other", "items": []}, "expected": 0}]}
+            refused_choice = post("/api/admin/knowledge", TOKEN, a=json.dumps(outside), publish="true")
+            check("inputs: a choice outside the list is refused", '"published":false' in refused_choice[1])
+            practice = post("/api/admin/knowledge", TOKEN, a=json.dumps(PRACTICE), publish="true")
+            check("practice: a kernel with steps and no example is published", '"published":true' in practice[1])
+            kernels = {k["name"]: k["kind"] for k in json.loads(get("/api/kernels", TOKEN)[1])["kernels"]}
+            check("practice: the index shows its kind", kernels == {"gate_practice": "practice"})
+            naming = PRACTICE | {"name": "gate_naming", "steps": ["Work it out with enterprise.tally."]}
+            named = post("/api/admin/knowledge", TOKEN, a=json.dumps(naming), publish="true")
+            check("practice: one that names a formula needs an example of it", '"published":false' in named[1])
         finally:
             server.terminate()
             server.wait(timeout=20)

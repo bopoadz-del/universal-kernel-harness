@@ -378,6 +378,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             {
                 "name": k.name,
                 "layer": k.layer,
+                "kind": k.kind,
                 "version": k.version,
                 "purpose": k.purpose,
                 "source": k.source,
@@ -390,6 +391,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
             {
                 "name": k.name,
                 "layer": k.layer,
+                "kind": k.kind,
                 "version": k.version,
                 "purpose": k.purpose,
                 "steps": k.steps,
@@ -465,7 +467,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
         """Every enterprise formula, and every domain and enterprise kernel, in full and in any status."""
         return {
             "formulas": [f.to_dict() for f in harness.registry.enterprise()],
-            "kernels": [k.to_dict() for k in harness.kernels.all() if k.layer in KERNEL_LAYERS],
+            "kernels": [k.to_dict() | {"kind": k.kind} for k in harness.kernels.all() if k.layer in KERNEL_LAYERS],
         }
 
     @app.get("/api/admin/knowledge/export")

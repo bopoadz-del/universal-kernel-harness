@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.6.0
+
+### What the first company could not carry
+- A kernel of practice: `steps` and no `examples`, for how a job is done. It may name no formula; one that names a
+  formula still needs a worked example that runs it. The kernel index shows `kind`: `worked` or `practice`.
+- An input of a calculator formula may be a choice (`choices`) or a list (`list_of`, each field a number in a unit or
+  a choice). A choice outside the list, a wrong unit or a value out of range in a list item is refused before the
+  child starts, with the input's name. Expressions stay numbers only. The audit record and the source of a calc tag
+  carry the choice and the list.
+- An expression past a limit says which limit and by how much, and that it is written as a calculator. The limits
+  are unchanged.
+- The Store pack's release gate loads a calculator with a choice and a list, and a kernel of practice, in the built
+  image.
+
 ## 0.5.0
 
 ### Checked calculators
