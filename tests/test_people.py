@@ -8,10 +8,11 @@ import pytest
 from kharness.cli import check_config
 from kharness.config import ConfigError
 from kharness.harness import hash_token, load_config
-from kharness.people import MAX_TOKENS
+from kharness.people import MAX_TOKENS, PeopleError
 from kharness.state import CorruptStateError
 from kharness.types import ProviderError
 
+from .conftest import make_harness
 from .test_api import OMAR, SARA, client
 from .test_thinking_providers import SCOPE
 
@@ -473,3 +474,21 @@ def test_every_open_chat_ends_with_the_right(deployment, chats):
     assert len(h.conversations.listing("lea")) == chats
     patch(c, "lea", groups=[])
     assert h.conversations.listing("lea") == []
+
+
+@pytest.mark.parametrize(("first", "second"), [("lea", "noor"), ("sam", "kim")])
+def test_two_harnesses_on_one_folder_each_change_what_the_other_left(deployment, first, second):
+    """The whole file is written at each change, so one that worked from what it read at its start would undo the other."""
+    one, _, _ = make_harness(deployment, [])
+    two, _, _ = make_harness(deployment, [])
+    admin = one.settings.users["omar"]
+    token, _ = one.people.add(admin, first, first.title(), ["finance"], False)
+    two.people.add(admin, second, second.title(), ["hr"], False)
+    assert two.authenticate(token).id == first  # it took the other's person on with its own change
+    two.people.change(admin, first, disabled=True)
+    with pytest.raises(PeopleError, match="already a person"):
+        one.people.add(admin, second, "Somebody Else", [], False)
+    assert one.authenticate(token) is None  # and so did the first one, also where its own change was refused
+    again, _, _ = make_harness(deployment, [])
+    for h in (one, two, again):
+        assert {first: True, second: False}.items() <= {p["id"]: p["disabled"] for p in h.people.view()}.items()
