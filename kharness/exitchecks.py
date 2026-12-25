@@ -41,8 +41,8 @@ read, and whose value matches within half a unit of the figure's last written di
 calculation the model wrote itself and code ran, an [[assume:...]] tag a general figure it stated with its reason
 (``assumptions``): both are kept, and marked as such in the text (LABELS). The one other source is the user's own
 figure: a [[note:NOTE_ID]] tag naming a live user_choice note in this user's notebook (``user_choices``), whose chosen
-value matches. Any other note is context, never evidence, so a [[note:...]] tag on it verifies nothing, and neither does a
-[[memory:...]] tag. A [[src:POINTER]] may also name a sheet's cell or a received message that a tool of this turn
+value matches. Any other note is context, never evidence, so a [[note:...]] tag on it verifies nothing, and neither does
+a [[memory:...]] tag. A [[src:POINTER]] may also name a sheet's cell or a received message that a tool of this turn
 returned as a span (kharness/contract.py).
 Exempt: figures the question itself contains (see in_question: the same numeric value at the same magnitude; a
 currency or unit must match only when both carry one; trailing nouns never matter), valid ISO dates (2026-10-31) and
