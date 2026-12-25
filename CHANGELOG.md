@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.4.1
+
+### Neutral in every field
+- What the model reads (its rules, the scope check, the drawing reader) names no trade. A test holds every such text to it.
+- `load_kernel` says how a method is read: its worked figures are examples, and where a worked answer names a source in
+  words, a real answer has the source's tag.
+
 ## 0.4.0
 
 ### The model thinks, code checks and labels

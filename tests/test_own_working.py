@@ -5,7 +5,7 @@ import json
 import pytest
 
 from kharness.contract import DENIED, OK
-from kharness.orchestrator import CORRECTION, FINAL_NUDGE, STANDING_RULES, Budgets
+from kharness.orchestrator import CORRECTION, FINAL_NUDGE, HOW_TO_READ_A_KERNEL, STANDING_RULES, Budgets
 
 from .conftest import make_harness
 from .services import connect
@@ -156,6 +156,15 @@ def test_an_assumed_figure_may_not_nor_what_was_worked_out_from_it(s, rate):
 def test_a_formula_that_fails_names_the_way_out(s, name, inputs):
     assert run(s, "call_formula", name=name, inputs=inputs)["use"] == "work_out"
     assert "use" not in run(s, "load_kernel", name=name)
+
+
+@pytest.mark.parametrize("name", ["regional_margin", "HIDDEN"])
+def test_a_kernel_comes_with_how_to_read_it(s, name):
+    known = {k["name"] for k in s.h.kernels.index(s.user_id)}
+    out = run(s, "load_kernel", name=name)
+    assert ("how_to_read" in out) == (name in known)
+    if name in known:
+        assert out["how_to_read"] == HOW_TO_READ_A_KERNEL and out["steps"]
 
 
 @pytest.mark.parametrize(("divide", "unit", "shown"), [(1000, "thousand USD", "1,200"), (3.75, "SAR", "320,000")])

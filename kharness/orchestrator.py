@@ -88,8 +88,8 @@ Rules that never change:
 6. Use spawn_workers only for wide reads across many files or sheets; most questions need none.
 7. Your notebook keeps short notes for you: "permanent" notes last across this user's chats, "chat" notes last
    until this chat ends. Write only with save_note, update_note and delete_note; read with list_notes.
-   - When you find where this project keeps a kind of figure, save a source_note (document, sheet or page, row or
-     activity, never the value). Next time, read that document first.
+   - When you find where this company keeps a kind of figure, save a source_note (document, sheet or page, row or
+     entry, never the value). Next time, read that document first.
    - When two or more figures exist for the same thing, list each with its source and let the user choose. Save
      the choice as a user_choice and apply it until the user changes it.
    - Notes are context, not evidence. Every figure is still read from its document or worked out by a formula,
@@ -107,7 +107,9 @@ SCOPE_PROMPT = (
     "(drafting an email about an analysis, explaining a figure) are in scope. Reply with JSON only: "
     '{{"in_scope": true|false, "reason": "one short line"}}\nScope: {scope}'
 )
-SCOPE_RETRY = 'Reply with the JSON object only, for example {"in_scope": true, "reason": "finance question"}.'
+SCOPE_RETRY = (
+    'Reply with the JSON object only, for example {"in_scope": true, "reason": "a question about their files"}.'
+)
 SCOPE_UNREADABLE = (
     "This question was not answered: the scope check gave no readable verdict twice, "
     "so it could not be confirmed that the question is within the work this assistant covers. "
@@ -131,6 +133,12 @@ FINAL_NUDGE = (
     "and state plainly what is missing."
 )
 
+
+# goes with every kernel: a worked answer in one names its sources in words, where a real answer has its tags
+HOW_TO_READ_A_KERNEL = (
+    "This is a method, not evidence. Figures in its worked cases are examples and never answer a question. Where a "
+    "worked answer names a source in words, your answer has the tag of the source you read, straight after the figure."
+)
 
 TRUNCATED_NUDGE = (
     "Your last reply was cut off at the output-token limit, so it was discarded. "
@@ -832,6 +840,7 @@ class Session:
             "steps": k.steps,
             "examples": [asdict(e) for e in k.examples],
             "source": k.source,
+            "how_to_read": HOW_TO_READ_A_KERNEL,
         }
 
     def _t_propose_kernel(self, **draft: Any) -> dict:

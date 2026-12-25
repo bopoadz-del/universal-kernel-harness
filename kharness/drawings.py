@@ -38,7 +38,7 @@ CONFIDENCES = ("high", "low", "unreadable")
 ITEM_KEYS = {"text", "type", "confidence"}
 
 INSTRUCTION = (
-    "You read one cropped zone of a technical drawing. Reply with only a JSON object of the form "
+    "You read one cropped zone of a drawing. Reply with only a JSON object of the form "
     '{"extracted_items": [{"text": "...", "type": "dimension" | "label" | "note", '
     '"confidence": "high" | "low" | "unreadable"}]}. '
     "List every piece of text you can see in the image, one item per dimension, label or note, copied exactly as "
