@@ -11,6 +11,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 
 ENTRYPOINT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entrypoint.sh")
 TOKEN = secrets.token_urlsafe(24)  # this run's own, so no other server can answer for this one
@@ -57,7 +58,7 @@ CALCULATOR = (
     "    return {'tally': sum(values) if mode == 'add' else max(values)}\n"
 )
 # a calculator takes a choice and a list; a kernel of practice holds steps and no example
-TALLY = {
+TALLY: dict[str, Any] = {
     "name": "tally",
     "quantity": "tally",
     "unit": "n",
@@ -68,7 +69,7 @@ TALLY = {
     "calculator": {"file": "calculators/gate.py", "function": "tally", "result": "tally"},
     "tests": [{"inputs": {"mode": "add", "items": [{"n": 2}, {"n": 5}]}, "expected": 7}],
 }
-PRACTICE = {
+PRACTICE: dict[str, Any] = {
     "name": "gate_practice",
     "layer": "enterprise",
     "purpose": "how the gate's job is done",
