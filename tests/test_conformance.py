@@ -112,6 +112,30 @@ ROUND_TRIPS = {
         ],
         "It is 0.25 [1]",
     ),
+    "work_out": (
+        [
+            [
+                READ,
+                call(
+                    "work_out",
+                    expression="revenue / 1000",
+                    inputs={"revenue": {"value": 1200000, "unit": "USD", "source": f"src:{REVENUE}"}},
+                    unit="thousand USD",
+                ),
+                say("work_out", lambda r: f"It is {r['output']} [[own:{r['id']}]]"),
+            ]
+        ],
+        "It is 1200.0 [1] (own working)",
+    ),
+    "assume": (
+        [
+            [
+                call("assume", what="usual waste on site", value=5, unit="%", reason="common practice"),
+                say("assume", lambda r: f"Usually {r['value']}% [[assume:{r['id']}]]"),
+            ]
+        ],
+        "Usually 5% [1] (assumed)",
+    ),
     "load_kernel": (
         [[call("load_kernel", name="regional_margin"), say("load_kernel", lambda r: "I will " + r["steps"][0])]],
         "I will read revenue and cost for the region",

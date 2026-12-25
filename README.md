@@ -1,8 +1,9 @@
 # Universal Kernel Harness
 
 A chat assistant that answers work questions from a company's own files and formulas, on any LLM provider, local or cloud.
+The model does the thinking; code runs the tools and the calculations, and checks and labels every figure.
 The harness ships empty. Each enterprise loads its own files, domain and enterprise kernels, and formulas.
-Figures in an answer are checked by code against the cell, page or formula call they came from, and a figure that fails is removed. The check covers the forms of figure listed in [What the exit check verifies](#what-the-exit-check-verifies); a few kinds of number are exempt, vague quantities such as fraction words are always removed, and an amount written in other words ("several") is not checked.
+Figures in an answer are checked by code against the cell, page or formula call they came from, and a figure that fails is removed. A figure the model worked out itself or assumed is kept and marked so: `(own working)`, `(assumed)`. The check covers the forms of figure listed in [What the exit check verifies](#what-the-exit-check-verifies); a few kinds of number are exempt, vague quantities such as fraction words are always removed, and an amount written in other words ("several") is not checked.
 
 See also [SECURITY.md](SECURITY.md) (threat model), [CHANGELOG.md](CHANGELOG.md) and [docs/RUNBOOK.md](docs/RUNBOOK.md) (operating the service).
 
@@ -14,7 +15,7 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 | --- | --- |
 | `kharness/adapters/` | One contract for every provider: OpenAI chat-completions compatible endpoints with bearer-token auth (OpenAI, DeepSeek, vLLM, Ollama, llama.cpp, Together, Mistral), Anthropic, Gemini. Tool calls are translated per provider; a malformed provider response is a `bad_response` error the router falls back from. |
 | `kharness/router.py` | Model profiles, roles (orchestrator, worker), provider allowlist, data residency by data class, retry and fallback, cost per call. |
-| `kharness/formulas.py` | Formula registry: pure-arithmetic expressions run by a restricted interpreter (exponent cap 64, every intermediate value bounded to 1e18, `round()` digits limited to ±18, expressions up to 2000 characters and 100 levels of nesting, rejected with a 400 rather than evaluated), units and ranges, required tests, enterprise and user namespaces, collision tiers 1 (name), 2 (quantity) and 3 (near-duplicate, held for review). |
+| `kharness/formulas.py` | Formula registry: pure-arithmetic expressions run by a restricted interpreter (exponent cap 64, every intermediate value bounded to 1e18, `round()` digits limited to ±18, expressions up to 2000 characters and 100 levels of nesting, rejected with a 400 rather than evaluated), units and ranges, required tests, enterprise and user namespaces, collision tiers 1 (name), 2 (quantity) and 3 (near-duplicate, held for review). It also runs the model's own working (`work_out`) under the same limits, and never saves it. |
 | `kharness/kernels.py` | Domain, enterprise and user kernels: plain data, worked examples re-run by code, approval hash, layer precedence, merge and retirement candidates. A kernel whose examples stop passing after a formula changes is flagged (un-approved). |
 | `kharness/catalogue.py` | Ingest CSV, TSV, XLSX, PDF, TXT, MD and JSON once, with a pointer on every cell and paragraph; permissions from the company's manifest; unknown data classes rejected; parse failures listed. |
 | `kharness/sandbox.py` | Per-session read-only tools over the user's permitted files only; records every value shown to the model. `grep` patterns are capped at 300 characters and each search at 2 seconds, so a pathological regex returns a tool error instead of stalling the server. |
@@ -188,7 +189,16 @@ Out of scope: someone who can write the state directory can rewrite the log and 
 
 ### What the exit check verifies
 
-Every figure in an answer must be followed by a `[[src:...]]` or `[[calc:...]]` tag this session produced, for a file the user may still read, whose value matches within half a unit of the figure's last written digit (`25.4%` matches 25.35 up to 25.45); otherwise the figure is removed. Exempt, so not checked: figures the question itself contains (defined exactly below), ISO dates and year-months, period labels (Q3, H1, FY2026), ordinals (3rd), list numbering 1, 2, 3 at line starts, and identifiers that appear in a pointer or file id the session saw.
+Every figure in an answer must be followed by a `[[src:...]]`, `[[calc:...]]`, `[[own:...]]` or `[[assume:...]]` tag this session produced, for a file the user may still read, whose value matches within half a unit of the figure's last written digit (`25.4%` matches 25.35 up to 25.45); otherwise the figure is removed. Exempt, so not checked: figures the question itself contains (defined exactly below), ISO dates and year-months, period labels (Q3, H1, FY2026), ordinals (3rd), list numbering 1, 2, 3 at line starts, and identifiers that appear in a pointer or file id the session saw.
+
+**The model's own figures.** Two tools give a figure a source where the files and the registered formulas have none:
+
+| Tool | For | Tag | In the answer | Source record |
+| --- | --- | --- | --- | --- |
+| `work_out` | arithmetic or a unit change no registered formula covers | `[[own:ID]]` | `[1] (own working)` | the expression, its inputs, the result and what it rests on |
+| `assume` | a general factor, norm or fact, never this company's own quantities, prices, dates, names or terms | `[[assume:ID]]` | `[1] (assumed)` | what is assumed, its value and the reason |
+
+Each input of `work_out` is checked like a figure of an answer: its value matches the source named with it, or the question states it. One that does not goes back to the model with the reason, and the turn goes on. The expression must use at least one input, and a number written in the expression itself is shown to the user, not checked. The result rests on the weakest of its inputs: a file or a user's choice, then a formula, then own working, then an assumption. A figure that is assumed, or worked out from an assumption, is refused in a message, a reminder or a sheet: the tags are taken out there, so nothing would mark it. Whether an assumption is about this company is the model's judgment; code does not decide it.
 
 **Scaled figures** are compared at full magnitude only: `2.1 billion` matches 2,100,000,000, never 2.1. The scales are exactly these:
 

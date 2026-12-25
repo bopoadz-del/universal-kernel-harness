@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.4.0
+
+### The model thinks, code checks and labels
+- `work_out`: arithmetic or a unit change no registered formula covers. Every input is checked against its source or the
+  question, code runs it under a formula's limits, and nothing is saved. Shown as `(own working)`, with the expression.
+- `assume`: a general factor, norm or fact with the model's reason. Shown as `(assumed)`. Neither an assumption nor what
+  was worked out from one may leave the chat in a message, a reminder or a sheet.
+- A failed `call_formula` names `work_out` as the way out.
+- The model's rules say that it does the thinking, where a figure comes from and in which order, and to say so when a
+  source is plainly wrong. A figure with no tag, or one that does not verify, is removed as before.
+- Two harnesses on one state folder no longer undo each other's changes of people.
+
 ### Messages, sheets, schedules and conversation memory
 - `send_message` and `read_messages` through a messaging service, WhatsApp's Cloud API first, with a signed webhook.
 - `read_sheet` and `write_sheet` for typed rows, Google Sheets first. A write is shown and approved before it is made.

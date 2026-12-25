@@ -257,3 +257,87 @@ def test_a_number_inside_a_quoted_name_passes_with_its_own_tag_and_not_without(c
     sb.evidence.values[pointer] = "Lot 7 - Earthworks"
     assert check(ctx, f"The largest is Lot 7 [[src:{pointer}]] - Earthworks.").passed
     assert not check(ctx, "The largest is Lot 7 - Earthworks.").passed
+
+
+# ---------- the model's own working and its assumptions ----------
+def own_check(ctx, answer, expression, inputs, unit="", **more):
+    """An answer of a turn that worked one thing out; OWN in it stands for the id of that calculation."""
+    c, sb, reg, _ = ctx
+    rec = reg.work_out(expression, {n: {"value": v, "unit": "m"} for n, v in inputs.items()}, unit, "sara", "src")
+    text = answer.replace("OWN", rec.id)
+    return rec, check_answer(text, "", sb.evidence, reg, {rec.id: rec}, c, "sara", {"finance"}, **more)
+
+
+@pytest.mark.parametrize(
+    ("expression", "inputs", "unit", "stated"),
+    [("a * 1000", {"a": 2.5}, "mm", "2,500"), ("(a - b) / a", {"a": 80, "b": 60}, "ratio", "25%")],
+)
+def test_own_working_is_kept_and_marked_and_says_how(ctx, expression, inputs, unit, stated):
+    rec, out = own_check(ctx, f"It is {stated} [[own:OWN]] here.", expression, inputs, unit)
+    assert (out.text, out.removed) == (f"It is {stated} [1] (own working) here.", [])
+    assert out.sources == [
+        {
+            "n": 1,
+            "kind": "own_working",
+            "call": rec.id,
+            "expression": expression,
+            "inputs": rec.inputs,
+            "output": rec.output,
+            "unit": unit,
+            "rests_on": "src",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ("It is 2,501 [[own:OWN]].", "does not match its source value 2500.0"),
+        ("It is 2,500 [[own:own_000000000000]].", "source not verified"),
+        ("It is 2,500 [[calc:OWN]].", "source not verified"),  # never shown as a registered formula's result
+        ("It is 2,500 [[assume:OWN]].", "source not verified"),
+        ("It is 2,500.", "no source"),
+    ],
+)
+def test_own_working_that_is_wrong_unknown_or_passed_off_is_removed(ctx, answer, reason):
+    _, out = own_check(ctx, answer, "a * 1000", {"a": 2.5})
+    assert [r["reason"] for r in out.removed] == [reason]
+    assert "[figure removed]" in out.text
+
+
+@pytest.mark.parametrize("inputs", [{"revenue": 100, "cost": 75}, {"revenue": 40, "cost": 30}])
+def test_a_formulas_result_is_not_own_working(ctx, inputs):
+    c, sb, reg, _ = ctx
+    rec = reg.call("enterprise.net_margin", {n: {"value": v, "unit": "USD"} for n, v in inputs.items()}, "sara")
+    out = check_answer(f"25% [[own:{rec.id}]]", "", sb.evidence, reg, {rec.id: rec}, c, "sara", {"finance"})
+    assert [r["reason"] for r in out.removed] == ["source not verified"]
+
+
+ASSUMED = {
+    "assume_1": {"what": "usual waste", "value": 5, "unit": "%", "reason": "common practice"},
+    "assume_2": {"what": "density of steel", "value": 7850, "unit": "kg/m3", "reason": "physics"},
+}
+
+
+@pytest.mark.parametrize(("ref", "stated"), [("assume_1", "5%"), ("assume_2", "7,850")])
+def test_an_assumption_is_kept_and_marked_and_says_why(ctx, ref, stated):
+    c, sb, reg, _ = ctx
+    answer = f"Take {stated} [[assume:{ref}]] for it, so {stated} [[assume:{ref}]]."
+    out = check_answer(answer, "", sb.evidence, reg, {}, c, "sara", {"finance"}, assumptions=ASSUMED)
+    assert (out.text, out.removed) == (f"Take {stated} [1] (assumed) for it, so {stated} [1] (assumed).", [])
+    assert out.sources == [{"n": 1, "kind": "assumption", "id": ref, **ASSUMED[ref]}]
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ("Take 6% [[assume:assume_1]].", "does not match its source value 5"),
+        ("Take 5% [[assume:assume_9]].", "source not verified"),
+        ("Take 5% [[own:assume_1]].", "source not verified"),
+        ("Take 5%.", "no source"),
+    ],
+)
+def test_an_assumption_that_is_wrong_or_unknown_is_removed(ctx, answer, reason):
+    c, sb, reg, _ = ctx
+    out = check_answer(answer, "", sb.evidence, reg, {}, c, "sara", {"finance"}, assumptions=ASSUMED)
+    assert [r["reason"] for r in out.removed] == [reason]

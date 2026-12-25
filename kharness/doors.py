@@ -129,7 +129,7 @@ WRITE_SHEET = DoorTool(
                 Field("text", required=False),
                 Field("date", required=False),
                 Field("boolean", "boolean", required=False),
-                Field("source", about="src:POINTER or calc:CALL_ID", required=False),
+                Field("source", about="src:POINTER, calc:CALL_ID or own:ID", required=False),
             ),
         ),
     ),

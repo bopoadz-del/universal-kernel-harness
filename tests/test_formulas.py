@@ -1,6 +1,8 @@
+import re
+
 import pytest
 
-from kharness.formulas import Formula, FormulaError, FormulaInput, FormulaRegistry, FormulaTest
+from kharness.formulas import OWN, Formula, FormulaError, FormulaInput, FormulaRegistry, FormulaTest
 
 
 def ent(name="net_margin", quantity="net_margin", expr="(revenue - cost) / revenue"):
@@ -245,3 +247,49 @@ def test_expression_length_limit_is_exactly_2000_characters():
     assert FormulaSpec.model_validate({**spec, "expression": at_limit}).expression == at_limit
     with pytest.raises(ValueError, match="2000"):
         FormulaSpec.model_validate({**spec, "expression": over})
+
+
+# ---------- the model's own working ----------
+def given(**values):
+    return {name: {"value": v, "unit": "m"} for name, v in values.items()}
+
+
+@pytest.mark.parametrize(
+    ("expression", "inputs", "output"), [("a * 1000", {"a": 2.5}, 2500), ("a / b + 1", {"a": 9, "b": 3}, 4)]
+)
+def test_own_working_is_run_and_recorded_and_never_saved(expression, inputs, output):
+    reg = FormulaRegistry()
+    rec = reg.work_out(expression, given(**inputs), "mm", "sara", "calc")
+    assert (rec.output, rec.unit, rec.expression, rec.rests_on) == (output, "mm", expression, "calc")
+    assert (rec.formula, rec.inputs, rec.id[:4]) == (OWN, given(**inputs), "own_")
+    assert reg.calls.get(rec.id) is rec
+    assert reg.all() == []
+
+
+@pytest.mark.parametrize(
+    ("expression", "says"),
+    [
+        ("125000", "uses none of its inputs"),
+        ("round(5 * 25)", "uses none of its inputs"),
+        ("a / 0", "division by zero"),
+        ("a ** 65", "exponent too large"),
+        ("a * 1e18 * 10", "exceeds the allowed magnitude"),
+        ("a + c", "unknown name 'c'"),
+        ("open(a)", "unknown function 'open'"),
+        ("[a for a in b]", "is not allowed in a formula"),
+        ("a +", "does not parse"),
+        ("a" + " + a" * 1000, "longer than 2000 characters"),
+    ],
+)
+def test_own_working_keeps_every_limit_of_a_formula(expression, says):
+    reg = FormulaRegistry()
+    with pytest.raises(FormulaError, match=re.escape(says)):
+        reg.work_out(expression, given(a=5), "m", "sara")
+    assert len(reg.calls) == 0
+
+
+@pytest.mark.parametrize("seconds", [-1, -5])
+def test_own_working_stops_at_the_time_limit(monkeypatch, seconds):
+    monkeypatch.setattr("kharness.formulas.TIME_LIMIT", seconds)
+    with pytest.raises(FormulaError, match="time limit"):
+        FormulaRegistry().work_out("a + 1", given(a=5), "m", "sara")
