@@ -35,12 +35,14 @@ header with a "%" sign or naming percent or pct, and no percent number format) h
 written: a CSV "Margin %" column holding 12.5 is "12.5%", never "1250%".
 See figure_matches.
 
-Each figure must be followed, within a short gap that holds no other figure, by a [[src:POINTER]] or
-[[calc:CALL_ID]] tag that this session really produced, for a file the user can still read, and whose value matches
-within half a unit of the figure's last written digit. The one other source is the user's own figure: a
-[[note:NOTE_ID]] tag naming a live user_choice note in this user's notebook (``user_choices``), whose chosen value
-matches. Any other note is context, never evidence, so a [[note:...]] tag on it verifies nothing, and neither does a
-[[memory:...]] tag. A [[src:POINTER]] may also name a sheet's cell or a received message that a tool of this turn
+Each figure must be followed, within a short gap that holds no other figure, by a [[src:POINTER]],
+[[calc:CALL_ID]], [[own:CALL_ID]] or [[assume:ID]] tag that this session really produced, for a file the user can still
+read, and whose value matches within half a unit of the figure's last written digit. An [[own:...]] tag names a
+calculation the model wrote itself and code ran, an [[assume:...]] tag a general figure it stated with its reason
+(``assumptions``): both are kept, and marked as such in the text (LABELS). The one other source is the user's own
+figure: a [[note:NOTE_ID]] tag naming a live user_choice note in this user's notebook (``user_choices``), whose chosen
+value matches. Any other note is context, never evidence, so a [[note:...]] tag on it verifies nothing, and neither does
+a [[memory:...]] tag. A [[src:POINTER]] may also name a sheet's cell or a received message that a tool of this turn
 returned as a span (kharness/contract.py).
 Exempt: figures the question itself contains (see in_question: the same numeric value at the same magnitude; a
 currency or unit must match only when both carry one; trailing nouns never matter), valid ISO dates (2026-10-31) and
@@ -58,11 +60,13 @@ from datetime import date
 from typing import Any
 
 from .catalogue import Catalogue
-from .formulas import CallRecord, FormulaRegistry
+from .formulas import OWN, CallRecord, FormulaRegistry
 from .iso4217 import CODES as ISO_CODES
 from .sandbox import Evidence
 
-TAG = re.compile(r"\[\[(src|calc|note|memory):([^\]]+)\]\]")
+TAG = re.compile(r"\[\[(src|calc|own|assume|note|memory):([^\]]+)\]\]")
+OWN_WORKING, ASSUMPTION = "own_working", "assumption"  # the kinds of source that are the model's own
+LABELS = {OWN_WORKING: " (own working)", ASSUMPTION: " (assumed)"}  # what the reader sees beside each
 GAP = 16  # characters allowed between a figure and its tag (a unit, a currency code, a table bar)
 
 # Scale words, compared case-insensitively. A figure with one of these states base * scale, and only that.
@@ -812,6 +816,7 @@ def check_answer(
     groups: set[str],
     admin: bool = False,
     user_choices: Mapping[str, Mapping[str, Any]] | None = None,
+    assumptions: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> CheckedAnswer:
     known_ids = set(evidence.values) | set(evidence.files)
     question_figures = find_figures(question)
@@ -867,12 +872,21 @@ def check_answer(
                     "chosen_source": choice["chosen_source"],
                 },
             )
+        if kind == "assume":
+            stated = (assumptions or {}).get(ref)
+            if stated is None:
+                return False, None, None, False, None
+            return True, stated["value"], stated["unit"], False, {"kind": ASSUMPTION, "id": ref, **stated}
         # a turn passes its own records; a bare set of ids is looked up in the registry's window of recent calls
         rec = (
             call_ids.get(ref) if isinstance(call_ids, Mapping) else registry.calls.get(ref) if ref in call_ids else None
         )
-        if rec is None:
+        if rec is None or (kind == "own") != (rec.formula == OWN):  # own working is never shown as a formula's result
             return False, None, None, False, None
+        if kind == "own":
+            own = {"kind": OWN_WORKING, "call": ref, "expression": rec.expression, "inputs": rec.inputs}
+            own |= {"output": rec.output, "unit": rec.unit, "rests_on": rec.rests_on}
+            return True, rec.output, rec.unit, False, own
         return (
             True,
             rec.output,
@@ -921,11 +935,11 @@ def check_answer(
     sources: list[dict] = []
 
     def cite(src: dict) -> str:
-        key = str(src.get("pointer") or src.get("call") or src.get("note"))
+        key = str(src.get("pointer") or src.get("call") or src.get("note") or src.get("id"))
         if key not in numbering:
             numbering[key] = len(numbering) + 1
             sources.append({"n": numbering[key], **src})
-        return f"[{numbering[key]}]"
+        return f"[{numbering[key]}]" + LABELS.get(src["kind"], "")
 
     events = sorted(
         [(s, e, "remove", tok, why) for s, e, tok, why in removals]

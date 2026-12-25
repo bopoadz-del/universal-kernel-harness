@@ -95,6 +95,8 @@ def test_a_new_row_goes_below_the_last(deployment, monkeypatch):
         ({"column": "amount", "number": 5, "source": "memory:mem_1"}, DENIED, "source not verified"),
         ({"column": "amount", "number": 5, "source": "trust me"}, DENIED, "no source"),
         ({"column": "item", "text": "5,000 USD of sand"}, DENIED, "no verified source"),
+        ({"column": "amount", "number": 5, "source": "own:own_1"}, DENIED, "source not verified"),
+        ({"column": "amount", "number": 5, "source": "assume:assume_1"}, DENIED, "source not verified"),
     ],
 )
 def test_a_cell_that_is_not_typed_or_not_verified_is_refused(deployment, monkeypatch, cell, status, says):

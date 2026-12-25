@@ -12,8 +12,8 @@ suspected vulnerability privately to the repository owner, not in a public issue
   file has now, checked again before every model call, retry and fallback (`kharness/history.py`,
   `kharness/notebook.py`, `kharness/orchestrator.py`, `kharness/router.py`). A kernel or a formula is not covered:
   once its user has approved it, its text and worked examples go to any model, whatever was read when it was drafted.
-- **Answers.** Every figure in an answer is checked by code against the cell, page or formula call it came from;
-  a figure that fails, and every vague quantity, is removed (`kharness/exitchecks.py`).
+- **Answers.** Every figure in an answer is checked by code against the cell, page or formula call it came from, or is
+  marked as the model's own working or assumption; a figure that fails, and every vague quantity, is removed (`kharness/exitchecks.py`).
 - **The audit log.** Each entry is hash-chained to the one before and the tail is anchored, so a deleted or edited
   entry is detected (`kharness/audit.py`, `kharness verify-audit`).
 - **Approved formulas, kernels and drafts.** A state file that cannot be read stops the process rather than being

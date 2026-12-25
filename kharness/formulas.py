@@ -30,6 +30,7 @@ from pydantic import (
 )
 
 ENTERPRISE = "enterprise"
+OWN = "own_working"  # the formula name on the record of a calculation the model wrote itself: no registered name
 MAX_MAGNITUDE = 1e18  # every input, constant and intermediate result must stay within +/- this bound
 MAX_EXPONENT = 64
 MAX_EXPRESSION_CHARS = 2000  # longest expression accepted, in characters
@@ -182,6 +183,8 @@ class CallRecord:
     inputs: dict[str, Any]
     output: float
     unit: str
+    expression: str = ""  # of the model's own working: what it worked out
+    rests_on: str = ""  # of the model's own working: the weakest source among its inputs
 
 
 _BINOPS: dict[type, Callable[[Any, Any], Any]] = {
@@ -660,6 +663,41 @@ class FormulaRegistry:
             inputs=inputs,
             output=output,
             unit=f.unit,
+        )
+        self.calls.add(rec)
+        return rec
+
+    @locked
+    def work_out(
+        self, expression: str, inputs: dict[str, dict[str, Any]], unit: str, user_id: str, rests_on: str = ""
+    ) -> CallRecord:
+        """The model's own arithmetic, under every limit of a formula: it is run and recorded, and never saved.
+
+        Something it was given must be in it, or any figure could be written as an expression and come back as worked
+        out.
+        """
+        named = {node.id for node in ast.walk(validate_expression(expression)) if isinstance(node, ast.Name)}
+        if not named & set(inputs):
+            raise FormulaError("the expression uses none of its inputs: give each figure it works on as an input")
+        f = Formula(
+            name=OWN,
+            namespace=f"user.{user_id}",
+            quantity=OWN,
+            unit=unit,
+            inputs=[FormulaInput(name, raw["unit"]) for name, raw in inputs.items()],
+            expression=expression,
+            tests=[],
+            author=user_id,
+        )
+        rec = CallRecord(
+            id="own_" + uuid.uuid4().hex[:12],
+            formula=OWN,
+            version=0,
+            inputs=inputs,
+            output=self.evaluate(f, {name: raw["value"] for name, raw in inputs.items()}),
+            unit=unit,
+            expression=expression,
+            rests_on=rests_on,
         )
         self.calls.add(rec)
         return rec
