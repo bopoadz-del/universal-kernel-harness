@@ -25,6 +25,7 @@ from . import knowledge, providers
 from .adapters.base import ModelAdapter, ProviderConfig, build_adapter
 from .audit import AuditLog
 from .backup import STAGE
+from .calculators import CALC_MEMORY_MB, CALC_TIME_LIMIT, Calculators
 from .catalogue import (
     UPLOADS,
     Catalogue,
@@ -52,7 +53,7 @@ from .config import (
 from .contract import UNSUPPORTED, Refusal
 from .doors import MESSAGING, REMIND, SPREADSHEET
 from .egress import ACTIONS, Action, ActionStore, Egress, EgressDoor, EgressLimits
-from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_expression
+from .formulas import ENTERPRISE, Formula, FormulaError, FormulaRegistry, FormulaSpec, validate_working
 from .history import CHATS, ConversationStore
 from .kernels import Kernel, KernelError, KernelExample, KernelSpec, KernelStore
 from .memory import ConversationMemory
@@ -110,6 +111,8 @@ class Limits:
     approval_ttl_seconds: float = EgressLimits.approval_seconds
     actions_kept_seconds: float = EgressLimits.keep_seconds
     messages_kept: int = 500
+    calc_time_limit_seconds: float = CALC_TIME_LIMIT  # one call of a checked calculator (kharness/calculators.py)
+    calc_memory_mb: int = CALC_MEMORY_MB
 
 
 @dataclass
@@ -175,7 +178,9 @@ class Harness:
         lim = self.limits
         parse_limits = ParseLimits(lim.max_cells, lim.max_pdf_pages, lim.max_unzipped_bytes)
         self.catalogue = Catalogue(self.files_dir, self.manifest, {UPLOADS: self.uploads_dir}, parse_limits)
-        self.registry = FormulaRegistry()
+        # the company's calculator files, each checked against its locked hash: one that differs stops the start here
+        self.calculators = Calculators(d, lim.calc_time_limit_seconds, lim.calc_memory_mb)
+        self.registry = FormulaRegistry(calculators=self.calculators)
         self.kernels = KernelStore(self.registry)
         self.kernels.on_flagged.append(self._kernels_flagged)
         # formula drafts waiting for their owner's approval: kept in drafts.json, so a restart does not lose them
@@ -887,11 +892,12 @@ def _seed_formulas(path: Path) -> list[dict]:
         author = d.get("author", "deployment")
         if not isinstance(author, str) or not author:
             raise SeedError(f"{where}: field author: must be a non-empty string")
+        f = spec.build(namespace, author)
         try:
-            validate_expression(spec.expression)
+            validate_working(f)
         except FormulaError as exc:
-            raise SeedError(f"{where} ({spec.name}): field expression: {exc}") from None
-        out.append(spec.build(namespace, author).to_dict())
+            raise SeedError(f"{where} ({spec.name}): field {f.kind}: {exc}") from None
+        out.append(f.to_dict())
     return out
 
 
@@ -1097,6 +1103,8 @@ def load_config(path: Path, client: httpx.Client | None = None) -> Harness:
             approval_ttl_seconds=lim.approval_ttl_seconds,
             actions_kept_seconds=lim.actions_kept_seconds,
             messages_kept=lim.messages_kept,
+            calc_time_limit_seconds=lim.calc_time_limit_seconds,
+            calc_memory_mb=lim.calc_memory_mb,
         ),
     )
     s = cfg.schedule

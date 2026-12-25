@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.5.0
+
+### Checked calculators
+- A formula's working can be a Python function of the company's own: `calculator` (`file`, `function`, `result`) in
+  place of `expression`. Same record, one result each; `call_formula`, the call id, the `[[calc:ID]]` tag and the exit
+  check are unchanged. The formula index shows `kind`.
+- The code comes only from `calculators/` in the data folder, locked by `kharness lock-calculators` in
+  `calculators.lock.json`. A file not listed, missing or changed stops the start with its name. An upload can only
+  name a locked file; no request and no model reply carries code.
+- It runs in a child process with no environment, an empty folder, memory and time limits
+  (`limits.calc_memory_mb`, `limits.calc_time_limit_seconds`) and, where the kernel has Landlock, no write outside
+  its folder and no TCP. A timeout, a crash or a result that is not a number is a failed call with its reason.
+- Its test cases run through the child at every load; none, or one that fails, and it is refused.
+- The Store pack's release gate runs a calculator in the built image.
+
 ## 0.4.1
 
 ### Neutral in every field

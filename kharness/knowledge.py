@@ -22,7 +22,7 @@ from .formulas import (
     FormulaSpec,
     by_dependency,
     same_formula,
-    validate_expression,
+    validate_working,
 )
 from .kernels import Kernel, KernelError, KernelStore, kernel_from_draft, same_kernel
 
@@ -100,8 +100,9 @@ def _formula(d: dict, author: str) -> Formula:
         spec = FormulaSpec.model_validate({k: v for k, v in d.items() if k not in FORMULA_META})
     except ValidationError as exc:
         raise FormulaError(reasons(exc)) from None
-    validate_expression(spec.expression)
-    return spec.build(ENTERPRISE, author)
+    f = spec.build(ENTERPRISE, author)
+    validate_working(f)
+    return f
 
 
 def _kernel(d: dict, author: str) -> Kernel:
@@ -112,7 +113,7 @@ def _kernel(d: dict, author: str) -> Kernel:
 
 
 def read(files: Iterable[tuple[str, bytes]], author: str) -> Load:
-    """Read the files of one load. A formula is told from a kernel by its parts: an expression, or steps."""
+    """Read the files of one load. A formula has an expression or a calculator, and a kernel has steps."""
     load = Load([], [], [])
     count = 0
     for file, data in files:
@@ -132,11 +133,12 @@ def read(files: Iterable[tuple[str, bytes]], author: str) -> Load:
         if not entries:
             load.items.append(Item("file", file, file, error="the file holds no formula and no kernel"))
         for n, d in enumerate(entries, start=1):
-            is_formula, is_kernel = (isinstance(d, dict) and key in d for key in ("expression", "steps"))
+            is_formula = isinstance(d, dict) and bool(d.keys() & {"expression", "calculator"})
+            is_kernel = isinstance(d, dict) and "steps" in d
             name = str(d["name"]) if isinstance(d, dict) and d.get("name") else f"entry {n}"
             if is_formula == is_kernel:
                 has = "both" if is_formula else "neither"
-                why = f"a formula has an expression and a kernel has steps: this has {has}"
+                why = f"a formula has an expression or a calculator and a kernel has steps: this has {has}"
                 load.items.append(Item("file", name, file, error=why))
                 continue
             try:
@@ -178,7 +180,7 @@ def plan(load: Load, registry: FormulaRegistry, kernels: KernelStore, approver: 
             item.change = "changed" if old is not None else "new"
     # what is saved must load again at the next start: not a formula whose test cases another one's change breaks, and
     # not formulas that call one another in a circle
-    restarted = FormulaRegistry()
+    restarted = FormulaRegistry(calculators=trial.calculators)
     restarted.load(trial.dump(), rehearsal=True)
     for f in trial.enterprise():
         again = restarted.get(f.qualified)
@@ -235,6 +237,7 @@ def export(registry: FormulaRegistry, kernels: KernelStore) -> dict[str, Any]:
         if f.status == "active":
             d = {k: v for k, v in f.to_dict().items() if k not in FORMULA_META}
             d["inputs"] = [{k: v for k, v in i.items() if v is not None} for i in d["inputs"]]
+            del d["calculator" if f.calculator is None else "expression"]  # it has the one or the other
             formulas.append(d)
     published = []
     for k in kernels.all():

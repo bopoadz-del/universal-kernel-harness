@@ -16,7 +16,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
-from typing import Annotated, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, TypeVar, cast
 
 from pydantic import (
     AfterValidator,
@@ -28,6 +28,9 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+
+if TYPE_CHECKING:
+    from .calculators import Calculators
 
 ENTERPRISE = "enterprise"
 OWN = "own_working"  # the formula name on the record of a calculation the model wrote itself: no registered name
@@ -66,13 +69,22 @@ class FormulaTest:
 
 
 @dataclass
+class Calculator:
+    """Where the working of a checked calculator is: a locked file of the company's data folder (see calculators.py)."""
+
+    file: str  # from the data folder, e.g. "calculators/peak.py"
+    function: str  # the function in it that is called with the formula's inputs
+    result: str  # which of the function's results this formula gives
+
+
+@dataclass
 class Formula:
     name: str  # local name, e.g. "net_margin"
     namespace: str  # "enterprise" or "user.<id>"
     quantity: str  # output quantity it defines, e.g. "net_margin"
     unit: str  # output unit
     inputs: list[FormulaInput]
-    expression: str  # pure arithmetic over input names and other formulas' calls
+    expression: str  # pure arithmetic over input names and other formulas' calls; empty when a calculator works it
     tests: list[FormulaTest]
     author: str
     version: int = 1
@@ -81,6 +93,11 @@ class Formula:
     source: str = ""  # where the definition comes from (a standard, a publisher's definition, a policy)
     # the enterprise formulas an admin has compared this one with and cleared it against (see clear_review)
     cleared: list[str] = field(default_factory=list)
+    calculator: Calculator | None = None  # set: the working is this function, and `expression` is empty
+
+    @property
+    def kind(self) -> str:
+        return "expression" if self.calculator is None else "calculator"
 
     @property
     def qualified(self) -> str:
@@ -95,6 +112,9 @@ class Formula:
         d = known_fields(Formula, d, "formula")
         d["inputs"] = [FormulaInput(**known_fields(FormulaInput, i, "formula input")) for i in d["inputs"]]
         d["tests"] = [FormulaTest(**known_fields(FormulaTest, t, "formula test")) for t in d["tests"]]
+        if d.get("calculator") is not None:
+            d["calculator"] = Calculator(**known_fields(Calculator, d["calculator"], "formula calculator"))
+            d.setdefault("expression", "")
         return Formula(**d)
 
 
@@ -131,6 +151,19 @@ class FormulaTestSpec(_Spec):
     tolerance: Annotated[float, Field(ge=0, le=1e6, allow_inf_nan=False)] = 1e-9
 
 
+class CalculatorSpec(_Spec):
+    """The locked file, the function in it and the one result a calculator formula gives."""
+
+    file: Annotated[
+        str,
+        Field(
+            max_length=200, pattern=r"^calculators/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py$"
+        ),
+    ]
+    function: Annotated[str, Field(max_length=64, pattern=r"^[A-Za-z][A-Za-z0-9_]*$")]
+    result: Identifier
+
+
 class FormulaSpec(_Spec):
     """A formula as submitted by a model, an admin or a seed file. Validated before it reaches the registry."""
 
@@ -138,7 +171,8 @@ class FormulaSpec(_Spec):
     quantity: Identifier
     unit: Annotated[str, Field(min_length=1, max_length=40)]
     inputs: Annotated[list[FormulaInputSpec], Field(max_length=32)]
-    expression: Annotated[str, Field(min_length=1, max_length=MAX_EXPRESSION_CHARS)]
+    expression: Annotated[str, Field(max_length=MAX_EXPRESSION_CHARS)] = ""
+    calculator: CalculatorSpec | None = None
     tests: Annotated[list[FormulaTestSpec], Field(min_length=1, max_length=50)]
     source: Annotated[str, Field(max_length=500)] = ""
 
@@ -147,6 +181,9 @@ class FormulaSpec(_Spec):
         names = [i.name for i in self.inputs]
         if len(set(names)) != len(names):
             raise ValueError("input names must be unique")
+        if bool(self.expression) == (self.calculator is not None):
+            both = "it has both" if self.expression else "it has neither"
+            raise ValueError(f"a formula has an expression or a calculator, never both: {both}")
         return self
 
     def build(self, namespace: str, author: str) -> Formula:
@@ -160,6 +197,7 @@ class FormulaSpec(_Spec):
             tests=[FormulaTest(dict(t.inputs), t.expected, t.tolerance) for t in self.tests],
             author=author,
             source=self.source.strip(),
+            calculator=Calculator(**self.calculator.model_dump()) if self.calculator else None,
         )
 
 
@@ -171,8 +209,18 @@ def formula_from_draft(data: object, namespace: str, author: str) -> Formula:
         reasons = "; ".join(f"{'.'.join(str(x) for x in e['loc']) or 'draft'}: {e['msg']}" for e in exc.errors())
         raise FormulaError(f"malformed formula draft: {reasons}") from None
     f = spec.build(namespace, author)
-    validate_expression(f.expression)
+    validate_working(f)
     return f
+
+
+def validate_working(f: Formula) -> None:
+    """The working of a formula is an expression that parses, or a calculator of the company's and nothing else."""
+    if f.calculator is None:
+        validate_expression(f.expression)
+    elif f.expression:
+        raise FormulaError(f"{f.qualified}: a formula has an expression or a calculator, never both")
+    elif f.namespace != ENTERPRISE:
+        raise FormulaError(f"{f.qualified}: a calculator is the company's own code; only an admin loads its formula")
 
 
 @dataclass
@@ -379,7 +427,7 @@ class RecentCalls:
 
 def same_formula(a: Formula, b: Formula) -> bool:
     """Whether two formulas of one name hold the same definition."""
-    parts = ("quantity", "unit", "inputs", "expression", "tests", "source")
+    parts = ("quantity", "unit", "inputs", "expression", "calculator", "tests", "source")
     return all(getattr(a, p) == getattr(b, p) for p in parts)
 
 
@@ -407,8 +455,9 @@ def by_dependency(formulas: list[Formula]) -> list[Formula]:
 
 
 class FormulaRegistry:
-    def __init__(self, max_calls: int = MAX_CALL_RECORDS) -> None:
+    def __init__(self, max_calls: int = MAX_CALL_RECORDS, calculators: Calculators | None = None) -> None:
         self._formulas: dict[str, Formula] = {}
+        self.calculators = calculators  # the company's locked calculator files; None: this registry runs none
         self.calls = RecentCalls(max_calls)
         # saving, reviewing and loading formulas change several entries at once; answers read them concurrently
         self.lock = threading.RLock()
@@ -510,6 +559,7 @@ class FormulaRegistry:
                 "inputs": [{"name": i.name, "unit": i.unit} for i in f.inputs],
                 "status": f.status,
                 "source": f.source,
+                "kind": f.kind,
             }
             for f in self.visible(user_id)
         ]
@@ -594,6 +644,8 @@ class FormulaRegistry:
             raise FormulaError(f"{caller.qualified} may not call {target}")
         if f.status != "active":
             raise FormulaError(f"{target} is {f.status}")
+        if f.calculator is not None:  # it runs in a process of its own, under its own limits
+            raise FormulaError(f"{target} runs a calculator: call it by itself, never from an expression")
         return f
 
     def _check_inputs(self, f: Formula, values: dict[str, float]) -> dict[str, float]:
@@ -630,36 +682,48 @@ class FormulaRegistry:
             raise FormulaError(f"{f.qualified}: result is not a finite number")
         return result
 
+    def _calculate(self, f: Formula, values: dict[str, float]) -> float:
+        """Run a calculator formula: inputs checked as for an expression, then the child process."""
+        env = self._check_inputs(f, values)
+        if f.calculator is None or self.calculators is None:
+            raise FormulaError(f"{f.qualified}: no locked calculators are loaded here")
+        return self.calculators.run(f.calculator, env, f.qualified)
+
     @locked
     def evaluate(self, f: Formula, values: dict[str, float]) -> float:
+        if f.calculator is not None:
+            return self._calculate(f, values)
         try:
             return self._run(f, values, 0, time.monotonic() + TIME_LIMIT)
         except RecursionError:
             raise FormulaError(f"{f.qualified}: formula nests too deeply to evaluate") from None
 
-    @locked
     def call(self, qualified: str, inputs: dict[str, Any], user_id: str) -> CallRecord:
         """Answer-time call. Inputs are {name: {"value": x, "unit": u}}; a wrong unit or range is refused."""
-        f = self.get(qualified)
-        if f.namespace not in (ENTERPRISE, f"user.{user_id}"):
-            raise FormulaError(f"{qualified} is not visible to this user")
-        if f.status != "active":
-            raise FormulaError(f"{qualified} is {f.status}")
-        if not isinstance(inputs, dict):
-            raise FormulaError(f"{qualified}: inputs must be an object of {{name: {{value, unit}}}}")
-        units = {i.name: i.unit for i in f.inputs}
-        values: dict[str, float] = {}
-        for name, raw in inputs.items():
-            if not isinstance(raw, dict) or "value" not in raw or "unit" not in raw:
-                raise FormulaError(f"{qualified}: input {name} must be given as {{value, unit}}")
-            if name in units and raw["unit"] != units[name]:
-                raise FormulaError(f"{qualified}: input {name} has unit {raw['unit']!r}, expected {units[name]!r}")
-            values[name] = raw["value"]
-        output = self.evaluate(f, values)
+        with self.lock:
+            f = self.get(qualified)
+            if f.namespace not in (ENTERPRISE, f"user.{user_id}"):
+                raise FormulaError(f"{qualified} is not visible to this user")
+            if f.status != "active":
+                raise FormulaError(f"{qualified} is {f.status}")
+            if not isinstance(inputs, dict):
+                raise FormulaError(f"{qualified}: inputs must be an object of {{name: {{value, unit}}}}")
+            units = {i.name: i.unit for i in f.inputs}
+            values: dict[str, float] = {}
+            for name, raw in inputs.items():
+                if not isinstance(raw, dict) or "value" not in raw or "unit" not in raw:
+                    raise FormulaError(f"{qualified}: input {name} must be given as {{value, unit}}")
+                if name in units and raw["unit"] != units[name]:
+                    raise FormulaError(f"{qualified}: input {name} has unit {raw['unit']!r}, expected {units[name]!r}")
+                values[name] = raw["value"]
+            output = self.evaluate(f, values) if f.calculator is None else None
+            version = f.version
+        if output is None:  # a calculator may take seconds: it runs without holding the registry
+            output = self._calculate(f, values)
         rec = CallRecord(
             id="calc_" + uuid.uuid4().hex[:12],
             formula=f.qualified,
-            version=f.version,
+            version=version,
             inputs=inputs,
             output=output,
             unit=f.unit,
@@ -723,7 +787,11 @@ class FormulaRegistry:
         return f
 
     def _save(self, f: Formula) -> None:
-        validate_expression(f.expression)
+        validate_working(f)
+        if f.calculator is not None:
+            if self.calculators is None:
+                raise FormulaError(f"{f.qualified}: no locked calculators are loaded here")
+            self.calculators.check(f.calculator, f.qualified)
         if f.namespace != ENTERPRISE and not f.namespace.startswith("user."):
             raise FormulaError("namespace must be 'enterprise' or 'user.<id>'")
         existing = self._formulas.get(f.qualified)
@@ -789,7 +857,7 @@ class FormulaRegistry:
     @locked
     def copy(self) -> FormulaRegistry:
         """A registry with its own copy of every formula, and no listeners."""
-        other = FormulaRegistry()
+        other = FormulaRegistry(calculators=self.calculators)
         other._formulas = {q: Formula.from_dict(f.to_dict()) for q, f in self._formulas.items()}
         return other
 
@@ -901,7 +969,7 @@ class FormulaRegistry:
         for f in enterprise + users:
             version = f.version
             if f.status != "active":
-                validate_expression(f.expression)  # suspended or pending: restored as is, never run unchecked
+                validate_working(f)  # suspended or pending: restored as is, never run unchecked
                 self._formulas[f.qualified] = f
                 continue
             try:

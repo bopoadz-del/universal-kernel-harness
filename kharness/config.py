@@ -210,6 +210,8 @@ class LimitsSpec(_Strict):
     approval_ttl_seconds: Annotated[float, Field(gt=0, le=30 * 86_400)] = 86_400.0
     actions_kept_seconds: Annotated[float, Field(ge=3600, le=3650 * 86_400)] = 90 * 86_400.0
     messages_kept: Annotated[int, Field(ge=1, le=100_000)] = 500  # received messages, for one user
+    calc_time_limit_seconds: Annotated[float, Field(gt=0, le=600)] = 5.0  # one call of a checked calculator
+    calc_memory_mb: Annotated[int, Field(ge=64, le=65_536)] = 512  # the memory its process may use
 
 
 class DestinationSpec(_Strict):

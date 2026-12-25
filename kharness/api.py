@@ -698,6 +698,7 @@ def create_app(harness: Harness, limiter: RateLimiter | None = None) -> FastAPI:
                 {"name": f.qualified, "note": f.review_note} for f in harness.registry.all() if f.status == "suspended"
             ],
             "flagged_kernels": flagged,
+            "calculators": harness.calculators.status(),
             "versions": harness.versions(),
         }
 

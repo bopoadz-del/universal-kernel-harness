@@ -14,6 +14,7 @@ import httpx
 
 from .audit import AuditLog
 from .backup import restore_backup, write_backup
+from .calculators import LOCK_NAME, verify, write_lock
 from .company import LOCAL_URL, SCOPE, start_company
 from .config import (
     ConfigError,
@@ -97,6 +98,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     e.add_argument("--model", help="score this one model profile (it serves both roles)")
     e.add_argument("--min-score", type=float, default=1.0, help="pass mark, 0 to 1 (default 1.0)")
     e.add_argument("--report", help="write the full scored report as JSON to this file")
+    lc = sub.add_parser(
+        "lock-calculators", help="record the sha256 of every file under calculators/ in the data folder, as it is now"
+    )
+    lc.add_argument("--config", default="harness.json")
     v = sub.add_parser("verify-audit", help="check the audit log chain and its anchored tail (read-only)")
     v.add_argument("--config", default="harness.json")
     m = sub.add_parser("migrate-state", help="upgrade the state files to this release's schema, or --down to v1")
@@ -165,6 +170,12 @@ def run(args: argparse.Namespace) -> None:
             print(f"WARNING: the audit log was already damaged when it was backed up: {made['audit_message']}")
     elif args.cmd == "check-config":
         raise SystemExit(check_config(Path(args.config), args.require_provider))
+    elif args.cmd == "lock-calculators":
+        data_dir, _ = resolve_dirs(read_config(Path(args.config)), Path(args.config))
+        files = write_lock(data_dir)
+        for name, digest in files.items():
+            print(f"{digest}  {name}")
+        print(f"locked {len(files)} calculator file(s) in {data_dir / LOCK_NAME}; restart the server to use them")
     elif args.cmd == "verify-audit":
         cfg = read_config(Path(args.config))
         _, state_dir = resolve_dirs(cfg, Path(args.config))
@@ -247,6 +258,7 @@ def check_config(path: Path, require_provider: bool) -> int:
         owners = unknown_owners(data_dir, people)
         if owners:
             raise ConfigError(f"permissions.json names owners that are not users: {owners}")
+        verify(data_dir)  # every calculator file is the one that was locked
     except ConfigError as exc:
         print(f"FAIL: {exc}")
         return 2

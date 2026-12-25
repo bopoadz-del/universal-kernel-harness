@@ -34,6 +34,35 @@ def get(path: str, token: str | None = None) -> tuple[int, str]:
         return exc.code, exc.read().decode()
 
 
+def post(path: str, token: str, **fields: str) -> tuple[int, str]:
+    """A form upload: every field but `publish` is a file of that name."""
+    mark, parts = secrets.token_hex(16), []
+    for name, value in fields.items():
+        file = "" if name == "publish" else f'; filename="{name}.json"'
+        field = "publish" if name == "publish" else "files"
+        parts.append(f'--{mark}\r\nContent-Disposition: form-data; name="{field}"{file}\r\n\r\n{value}\r\n')
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": f"multipart/form-data; boundary={mark}"}
+    request = urllib.request.Request(BASE + path, data=("".join(parts) + f"--{mark}--\r\n").encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode()
+
+
+# a calculator of the gate's own: the image must run a company's function in its child process, from a locked file
+CALCULATOR = "def total(a, b):\n    return {'sum': a + b, 'difference': a - b}\n"
+
+
+def calculator_formula(result: str, expected: float, file: str = "calculators/gate.py") -> str:
+    inputs = [{"name": "a", "unit": "n"}, {"name": "b", "unit": "n"}]
+    working = {"file": file, "function": "total", "result": result}
+    tests = [{"inputs": {"a": 7, "b": 5}, "expected": expected}]
+    return json.dumps(
+        {"name": result, "quantity": result, "unit": "n", "inputs": inputs, "calculator": working, "tests": tests}
+    )
+
+
 def wait_until_up(server: subprocess.Popen[bytes]) -> None:
     for _ in range(150):
         if server.poll() is not None:
@@ -73,6 +102,34 @@ def main() -> None:
             finally:
                 server.terminate()
                 server.wait(timeout=20)
+        company = os.path.join(home, "company")
+        os.makedirs(os.path.join(company, "data", "calculators"))
+        with open(os.path.join(company, "data", "calculators", "gate.py"), "w", encoding="utf-8") as fh:
+            fh.write(CALCULATOR)
+        refused = subprocess.run(["sh", ENTRYPOINT], env=env, capture_output=True, text=True, timeout=60, check=False)
+        check("calculators: a file that is not locked stops the start", refused.returncode != 0)
+        lock = ["kharness", "lock-calculators", "--config", os.path.join(company, "harness.json")]
+        subprocess.run(lock, env=env, check=True, stdout=subprocess.DEVNULL)
+        server = subprocess.Popen(["sh", ENTRYPOINT], env=env)
+        try:
+            wait_until_up(server)
+            unlocked = post(
+                "/api/admin/knowledge", TOKEN, a=calculator_formula("sum", 12, "calculators/absent.py"), publish="true"
+            )
+            check("calculators: an upload naming an unlocked file is refused", '"published":false' in unlocked[1])
+            loaded = post(
+                "/api/admin/knowledge",
+                TOKEN,
+                a=calculator_formula("sum", 12),
+                b=calculator_formula("difference", 2),
+                publish="true",
+            )
+            check("calculators: two formulas of one locked function are published", '"published":true' in loaded[1])
+            kinds = [f["kind"] for f in json.loads(get("/api/formulas", TOKEN)[1])["formulas"]]
+            check("calculators: the index shows their kind", kinds == ["calculator", "calculator"])
+        finally:
+            server.terminate()
+            server.wait(timeout=20)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,34 @@ Nothing is baked in, and the pack holds no credentials.
 
 `/api/health` says the server is up. `/api/ready` says a model can be called; without any key or local model it is 503.
 
+## Checked calculators
+
+A company's own Python functions can run as formulas (the product's README, "Checked calculators"). The image ships
+none. To add them, with the container stopped or running:
+
+```
+docker cp surface.py <container>:/var/lib/kharness/company/data/calculators/surface.py   # create the folder first
+docker exec <container> kharness lock-calculators --config /var/lib/kharness/company/harness.json
+docker restart <container>
+```
+
+Then load the formulas that name them on `/admin`. The server runs only files that were locked by that command, and a
+file changed or added since stops the next start with its name. Each call runs in a child process with no environment,
+an empty folder under `/tmp`, 512 MB of memory and 5 seconds (`limits.calc_memory_mb` and
+`limits.calc_time_limit_seconds` in `company/harness.json`).
+
+A calculator may import the standard library and the packages this image installs (`requirements.lock`). For another
+package, build your own image on this one and install it there, pinned by hash:
+
+```
+FROM kernel-harness
+USER root
+COPY extra.lock /tmp/extra.lock
+RUN python -m ensurepip && python -m pip install --no-cache-dir --require-hashes -r /tmp/extra.lock \
+    && python -m pip uninstall --yes pip && rm /tmp/extra.lock
+USER 10001:10001
+```
+
 ## Network posture
 
 At run time the server calls only the model providers whose keys are set, and the local model's address. It loads
@@ -46,7 +74,9 @@ security updates and the hash-pinned Python packages.
 ## Release gate
 
 The image build runs `scripts/release_gate.py`: it starts an empty company, signs in, checks that nothing is shipped in
-it, and starts it a second time. A failure stops the build.
+it, and starts it a second time. Then it puts a calculator of its own in that company: a file that is not locked must
+stop the start, an upload naming a file that is not locked must be refused, and two formulas of one locked function
+must run in the child process and be published. A failure stops the build.
 
 ## Store catalog
 

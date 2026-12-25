@@ -51,6 +51,7 @@ function notice(text,bad){$('notice').hidden=false;$('notice').className='block 
 const row=(body,button)=>`<div class="item row"><div>${body}</div>${button||''}</div>`;
 const empty=text=>`<div class="empty">${esc(text)}</div>`;
 const btn=(act,arg,text)=>`<button class="ghost" data-act="${act}" data-arg="${esc(arg)}">${text}</button>`;
+function working(f){return f.calculator?`calculator ${f.calculator.file}: ${f.calculator.function} gives ${f.calculator.result}`:f.expression}
 function effects(r){const out=[];if(r.kernels_flagged.length)out.push('Kernels that stop working until corrected: '+r.kernels_flagged.map(k=>k.name).join(', '));if(r.user_formulas_stopped.length)out.push('User formulas that stop, or wait for your review: '+r.user_formulas_stopped.join(', '));return out}
 function showPlan(r,files){const lines=r.items.map(i=>row(`${esc(i.name)}<span class="tag${i.error?' bad':''}">${i.error?'error':esc(i.change)}</span><small>${esc(i.kind)}${i.file&&i.file!==i.name?' in '+esc(i.file):''}${i.version?' · version '+i.version:''}</small>${i.error?`<div class="bad">${esc(i.error)}</div>`:''}`)).join('');
 const todo=r.items.filter(i=>i.change&&i.change!=='unchanged').length;
@@ -64,11 +65,11 @@ drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragle
 function review(f){let n={};try{n=JSON.parse(f.review_note.split('\n')[0])}catch(e){n={near_duplicate_of:f.review_note}}
 const near=n.near_duplicates||[n];const tables=near.map(d=>{const rows=(d.comparison||[]).map(c=>`<tr><td>${esc(JSON.stringify(c.inputs))}</td><td>${esc(c.enterprise)}</td><td>${esc(typeof c.user==='number'?Number(c.user.toPrecision(12)):c.user_error)}</td></tr>`).join('');
 return `<small>close to ${esc(d.near_duplicate_of)}</small>${rows?`<table><tr><th>inputs</th><th>company</th><th>theirs</th></tr>${rows}</table>`:''}`}).join('');
-return row(`${esc(f.namespace+'.'+f.name)}<small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(f.expression)}</code></small>${tables}`,btn('approve',f.namespace+'.'+f.name,'Approve')+btn('reject',f.namespace+'.'+f.name,'Reject'))}
+return row(`${esc(f.namespace+'.'+f.name)}<small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(working(f))}</code></small>${tables}`,btn('approve',f.namespace+'.'+f.name,'Approve')+btn('reject',f.namespace+'.'+f.name,'Reject'))}
 async function load(){const [k,s]=await Promise.all([api('/api/admin/knowledge'),api('/api/admin/status')]);
 $('reviews').innerHTML=s.pending_formula_reviews.map(review).join('')||empty('Nothing to review.');
 const active=k.formulas.filter(f=>f.status==='active'),live=k.kernels.filter(x=>x.status==='approved');
-$('formulas').innerHTML=active.map(f=>row(`${esc(f.name)}<span class="tag">v${f.version}</span><small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(f.expression)}</code>${f.source?' · '+esc(f.source):''}</small>`,btn('withdrawFormula',f.name,'Withdraw'))).join('')||empty('No formulas yet. Load a file above.');
+$('formulas').innerHTML=active.map(f=>row(`${esc(f.name)}<span class="tag">v${f.version}</span><small>${esc(f.quantity)} (${esc(f.unit)}) = <code>${esc(working(f))}</code>${f.source?' · '+esc(f.source):''}</small>`,btn('withdrawFormula',f.name,'Withdraw'))).join('')||empty('No formulas yet. Load a file above.');
 $('kernels').innerHTML=live.map(x=>row(`${esc(x.name)}<span class="tag">${esc(x.layer)}</span><span class="tag">v${x.version}</span><small>${esc(x.purpose)} · used ${x.uses}</small>`,btn('withdrawKernel',x.layer+'/'+x.name,'Withdraw'))).join('')||empty('No kernels yet. Load a file above.');
 const bad=(title,why)=>row(`${esc(title)}<div class="bad">${esc(why)}</div>`);const p=[];
 if(!s.audit.intact)p.push(bad('Audit log',s.audit.message));
