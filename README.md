@@ -1,13 +1,34 @@
 # Universal Kernel Harness
 
-A chat assistant that answers work questions from a company's own files and formulas, on any LLM provider, local or cloud.
-The model does the thinking; code runs the tools and the calculations, and checks and labels every figure.
+A chat assistant that answers work questions from a company's own files and formulas, on the LLM you choose, local or cloud: any model behind an OpenAI-compatible, Anthropic or Gemini API.
+The model does the thinking; code runs the tools and the calculations, and checks and labels the figures.
 The harness ships empty. Each enterprise loads its own files, domain and enterprise kernels, and formulas.
 Figures in an answer are checked by code against the cell, page or formula call they came from, and a figure that fails is removed. A figure the model worked out itself or assumed is kept and marked so: `(own working)`, `(assumed)`. The check covers the forms of figure listed in [What the exit check verifies](#what-the-exit-check-verifies); a few kinds of number are exempt, vague quantities such as fraction words are always removed, and an amount written in other words ("several") is not checked.
 
 See also [SECURITY.md](SECURITY.md) (threat model), [CHANGELOG.md](CHANGELOG.md) and [docs/RUNBOOK.md](docs/RUNBOOK.md) (operating the service).
 
 Proprietary software, all rights reserved: see [LICENSE](LICENSE).
+
+## Status
+
+**Working, not deployed.** Release 0.6.0, checked on 1 January 2027 at commit `0b809b0`.
+
+| | |
+| --- | --- |
+| CI on `main` | passed at `0b809b0`: lint and type checks, tests with a 92% coverage gate, a reproducible image built twice and scanned, the Store pack built and started twice. The live-smoke and deploy jobs were skipped |
+| Deployment | none by this repository's workflows: no run has deployed anything, because the secrets it needs are not all set. The repository names no live address |
+| Real models | the scored question set last ran on 23 December 2026 at commit `844f876` (release 0.3.0, before `work_out`, `assume`, checked calculators and kernels of practice) and passed its 0.9 pass mark, with one provider, DeepSeek. 0.4.0 and later have not been run on a real model in CI |
+| Last change | 25 December 2026: kernels of practice, and calculators that take a choice or a list (0.6.0) |
+
+**Works, and tested in CI:** the parts listed in [What is in the box](#what-is-in-the-box), with scripted models and stand-in services instead of real ones; starting an empty company; the container and its health and readiness routes; the lock command and child process of checked calculators; loading kernels of practice.
+
+**Not proven, or off until set up:**
+
+- The OpenAI, Anthropic and Gemini adapters are tested against scripted replies; CI has not called those providers with a key.
+- WhatsApp and Google Sheets have not been used with a live account, and no shipped config turns them on.
+- The drawing reader is tested against a stand-in; no shipped config has the `vision` section it needs.
+- `scripts/deploy_aws.sh` is tested against stubbed `aws`, `docker` and `curl`, not in CI against a real AWS account.
+- One running instance only, sign-in by bearer token only (no single sign-on). More limits are in [SECURITY.md](SECURITY.md#known-limits).
 
 ## What is in the box
 
@@ -16,7 +37,9 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 | `kharness/adapters/` | One contract for every provider: OpenAI chat-completions compatible endpoints with bearer-token auth (OpenAI, DeepSeek, vLLM, Ollama, llama.cpp, Together, Mistral), Anthropic, Gemini. Tool calls are translated per provider; a malformed provider response is a `bad_response` error the router falls back from. |
 | `kharness/router.py` | Model profiles, roles (orchestrator, worker), provider allowlist, data residency by data class, retry and fallback, cost per call. |
 | `kharness/formulas.py` | Formula registry: pure-arithmetic expressions run by a restricted interpreter (exponent cap 64, every intermediate value bounded to 1e18, `round()` digits limited to ±18, expressions up to 2000 characters and 100 levels of nesting, rejected with a 400 rather than evaluated), units and ranges, required tests, enterprise and user namespaces, collision tiers 1 (name), 2 (quantity) and 3 (near-duplicate, held for review). It also runs the model's own working (`work_out`) under the same limits, and never saves it. |
+| `kharness/calculators.py`, `kharness/calc_child.py` | Checked calculators: a company's own locked Python functions, each call in a child process. See [Checked calculators](#checked-calculators). |
 | `kharness/kernels.py` | Domain, enterprise and user kernels: plain data, worked examples re-run by code, approval hash, layer precedence, merge and retirement candidates. A kernel whose examples stop passing after a formula changes is flagged (un-approved). |
+| `kharness/knowledge.py` | Loads files of formulas and kernels for the admin page: tried on a copy first, then published whole or not at all. |
 | `kharness/catalogue.py` | Ingest CSV, TSV, XLSX, PDF, TXT, MD and JSON once, with a pointer on every cell and paragraph; permissions from the company's manifest; unknown data classes rejected; parse failures listed. |
 | `kharness/sandbox.py` | Per-session read-only tools over the user's permitted files only; records every value shown to the model. `grep` patterns are capped at 300 characters and each search at 2 seconds, so a pathological regex returns a tool error instead of stalling the server. |
 | `kharness/company.py`, `kharness/backup.py` | Start an empty company; back up and restore the state directory. |
@@ -26,6 +49,8 @@ Proprietary software, all rights reserved: see [LICENSE](LICENSE).
 | `kharness/doors.py`, `kharness/contract.py`, `kharness/egress.py` | The tools that act or look outside the files, the one contract their results keep, and the one way out: allowlist, consent, at most one execution, a trace. See [Messages, sheets, schedules and conversation memory](#messages-sheets-schedules-and-conversation-memory). |
 | `kharness/messaging.py`, `kharness/sheets.py`, `kharness/scheduler.py`, `kharness/memory.py` | The four capabilities, with no service's name in them. |
 | `kharness/providers/` | The services behind messages and spreadsheets, one module each. |
+| `kharness/notebook.py` | The model's notes, per user and per chat. See [Model notebook](#model-notebook). |
+| `kharness/drawings.py` | Reads one zone of a PDF drawing with a vision model and checks the numbers against the PDF's text. See [Drawing reader](#drawing-reader). |
 | `kharness/history.py` | Conversations saved in the state directory, with the data classes and files behind each answer (a replayed answer counts with the class each of its files has now); bounded by turns per conversation, conversations per user (least recently used evicted) and idle expiry. |
 | `kharness/audit.py` | Append-only, hash-chained audit log with a head anchor; what it does and does not detect is listed below. |
 | `kharness/config.py` | The config schema (pydantic, strict). |
@@ -72,7 +97,7 @@ Open http://localhost:8080 and sign in with the token.
 | `requirements-dev.lock` | runtime + test + dev tools (ruff, mypy, zizmor, cfn-lint, pip-audit) | the same with `--extra test --extra dev -o requirements-dev.lock` |
 | `requirements-build.lock` | setuptools (>= 84.1, the release that fixes the known path-traversal advisory), to build the package without build isolation | edit the pin, then `uv pip compile` it with `--generate-hashes` |
 
-`python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock` checks that every locked dependency is installed at its locked version under a permissive licence (MIT, MIT-0, BSD, Apache-2.0, PSF, CNRI-Python, ISC, MPL-2.0 used unmodified, and the permissive licences of the native libraries bundled in pypdfium2's wheels: Zlib, Libpng, IJG, FTL, libtiff, Unicode-3.0, BSL-1.0, HPND, Apache-2.0 with the LLVM exception); a package that declares free text instead of an SPDX expression passes only through `REVIEWED`, which maps the exact text of the reviewed release to the expression read from its licence files, so a new release with other text fails until reviewed; CI runs it. CI also runs `pip-audit --require-hashes --disable-pip -r requirements.lock -r requirements-dev.lock -r requirements-build.lock` and fails on any known vulnerability in a locked version.
+`python scripts/check_licenses.py requirements.lock requirements-dev.lock requirements-build.lock` checks that every locked dependency is installed at its locked version under a permissive licence (MIT, MIT-0, BSD, Apache-2.0, PSF, CNRI-Python, ISC, Unlicense, MPL-2.0 used unmodified, and the permissive licences of the native libraries bundled in pypdfium2's wheels: Zlib, Libpng, IJG, FTL, libtiff, Unicode-3.0, BSL-1.0, HPND, Apache-2.0 with the LLVM exception); a package that declares free text instead of an SPDX expression passes only through `REVIEWED`, which maps the exact text of the reviewed release to the expression read from its licence files, so a new release with other text fails until reviewed; CI runs it. CI also runs `pip-audit --require-hashes --disable-pip -r requirements.lock -r requirements-dev.lock -r requirements-build.lock` and fails on any known vulnerability in a locked version.
 
 The package version has one source, `kharness/__init__.py` (`__version__`); `pyproject.toml` reads it from there.
 
@@ -80,7 +105,7 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 
 | Command | Does |
 | --- | --- |
-| `kharness serve` | API and web UI (JSON logs on stderr) |
+| `kharness serve [--host H] [--port P] [--log-level L]` | API and web UI (JSON logs on stderr); by default on `127.0.0.1:8080`, at the level in `KHARNESS_LOG_LEVEL` or `INFO` |
 | `kharness init FOLDER --name N` | starts a new, empty company in a new folder (above) |
 | `kharness backup --out F.tar.gz`, `kharness restore --from F.tar.gz` | archives the state directory, also while the server runs; fills an empty state directory from an archive after checking every file ([runbook](docs/RUNBOOK.md#back-up-and-restore)) |
 | `kharness token` | a new user token and its sha256 for the config |
@@ -90,6 +115,7 @@ The package version has one source, `kharness/__init__.py` (`__version__`); `pyp
 | `kharness device-proof --key-env V --action ID --digest D` | on a user's own device: the proof that approves an action whose policy asks for that device |
 | `kharness lock-calculators` | records the sha256 of every file under `calculators/` in the data folder in `calculators.lock.json`, as the files are now; the server runs only files locked this way (see [Checked calculators](#checked-calculators)) |
 | `kharness verify-audit` | checks the audit hash chain and its anchor, read-only (exit 1 on a break) |
+| `kharness rekey-notebook --from "<earlier name>"` | moves the permanent notebooks to the current `enterprise_name` after it changed (see [Model notebook](#model-notebook)) |
 | `kharness read-drawing --pdf F --page N --zone x0,y0,x1,y1 --name Z [--data-class C]` | reads one zone of a PDF drawing with the declared vision model and prints the verified JSON (see [Drawing reader](#drawing-reader)); exit 1 when every vision model failed |
 | `kharness migrate-state [--down [--from-backup]]` | upgrades the state files to this release's schema; `--down` rewrites them for release 0.1.0 (see [Rolling back a release](#rolling-back-a-release)) |
 
@@ -97,7 +123,7 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 
 ### The scored question set
 
-`kharness eval` asks every question in a question-set file and scores each answer: expected figures must be present (compared as quantities, so `1.2M` matches `1,200,000`), expected text must be present, no figure may have been removed by the exit check, the answer must cite a file or formula, and out-of-scope questions must be declined. It prints a line per question and the score, writes the full report with `--report`, and exits 1 below `--min-score`. Each question is asked on its own: no earlier turn is shown to the model, and no chat is kept. Use `--model` to score one model profile on its own before letting it answer real questions. Format:
+`kharness eval` asks every question in a question-set file and scores each answer: expected figures must be present (compared as quantities, so `1.2M` matches `1,200,000`), expected text must be present, no figure may have been removed by the exit check, the answer must cite a file or formula, and out-of-scope questions must be declined. It prints a line per question and the score, writes the full report with `--report`, and exits 1 below `--min-score` (1.0 when not given). Each question is asked on its own: no earlier turn is shown to the model, and no chat is kept. Use `--model` to score one model profile on its own before letting it answer real questions. Format:
 
 ```json
 {"questions": [
@@ -106,7 +132,7 @@ A bad config, a bad question-set file or a broken seed file makes any command pr
 ]}
 ```
 
-`example/questions.json` is the set for the example data; CI's live-smoke job runs it. The example data (`example/data/`) is a real bill of quantities supplied by the owner, anonymised: `files/boq/boq.xlsx` keeps the bill's item codes, generic descriptions, units, quantities, rates, amounts (AED), bill and page structure, adjustments and totals, and nothing that names the project, its parties, places, references or dates (enforced by an allowlist that needs no secret and names nothing: every word of the pack must be in the committed generic vocabulary `example/vocabulary.txt`, checked by `python scripts/boq_pack.py --check` and `tests/test_example_anonymised.py`; the workbook's document properties are fixed to one epoch, so it carries no date or tool name). `example/data/SOURCE.md` says where every figure sits. The seed formulas (`line_amount`, `add_amount`, `share_of_total`), the four kernels' worked examples, the formula tests, `example/questions.json` and `example/data/findings.json` are generated by `python scripts/boq_pack.py --write` from the figures the document itself records, and the harness's own formula registry recomputes every line, page, bill and summary total; a figure the document records that its own arithmetic does not reproduce is listed in `findings.json`, never corrected (`--check` fails when a generated file is out of date, and the test suite runs it). Formulas and kernels carry an optional `source` (where the definition comes from), shown in `/api/formulas` and `/api/kernels` and, for a kernel, in the model's `load_kernel` result.
+`example/questions.json` is the set for the example data; CI's live-smoke job runs it. The example data (`example/data/`) is one real BOQ, anonymised: `files/boq/boq.xlsx` keeps the bill's item codes, generic descriptions, units, quantities, rates, amounts (AED), bill and page structure, adjustments and totals, and nothing that names the project, its parties, places, references or dates (enforced by an allowlist that needs no secret and names nothing: every word of the pack must be in the committed generic vocabulary `example/vocabulary.txt`, checked by `python scripts/boq_pack.py --check` and `tests/test_example_anonymised.py`; the workbook's document properties are fixed to one epoch, so it carries no date or tool name). `example/data/SOURCE.md` says where every figure sits. The seed formulas (`line_amount`, `add_amount`, `share_of_total`), the four kernels' worked examples, the formula tests, `example/questions.json` and `example/data/findings.json` are generated by `python scripts/boq_pack.py --write` from the figures the document itself records, and the harness's own formula registry recomputes every line, page, bill and summary total; a figure the document records that its own arithmetic does not reproduce is listed in `findings.json`, never corrected (`--check` fails when a generated file is out of date, and the test suite runs it). Formulas and kernels carry an optional `source` (where the definition comes from), shown in `/api/formulas` and `/api/kernels` and, for a kernel, in the model's `load_kernel` result.
 
 ## Configuration
 
@@ -161,17 +187,17 @@ The harness never writes into `data_dir` or anywhere in the source tree. Everyth
 
 This is enforced, not just a convention: the config schema rejects a `state_dir` inside `data_dir`, and at start-up (config load and `Harness` itself) the resolved state directory, symlinks followed, is refused with an error if it is `data_dir` or anything below it, whichever of the three sources chose it. Every write goes under that state directory, so nothing is ever written inside `data_dir`; `tests/test_config_schema.py` runs a whole session (upload, formula draft and approval, restart) and checks that `data_dir` is byte-for-byte unchanged.
 
-Schema history: release 0.1.0 (commit c8bb64c) wrote each state file as a bare list or object with no `schema_version` (schema version 1). Commit 083b5c7 introduced schema version 2; it was never released, and there is no 0.2 release. Release 0.3.0 (this one) reads versions 1 and 2 and writes version 2.
+Schema history: release 0.1.0 (commit c8bb64c) wrote each state file as a bare list or object with no `schema_version` (schema version 1). Commit 083b5c7 introduced schema version 2; it was never released, and there is no 0.2 release. Every release from 0.3.0 on, this one included, reads versions 1 and 2 and writes version 2.
 
 State files are JSON envelopes `{"schema_version": 2, "kind": ..., "items": [...]}` written atomically (temp file, fsync, rename). Older files (version 1, a bare list) are migrated on load, and the original is first copied to `<name>.v1.bak` (for example `formulas.json.v1.bak`); unknown fields are ignored, so a file from a newer harness can still be read (with a warning).
 
 ### Rolling back a release
 
-Release 0.3.0 writes schema version 2, which release 0.1.0 cannot read. To go back to 0.1.0:
+Releases from 0.3.0 on write schema version 2, which release 0.1.0 cannot read. To go back to 0.1.0:
 
 1. Stop the service.
-2. With the newer release still installed, run `kharness migrate-state --config <config> --down`. It rewrites each state file as version 1 and keeps the version 2 file as `<name>.v2.bak`. `--down --from-backup` restores the `<name>.v1.bak` copies made at upgrade time instead, which loses everything approved since.
-3. Release 0.1.0 always keeps its state in `<data_dir>/state/` (it has no `state_dir` setting): copy the files there, then start the old release. Release 0.3.0 refuses a state directory inside `data_dir`, so when going forward again copy them back out to the 0.3.0 state directory.
+2. With the newer release still installed, run `kharness migrate-state --config <config> --down`. It rewrites `formulas.json`, `kernels.json` and `permissions.json` as version 1 and keeps the version 2 file as `<name>.v2.bak`. The other state files are left as they are. `--down --from-backup` restores the `<name>.v1.bak` copies made at upgrade time instead, which loses everything approved since.
+3. Release 0.1.0 always keeps its state in `<data_dir>/state/` (it has no `state_dir` setting): copy the files there, then start the old release. Releases from 0.3.0 on refuse a state directory inside `data_dir`, so when going forward again copy them back out to the newer release's state directory.
 
 Release 0.1.0 has no checked calculators: `--down` stops and names the formula while one that runs a calculator is saved, so withdraw those first. Release 0.1.0 has no uploads overlay, so upload permission rules are not carried back; uploaded files are then covered by the shipped rules only. Going forward again needs nothing: the next start migrates the files (and backs them up) as above.
 
@@ -459,7 +485,7 @@ A formula whose working is more than one expression can be a Python function of 
  "inputs": [{"name": "width", "unit": "m", "min": 0}, {"name": "height", "unit": "m", "min": 0}],
  "calculator": {"file": "calculators/surface.py", "function": "measure", "result": "area"},
  "tests": [{"inputs": {"width": 3, "height": 4}, "expected": 12, "tolerance": 0.005}],
- "source": "Method statement 4"}
+ "source": "Calculation note 4"}
 ```
 
 ```python
@@ -483,12 +509,12 @@ A file under `calculators/` that is not listed, a listed file that is missing, a
 **More than numbers.** An input of a calculator formula may be a choice or a list, where an expression takes numbers only:
 
 ```json
-"inputs": [{"name": "support", "choices": ["simple", "fixed"]},
-           {"name": "loads", "list_of": [{"name": "w", "unit": "kN/m", "min": 0}, {"name": "a", "unit": "m"}]},
-           {"name": "span", "unit": "m", "min": 0}]
+"inputs": [{"name": "service", "choices": ["standard", "express"]},
+           {"name": "parcels", "list_of": [{"name": "weight", "unit": "kg", "min": 0}, {"name": "length", "unit": "m"}]},
+           {"name": "distance", "unit": "km", "min": 0}]
 ```
 
-A choice is one of the texts listed. A list holds any number of items (1000 at most), each with exactly the fields named, and a field is a number in a unit, with its range, or a choice. The function receives the choice as a text and the list as a list of objects. In a test case and in a kernel's example they are written plainly: `{"support": "fixed", "loads": [{"w": 12, "a": 2.5}], "span": 6}`. In a call the model gives a number as `{value, unit}`, a choice as `{value}` and a list as `{value: [{field: {value, unit}}, ...]}`. A choice outside the list, an item with a field missing or one too many, and a field with the wrong unit or out of its range are refused before the child starts, with the input's name (`input loads[2].w has unit 'kN', expected 'kN/m'`). The audit record of the turn and the source shown for the `[[calc:ID]]` tag carry the choice and the list as they were given. The formula index shows each input with its `unit`, its `choices` or its `list_of`.
+A choice is one of the texts listed. A list holds any number of items (1000 at most), each with exactly the fields named, and a field is a number in a unit, with its range, or a choice. The function receives the choice as a text and the list as a list of objects. In a test case and in a kernel's example they are written plainly: `{"service": "express", "parcels": [{"weight": 12, "length": 0.5}], "distance": 6}`. In a call the model gives a number as `{value, unit}`, a choice as `{value}` and a list as `{value: [{field: {value, unit}}, ...]}`. A choice outside the list, an item with a field missing or one too many, and a field with the wrong unit or out of its range are refused before the child starts, with the input's name (`input parcels[2].weight has unit 'g', expected 'kg'`). The audit record of the turn and the source shown for the `[[calc:ID]]` tag carry the choice and the list as they were given. The formula index shows each input with its `unit`, its `choices` or its `list_of`.
 
 **Tests are the gate.** A calculator formula with no test case is refused. Its test cases run through the child process whenever it is loaded; one that fails stops a shipped `formulas.json` from loading, with the formula's name, and makes an upload an error.
 
@@ -518,7 +544,7 @@ docker run --read-only --cap-drop ALL --tmpfs /tmp:mode=1777 -p 8080:8080 -v kha
 
 The image holds no data by default: mount the data directory the config names (`deploy/harness.json` reads
 `/app/example/data`), read-only, as above. A build with `--build-arg EXAMPLE_DATA=include` copies `example/` into the
-image instead; CI's image job builds that way because the deployed demo serves the BOQ example, and
+image instead; CI's image job builds that way because the image a deploy would push serves the BOQ example, and
 `scripts/check_image.py` refuses a Dockerfile whose runtime stage copies a data directory from the build context or
 whose data staging defaults to anything but `exclude`.
 
@@ -592,7 +618,7 @@ Every apply then refuses, before the stack is touched, a digest that is not on t
 
 The load balancer's target health check is `/api/ready`, so a task without a usable provider is taken out of service. With `KHARNESS_ALLOW_NO_PROVIDER=1` the script deploys without provider keys and uses `/api/health` for the health check and the gate instead.
 
-Not tested against a real AWS account in this repository's CI unless the AWS secrets are set; `tests/test_deploy_script.py` runs every mode against stubbed `aws`, `docker` and `curl`.
+Not tested against a real AWS account in this repository's CI: no run has deployed anything, because the secrets it needs are not all set; `tests/test_deploy_script.py` runs every mode against stubbed `aws`, `docker` and `curl`.
 
 ### From GitHub
 
@@ -616,7 +642,7 @@ The hosts each CI job reaches are listed at the top of each workflow file. The d
 
 ### Model prices
 
-The shipped configs price each cloud model per million tokens, for the cost figures in the audit log and `kharness eval`. The Claude price was checked against Anthropic's published list on 2026-12-13; the other two are the providers' published list prices and should be checked before relying on them. `tests/test_round8_persist.py` checks that the configs match this table.
+The shipped configs price each cloud model per million tokens, for the cost figures in the audit log and `kharness eval`. The Claude price was checked against Anthropic's published list on 2026-12-13; the others are the providers' published list prices and should be checked before relying on them. `tests/test_round8_persist.py` checks that the configs match this table.
 
 | Model | Input USD per million tokens | Output USD per million tokens | In |
 | --- | --- | --- | --- |
